@@ -7176,6 +7176,19 @@ function startAutomationRun(task, event = null) {
           }
           lastReceipt = {ok:true,accountUid,accountNickname:String((currentAccount() || {}).nickname || ''),conversationId:snapshot.conversationId,userMessageId:snapshot.userMessageId,requestId:snapshot.requestId,baselineAssistantId:before && before.conversationId===snapshot.conversationId ? before.assistantId : ''};
           if (modelId) lastReceipt.model = modelId;
+          // 指定工作目录的新会话：发送回执确认后，用 sessions 表的 cwd 复核落点
+          // （选择器缺失的降级路径只能靠这一步把关，不一致直接报错）。
+          if (op === 'session.create' && !isCodeBuddyProfile() && (detail.cwd || detail.workspace)) {
+            const expectedCwd = (ensuredSurface && ensuredSurface.expectedWorkspaceCwd) || normalizeAutomationWorkspaceCwd(detail.cwd || '');
+            const deferredReason = (ensuredSurface && ensuredSurface.deferredWorkspace && ensuredSurface.deferredWorkspace.reason) || '';
+            const verified = await verifyAutomationSessionWorkspaceCwd({
+              conversationId: snapshot.conversationId,
+              expectedCwd: expectedCwd,
+              deferredReason: deferredReason,
+              guard: () => { if (isCancelled()) throw new Error('用户停止任务'); },
+            });
+            if (verified && verified.cwd) lastReceipt.workspaceCwd = verified.cwd;
+          }
           return lastReceipt;
         }
         await cancellableWait(100,isCancelled);
@@ -12446,42 +12459,53 @@ function automationAgentSurfaceExpression(focusComposer) {
     }
     function centerOf(el){var r=el.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}}
     function hitTest(el,pt){try{var t=document.elementFromPoint(pt.x,pt.y);return !!(t&&(t===el||el.contains(t)||t.contains(el)))}catch(_){return false}}
-    // WorkBuddy 的侧栏工作区（空间）分组把 cwd 放在 React fiber 的 props 上；
-    // 只用 DOM 文本匹配会在重名/改名时出错，所以以 fiber 上的 cwd 为准。
-    function fiberProps(el){
+    function fiberOf(el){
       try{
         var key=Object.keys(el).find(function(k){return k.indexOf('__reactFiber$')===0||k.indexOf('__reactInternalInstance$')===0});
-        if(!key)return null;
-        var node=el[key];
-        for(var depth=0;depth<12&&node;depth++,node=node.return){
-          var props=node.memoizedProps;
-          if(props&&typeof props.cwd==='string'&&props.cwd.trim())return props;
-        }
-      }catch(_){}
-      return null;
+        return key?el[key]:null;
+      }catch(_){return null}
     }
-    var workspaces=[];
-    Array.from(document.querySelectorAll('.collapsible-section')).forEach(function(section){
-      var btn=section.querySelector('button.workspace-new-task-button');
-      if(!btn)return;
-      var props=fiberProps(section);
-      if(!props)return;
-      var header=section.querySelector('.collapsible-section-header');
-      var btnPoint=centerOf(btn);
-      workspaces.push({
-        cwd:props.cwd,
-        displayName:String(props.displayName||'').trim(),
-        groupKey:String(props.groupKey||''),
-        header:header?{x:header.getBoundingClientRect().left+Math.min(60,header.getBoundingClientRect().width/2),y:header.getBoundingClientRect().top+header.getBoundingClientRect().height/2}:null,
-        button:btnPoint,
-        // 「新建任务」按钮是 hover-only：未悬停时 visibility:hidden，点击会落空。
-        clickable:visible(btn)&&hitTest(btn,btnPoint)
+    // 新建任务页输入框底部「选择分组」下拉里的工作区候选：DOM 提供坐标与可点性，
+    // React fiber 上 DropdownMenuList.items 提供每项的完整 cwd（tooltip）；顺序用
+    // aria-posinset 对齐，对不上再按 label 兜底。底部「新建分组 / 选择本地文件夹 /
+    // 不使用分组」不是 .cr-workspace-picker-popover__item，不会混进来。
+    function pickerItems(){
+      var out=[];
+      Array.from(document.querySelectorAll('li.cr-workspace-picker-popover__item')).forEach(function(li){
+        if(!visible(li))return;
+        var label=String(li.innerText||li.textContent||'').trim();
+        var cwd='';
+        for(var node=fiberOf(li),depth=0;node&&depth<14;depth++,node=node.return){
+          var props=node.memoizedProps;
+          var items=props&&props.items;
+          if(!Array.isArray(items))continue;
+          var pos=parseInt(String(li.getAttribute('aria-posinset')||''),10);
+          var item=(pos>=1&&pos<=items.length)?items[pos-1]:null;
+          if(!item||String(item.label||'').trim()!==label){
+            item=null;
+            for(var i=0;i<items.length;i++){if(items[i]&&String(items[i].label||'').trim()===label){item=items[i];break}}
+          }
+          if(item){label=String(item.label||label).trim()||label;cwd=String(item.tooltip||'').trim()}
+          break;
+        }
+        var point=centerOf(li);
+        out.push({
+          label:label,
+          cwd:cwd,
+          selected:String(li.getAttribute('aria-checked')||'')==='true'||/\\bselected\\b/.test(String(li.className||'')),
+          x:point.x,
+          y:point.y,
+          clickable:visible(li)&&hitTest(li,point)
+        });
       });
-    });
+      return out;
+    }
     // 新建任务页输入框底部的工作区选择器，即 WorkBuddy 当前绑定的 cwd 显示名。
     // 显示名可能被宽度截断（加省略号），data-text 一般是未截断的原文，两者都带上。
     var pickerEl=document.querySelector('.cr-workspace-picker');
     var pickerLabel=pickerEl?pickerEl.querySelector('.cr-input-footer-item__label'):null;
+    var pickerTrigger=pickerEl&&visible(pickerEl)?centerOf(pickerEl):null;
+    var pickerItemsList=pickerItems();
     var boundWorkspace=null,boundWorkspaceFull=null,boundWorkspaceCwd=null;
     if(pickerEl){
       var labelText=String((pickerLabel&&pickerLabel.textContent)||'').trim();
@@ -12491,10 +12515,6 @@ function automationAgentSurfaceExpression(focusComposer) {
       var pickerCwd=(pickerEl.getAttribute('data-cwd')||pickerEl.getAttribute('data-workspace-cwd')||'').trim();
       var labelCwd=pickerLabel&&(pickerLabel.getAttribute('data-cwd')||pickerLabel.getAttribute('data-workspace-cwd')||'');
       if(pickerCwd||String(labelCwd||'').trim()) boundWorkspaceCwd=pickerCwd||String(labelCwd).trim();
-      if(!boundWorkspaceCwd){
-        var pickerProps=fiberProps(pickerEl)||fiberProps(pickerLabel);
-        if(pickerProps&&typeof pickerProps.cwd==='string') boundWorkspaceCwd=pickerProps.cwd.trim()||null;
-      }
     }
     var activeNewTask=Array.from(document.querySelectorAll('button.conversation-list-tab-button.active,button.conversation-list-tab-button.conversation-list-tab-button-box')).some(function(el){return visible(el)&&isNewTask(el)&&(/\\bactive\\b/.test(typeof el.className==='string'?el.className:'')||el.getAttribute('aria-selected')==='true')});
     var composers=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visible);
@@ -12504,7 +12524,9 @@ function automationAgentSurfaceExpression(focusComposer) {
     var button=null;
     // 普通项目页也可能有 composer；自动化发送必须以 newTaskReady 为准，不能被 ready 短路。
     if(!newTaskReady){
-      var candidates=Array.from(document.querySelectorAll('button.workspace-new-task-button,button.conversation-list-tab-button.conversation-list-tab-button-box,button.conversation-list-tab-button,button[aria-label="新建任务"],button[aria-label="New Task"]'));
+      // 只认常驻可见入口：侧栏分组里的「新建任务」按钮是 hover-only，页面隐藏/最小化时
+      // 永远不会显形，不再作为候选。
+      var candidates=Array.from(document.querySelectorAll('button.conversation-list-tab-button.conversation-list-tab-button-box,button.conversation-list-tab-button,button[aria-label="新建任务"],button[aria-label="New Task"]'));
       var target=candidates.find(function(el){return visible(el)&&isNewTask(el)});
       if(target){button=centerOf(target)}
     }
@@ -12512,7 +12534,7 @@ function automationAgentSurfaceExpression(focusComposer) {
       composer.focus();
       if(composer.tagName!=='TEXTAREA'){var selection=window.getSelection();var range=document.createRange();range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range)}
     }
-    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,workspaces:workspaces};
+    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,pickerTrigger:pickerTrigger,pickerItems:pickerItemsList};
   })()`;
 }
 
@@ -12569,23 +12591,40 @@ async function readAutomationAgentSurface(focusComposer = false) {
   return response && response.result && response.result.value;
 }
 
-// 归一化工作目录：去掉尾部分隔符，便于与 fiber 上的 cwd 精确比对。
+// 归一化工作目录：统一分隔符、折叠重复分隔符（如 D:////Projects////foo）并去掉尾部分隔符，
+// 便于与下拉项的 tooltip 精确比对（tooltip 是 Windows 反斜杠路径，调用方通常传正斜杠 cwd）。
+// UNC 路径（\\server\share）保留开头的双斜杠。
 function normalizeAutomationWorkspaceCwd(value) {
   const raw = String(value == null ? '' : value).trim();
   if (!raw) return '';
-  const trimmed = raw.replace(/[\\/]+$/, '');
-  return trimmed || raw;
+  let unified = raw.replace(/\\/g, '/');
+  unified = unified.startsWith('//')
+    ? '//' + unified.slice(2).replace(/\/{2,}/g, '/')
+    : unified.replace(/\/{2,}/g, '/');
+  unified = unified.replace(/\/+$/, '');
+  return unified || raw;
 }
 
-function automationWorkspaceEntryMatches(entry, cwd, name) {
-  if (!entry) return false;
+// 工作目录是否等价：归一化后精确比对；Windows 盘符路径大小写不敏感，其它平台保持大小写敏感。
+function automationWorkspaceCwdEquals(a, b) {
+  const left = normalizeAutomationWorkspaceCwd(a);
+  const right = normalizeAutomationWorkspaceCwd(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const windowsDrive = /^[A-Za-z]:(?:\/|$)/;
+  return windowsDrive.test(left) && windowsDrive.test(right) && left.toLowerCase() === right.toLowerCase();
+}
+
+// 分组选择器候选项（label + tooltip cwd）与目标 cwd / 工作区名的匹配规则。
+function automationPickerItemMatches(item, cwd, name) {
+  if (!item) return false;
   const wantedCwd = normalizeAutomationWorkspaceCwd(cwd);
   const wantedName = String(name || '').trim();
-  const entryCwd = normalizeAutomationWorkspaceCwd(entry.cwd);
-  const entryName = String(entry.displayName || '').trim();
-  if (wantedCwd && wantedName) return entryCwd === wantedCwd && entryName === wantedName;
-  if (wantedCwd) return entryCwd === wantedCwd;
-  return !!wantedName && entryName === wantedName;
+  const itemCwd = normalizeAutomationWorkspaceCwd(item.cwd);
+  const itemName = String(item.label || '').trim();
+  if (wantedCwd && wantedName) return automationWorkspaceCwdEquals(itemCwd, wantedCwd) && itemName === wantedName;
+  if (wantedCwd) return automationWorkspaceCwdEquals(itemCwd, wantedCwd);
+  return !!wantedName && itemName === wantedName;
 }
 
 // 工作区显示名可能被侧栏截断（尾随省略号），此时用前缀比对；未被截断的标签必须完全一致，
@@ -12613,73 +12652,132 @@ function automationWorkspaceBoundMatches(surface, expected, expectedCwd = '') {
 // 把「新建任务」页切到指定工作区（cwd / 工作区名）。
 //
 // 为什么不能只靠下发提示词里的 `cd ...`：WorkBuddy 的「新建任务」默认工作目录是
-// `~/WorkBuddy/<时间戳>`，靠提示词事后找补既晚又不可靠。侧栏每个工作区分组自带一个
-// 「新建任务」按钮，点它会走 WorkBuddy 自己的 `initializeWorkspace(cwd)` +
-// `handleNewConversation(cwd)`，这才是把新会话真正落到目标目录的唯一入口。
-// 该按钮是 hover-only（未悬停时 visibility:hidden），所以必须先移动指针再点击。
+// `~/WorkBuddy/<时间戳>`，靠提示词事后找补既晚又不可靠。新建任务页输入框底部的
+// 「选择分组」下拉（.cr-workspace-picker）是常驻可见控件，点开后每一项都带 label 与
+// 完整 cwd（React fiber 上的 tooltip），选中即走 WorkBuddy 自己的绑定逻辑。
+// 侧栏分组上的 hover-only「新建任务」按钮在窗口最小化/页面隐藏时 :hover 不会更新、
+// 按钮永远不可点，所以这里只用选择器，不再有悬停路径。
+//
+// 选择器缺失（例如没有该下拉的入口/版本）时不硬失败：返回 { deferred:true }，
+// 由发送后查 sessions 表的 cwd 复核（verifyAutomationSessionWorkspaceCwd），不一致再报错。
 async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
   const wantCwd = normalizeAutomationWorkspaceCwd(cwd);
   const wantName = String(workspace || '').trim();
   if (!wantCwd && !wantName) return { ok: false, skipped: true };
   const describe = wantCwd || wantName;
-  let lastNames = '';
-  const deadline = Date.now() + 20000;
+  let lastLabels = '';
+  const deadline = Date.now() + 25000;
   while (Date.now() < deadline) {
     if (guard) await guard();
-    const probe = await readAutomationAgentSurface(false).catch(() => null);
-    if (probe) {
-      const workspaces = Array.isArray(probe.workspaces) ? probe.workspaces : [];
-      lastNames = workspaces.map((item) => item.displayName).filter(Boolean).join(', ');
-      const entry = workspaces.find((item) => automationWorkspaceEntryMatches(item, wantCwd, wantName));
-      if (entry) {
-        const expectedLabel = String(entry.displayName || '').trim() || describe;
-        const sameLabelEntries = expectedLabel
-          ? workspaces.filter((item) => String(item.displayName || '').trim() === expectedLabel)
-          : [];
-        const ambiguousLabel = sameLabelEntries.length > 1;
-        // 已经绑在目标工作区上：不需要再点，避免多余的导航把草稿/会话切走。
-        if (automationWorkspaceBoundMatches(probe, expectedLabel, wantCwd) && (!ambiguousLabel || probe.boundWorkspaceCwd)) {
-          return { ok: true, already: true, bound: probe.boundWorkspace, boundCwd: probe.boundWorkspaceCwd, label: expectedLabel, cwd: entry.cwd };
-        }
-        if (!entry.header) throw new Error('目标工作区分组缺少可悬停的标题，无法唤出「新建任务」');
-        await cdpMouseMove('automation:workspaceHover', entry.header.x, entry.header.y);
-        const clickDeadline = Date.now() + 5000;
-        let clicked = false;
-        while (Date.now() < clickDeadline) {
-          if (guard) await guard();
-          const fresh = await readAutomationAgentSurface(false).catch(() => null);
-          const freshEntry = fresh && (fresh.workspaces || []).find((item) => automationWorkspaceEntryMatches(item, wantCwd, wantName));
-          if (freshEntry && freshEntry.clickable) {
-            await cdpMouseClick('automation:workspaceNewTask', freshEntry.button.x, freshEntry.button.y);
-            clicked = true;
-            break;
-          }
-          await sleep(150);
-        }
-        if (!clicked) throw new Error('工作区 ' + expectedLabel + ' 的「新建任务」入口悬停后仍不可点击');
-        const bindDeadline = Date.now() + 15000;
-        while (Date.now() < bindDeadline) {
-          if (guard) await guard();
-          const after = await readAutomationAgentSurface(false).catch(() => null);
-          if (after && automationWorkspaceBoundMatches(after, expectedLabel, wantCwd) && (!ambiguousLabel || after.boundWorkspaceCwd)) {
-            return { ok: true, bound: after.boundWorkspace, boundCwd: after.boundWorkspaceCwd, label: expectedLabel, cwd: entry.cwd };
-          }
-          // 目标工作区可能已经跳走（例如被其它工作区的新建任务覆盖），重新找入口再点一次。
-          if (after && after.boundWorkspace) {
-            const again = (after.workspaces || []).find((item) => automationWorkspaceEntryMatches(item, wantCwd, wantName));
-            if (again && again.header) {
-              await cdpMouseMove('automation:workspaceHover', again.header.x, again.header.y);
-              if (again.clickable) await cdpMouseClick('automation:workspaceNewTask', again.button.x, again.button.y);
-            }
-          }
-          await sleep(200);
-        }
-        throw new Error('已点击工作区 ' + expectedLabel + ' 的「新建任务」，但新建任务页未绑定到该目录（绑定校验失败）');
+    let surface = await readAutomationAgentSurface(false).catch(() => null);
+    if (!surface) { await sleep(200); continue; }
+    if (!surface.newTaskReady || !surface.hasComposer) {
+      // 默认的新建任务页由顶部常驻「新建任务」页签打开（不需要悬停任何分组）。
+      if (surface.button) await cdpMouseClick('automation:ensureNewTask', surface.button.x, surface.button.y);
+      await sleep(300);
+      continue;
+    }
+    // 名字模式且页面已经绑在目标分组上：不必再展开下拉。
+    if (!wantCwd && automationWorkspaceBoundMatches(surface, wantName)) {
+      return { ok: true, already: true, bound: surface.boundWorkspace, label: wantName, cwd: '' };
+    }
+    let items = Array.isArray(surface.pickerItems) ? surface.pickerItems : [];
+    if (!items.length) {
+      if (!surface.pickerTrigger) {
+        appendRunLog('session:workspace:picker-unavailable');
+        return { ok: false, deferred: true, reason: 'picker-unavailable', cwd: wantCwd, name: wantName, label: wantName };
+      }
+      await cdpMouseClick('automation:openWorkspacePicker', surface.pickerTrigger.x, surface.pickerTrigger.y);
+      const openDeadline = Date.now() + 6000;
+      while (Date.now() < openDeadline) {
+        if (guard) await guard();
+        await sleep(150);
+        const fresh = await readAutomationAgentSurface(false).catch(() => null);
+        if (fresh && Array.isArray(fresh.pickerItems) && fresh.pickerItems.length) { surface = fresh; items = fresh.pickerItems; break; }
+      }
+      if (!items.length) {
+        appendRunLog('session:workspace:picker-not-open');
+        return { ok: false, deferred: true, reason: 'picker-not-open', cwd: wantCwd, name: wantName, label: wantName };
       }
     }
-    await sleep(200);
+    lastLabels = items.map((item) => String(item.label || '').trim()).filter(Boolean).join(', ');
+    const matched = items.filter((item) => automationPickerItemMatches(item, wantCwd, wantName));
+    if (!matched.length) {
+      throw new Error('未在分组选择器中找到工作区 ' + describe + (lastLabels ? '（可选：' + lastLabels + '）' : ''));
+    }
+    if (matched.length > 1) {
+      const paths = matched.map((item) => item.cwd || item.label || '').filter(Boolean).join(' ; ');
+      throw new Error('分组选择器中有多个匹配的工作区 ' + describe + '，请改用 cwd 精确指定（' + paths + '）');
+    }
+    const target = matched[0];
+    const expectedLabel = String(target.label || '').trim() || describe;
+    const targetCwd = String(target.cwd || '').trim() || wantCwd;
+    if (target.selected) {
+      await closeAutomationWorkspacePicker(guard);
+      return { ok: true, already: true, bound: expectedLabel, label: expectedLabel, cwd: targetCwd };
+    }
+    if (!target.clickable) throw new Error('分组选择器中的工作区 ' + expectedLabel + ' 不可点击');
+    await cdpMouseClick('automation:workspacePickerItem', target.x, target.y);
+    const bindDeadline = Date.now() + 8000;
+    while (Date.now() < bindDeadline) {
+      if (guard) await guard();
+      await sleep(150);
+      const after = await readAutomationAgentSurface(false).catch(() => null);
+      if (after && after.newTaskReady && automationWorkspaceBoundMatches(after, expectedLabel)) {
+        if (Array.isArray(after.pickerItems) && after.pickerItems.length) await closeAutomationWorkspacePicker(guard);
+        return { ok: true, bound: after.boundWorkspace, label: expectedLabel, cwd: targetCwd };
+      }
+    }
+    throw new Error('已点击分组选择器中的工作区 ' + expectedLabel + '，但新建任务页未绑定到该目录');
   }
-  throw new Error('未在侧栏找到工作区 ' + describe + (lastNames ? '（当前可见：' + lastNames + '）' : '（侧栏未暴露工作区分组）'));
+  throw new Error('未能在分组选择器中选择工作区 ' + describe + (lastLabels ? '（可选：' + lastLabels + '）' : ''));
+}
+
+// 收起「选择分组」下拉（已选中目标项或选中后弹层未自动关闭时）。
+async function closeAutomationWorkspacePicker(guard) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (guard) await guard();
+    await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await sleep(200);
+    const surface = await readAutomationAgentSurface(false).catch(() => null);
+    if (!surface || !Array.isArray(surface.pickerItems) || !surface.pickerItems.length) return true;
+  }
+  return false;
+}
+
+// 发送后复核：等新会话落库，用 sessions 表的 cwd 比对目标目录；不一致直接报错。
+// 用于选择器缺失时的降级路径（发送前无法确认绑定），也用于正常路径的落库兜底校验。
+async function verifyAutomationSessionWorkspaceCwd({ conversationId, expectedCwd, deferredReason, guard, timeoutMs = 12000 }) {
+  const id = String(conversationId || '').trim();
+  const wanted = normalizeAutomationWorkspaceCwd(expectedCwd);
+  if (!id || !wanted) {
+    appendRunLog('session:workspace:db-verify-skipped' + (deferredReason ? ':' + String(deferredReason).slice(0, 40) : ''));
+    return { ok: true, skipped: true };
+  }
+  const deadline = Date.now() + timeoutMs;
+  let lastError = '';
+  while (Date.now() < deadline) {
+    if (guard) await guard();
+    try {
+      const rows = await sqliteQuery('SELECT cwd FROM sessions WHERE id = ? LIMIT 1;', [id]);
+      if (rows && rows.length) {
+        const actual = String(rows[0].cwd || '').trim();
+        if (automationWorkspaceCwdEquals(actual, wanted)) {
+          appendRunLog('session:workspace:db-verify:ok' + (deferredReason ? '（deferred:' + String(deferredReason).slice(0, 40) + '）' : ''));
+          return { ok: true, cwd: actual };
+        }
+        appendRunLog('session:workspace:db-verify:mismatch');
+        throw new Error('会话已创建，但落库工作目录为 ' + (actual || '(空)') + '，与目标 ' + wanted + ' 不一致');
+      }
+    } catch (error) {
+      if (String(error && error.message || '').includes('落库工作目录')) throw error;
+      lastError = String(error && error.message || error);
+    }
+    await sleep(250);
+  }
+  appendRunLog('session:workspace:db-verify-timeout' + (lastError ? ':' + lastError.slice(0, 80) : ''));
+  return { ok: false, timeout: true, error: lastError };
 }
 
 // 清空 CodeDaddy Agents 输入框：优先走 Slate 的 imperative ref（与发送链路的写入
@@ -12779,29 +12877,19 @@ async function ensureCodeBuddyNewTask(options = {}) {
 async function ensureAutomationNewTask(options = {}) {
   if (!cdp.connected) throw new Error('CDP 未连接');
   if (isCodeBuddyProfile()) return ensureCodeBuddyNewTask(options);
-  // 指定工作目录（cwd / 工作区名）时，先走侧栏工作区自己的「新建任务」入口，
-  // 让 WorkBuddy 把新会话绑定到目标目录；不指定则沿用默认（~/WorkBuddy/<时间戳>）。
+  // 不指定工作目录时沿用默认（~/WorkBuddy/<时间戳>）；指定时先打开新建任务页，
+  // 再用输入框底部常驻的「选择分组」下拉绑定目标目录（不依赖侧栏 hover 入口）。
+  const wantsWorkspace = !!(options.cwd || options.workspace);
   let boundWorkspace = null;
-  let boundWorkspaceCwd = null;
-  let workspaceLabel = '';
-  if (options.cwd || options.workspace) {
-    const navigated = await navigateAutomationWorkspace({ cwd: options.cwd, workspace: options.workspace, guard: options.guard });
-    boundWorkspace = navigated && navigated.bound || null;
-    boundWorkspaceCwd = navigated && navigated.boundCwd || null;
-    workspaceLabel = navigated && navigated.label || String(options.workspace || '').trim()
-      || normalizeAutomationWorkspaceCwd(options.cwd).split('/').filter(Boolean).pop() || '';
-    if (boundWorkspace) log('[automation-workspace] bound=' + String(boundWorkspace).slice(0, 60));
-  }
+  let workspaceLabel = String(options.workspace || '').trim();
   let surface = null;
-  let clicked = false;
   let readySince = null;
   let settled = false;
-  let workspaceError = null;
-  const wantsWorkspace = !!(options.cwd || options.workspace);
   const started = Date.now();
-  // Injection can finish before WorkBuddy's account route mounts its sidebar.
-  // Wait for both the entry and destination; never send into a project composer.
-  while (Date.now() - started < 15000) {
+  // Injection can finish before WorkBuddy's account route mounts the sidebar.
+  // Wait for the always-visible top "新建任务" tab entry and the composer; never
+  // send into a project composer.
+  while (Date.now() - started < 30000) {
     if (options.guard) await options.guard();
     try {
       surface = await readAutomationAgentSurface(false);
@@ -12815,38 +12903,41 @@ async function ensureAutomationNewTask(options = {}) {
       if (Date.now() - readySince >= 400) { settled = true; break; }
     } else {
       readySince = null;
-      if (wantsWorkspace) {
-        // 指定了工作目录：绝不点「随便哪个」新建任务入口。侧栏里任何一个工作区的按钮
-        // 都能切走当前工作区，只有目标工作区自己的按钮才是对的。
-        if (!clicked) {
-          try {
-            const again = await navigateAutomationWorkspace({ cwd: options.cwd, workspace: options.workspace, guard: options.guard });
-            if (again && again.bound) boundWorkspace = again.bound;
-            if (again && again.boundCwd) boundWorkspaceCwd = again.boundCwd;
-            clicked = true;
-          } catch (error) {
-            workspaceError = error;
-          }
-        }
-      } else if (!clicked && surface && surface.button) {
+      if (surface && surface.button) {
         await cdpMouseClick('automation:ensureNewTask', surface.button.x, surface.button.y);
-        clicked = true;
       }
     }
     await sleep(200);
   }
   if (options.guard) await options.guard();
-  if ((!surface || !surface.newTaskReady) && !clicked) throw workspaceError || new Error('未找到 WorkBuddy 的新建任务入口');
-  if (!settled) throw workspaceError || new Error('新建任务页面未准备完成，拒绝发送到当前会话');
-  // 指定了工作目录时，落草稿之前再核一次绑定：中途任何导航（含用户手动点击）都可能把
-  // 新建任务页切到别的工作区，此时宁可失败也不能把消息发进错误的目录。
+  if (!settled) throw new Error('新建任务页面未准备完成，拒绝发送到当前会话');
+  let expectedWorkspaceCwd = '';
+  let deferredWorkspace = null;
   if (wantsWorkspace) {
-    const expected = workspaceLabel || boundWorkspace || '';
-    if (!automationWorkspaceBoundMatches(surface, expected, options.cwd)) {
-      const shown = surface.boundWorkspace || surface.boundWorkspaceFull || '(无)';
-      throw new Error('新建任务页当前绑定工作区为 ' + shown + '，与目标 ' + expected + ' 不一致，已停止发送');
+    // 打开新建任务页只保证页面就绪；新会话落到哪个目录由分组选择器决定。
+    const navigated = await navigateAutomationWorkspace({ cwd: options.cwd, workspace: options.workspace, guard: options.guard });
+    if (navigated && navigated.deferred) {
+      // 选择器缺失：发送前无法确认绑定，先放行，等会话落库后由 sessions 表的 cwd 复核。
+      deferredWorkspace = { reason: navigated.reason || 'picker-unavailable', cwd: navigated.cwd || '', name: navigated.name || '' };
+      expectedWorkspaceCwd = normalizeAutomationWorkspaceCwd(options.cwd || deferredWorkspace.cwd || '');
+      workspaceLabel = workspaceLabel || deferredWorkspace.name || '';
+      appendRunLog('session:workspace:deferred:' + String(deferredWorkspace.reason).slice(0, 40));
+    } else {
+      boundWorkspace = navigated && navigated.bound || null;
+      expectedWorkspaceCwd = normalizeAutomationWorkspaceCwd(navigated && navigated.cwd || options.cwd || '');
+      workspaceLabel = navigated && navigated.label || workspaceLabel
+        || normalizeAutomationWorkspaceCwd(options.cwd).split('/').filter(Boolean).pop() || '';
+      if (boundWorkspace) log('[automation-workspace] bound=' + String(boundWorkspace).slice(0, 60));
+      surface = await readAutomationAgentSurface(false);
+      // 落草稿之前再核一次绑定：中途任何变化都可能把新建任务页切到别的工作区，
+      // 此时宁可失败也不能把消息发进错误的目录。
+      const expected = workspaceLabel || boundWorkspace || '';
+      if (!automationWorkspaceBoundMatches(surface, expected)) {
+        const shown = surface && (surface.boundWorkspace || surface.boundWorkspaceFull) || '(无)';
+        throw new Error('新建任务页当前绑定工作区为 ' + shown + '，与目标 ' + expected + ' 不一致，已停止发送');
+      }
+      boundWorkspace = surface.boundWorkspace || surface.boundWorkspaceFull || boundWorkspace;
     }
-    boundWorkspace = surface.boundWorkspace || surface.boundWorkspaceFull || boundWorkspace;
   }
   const originalDraftText = surface.composerText;
   // WorkBuddy retains the home draft. Preserve it through the existing local
@@ -12877,7 +12968,9 @@ async function ensureAutomationNewTask(options = {}) {
   }
   if (!surface || surface.composerText) surface = await readAutomationAgentSurface(false);
   if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
-  return boundWorkspace ? Object.assign({}, surface, { boundWorkspace, boundWorkspaceCwd }) : surface;
+  return boundWorkspace || deferredWorkspace
+    ? Object.assign({}, surface, { boundWorkspace, expectedWorkspaceCwd, deferredWorkspace })
+    : surface;
 }
 
 let automationAgentCreating = false;
