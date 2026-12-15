@@ -278,6 +278,16 @@ test('cwd 匹配：正/反斜杠、尾部分隔符归一化后精确比对；wor
   assert.equal(api.automationPickerItemMatches(item, '', 'nj'), false);
   assert.equal(api.automationPickerItemMatches(item, 'D:/Coding/Project/other/njgl', 'njgl'), true);
   assert.equal(api.automationPickerItemMatches(item, 'D:/Coding/Project/other/njgl', 'other'), false);
+  // 协议里常见的重复分隔符混写：D:////Projects////foo
+  assert.equal(api.normalizeAutomationWorkspaceCwd('D:////Coding//Project///other/njgl//'), 'D:/Coding/Project/other/njgl');
+  assert.equal(api.automationPickerItemMatches(item, 'D:////Coding////Project//other/njgl', ''), true);
+  // UNC 路径保留开头双斜杠
+  assert.equal(api.normalizeAutomationWorkspaceCwd('\\\\server\\share\\\\dir\\'), '//server/share/dir');
+  // Windows 盘符路径大小写不敏感
+  assert.equal(api.automationPickerItemMatches(item, 'd:/coding/project/other/NJGL/', ''), true);
+  // 非 Windows 路径保持大小写敏感
+  assert.equal(api.automationPickerItemMatches({ label: 'x', cwd: '/Home/User/proj' }, '/home/user/proj', ''), false);
+  assert.equal(api.automationPickerItemMatches({ label: 'x', cwd: '/Home/User/proj' }, '/Home/User/proj', ''), true);
 });
 
 test('cwd 模式：先点顶部常驻页签，再打开选择器选中目标分组并校验绑定', async () => {

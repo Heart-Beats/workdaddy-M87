@@ -12578,13 +12578,28 @@ async function readAutomationAgentSurface(focusComposer = false) {
   return response && response.result && response.result.value;
 }
 
-// 归一化工作目录：统一分隔符并去掉尾部分隔符，便于与下拉项的 tooltip 精确比对
-// （下拉项 tooltip 是 Windows 反斜杠路径，调用方通常传正斜杠 cwd）。
+// 归一化工作目录：统一分隔符、折叠重复分隔符（如 D:////Projects////foo）并去掉尾部分隔符，
+// 便于与下拉项的 tooltip 精确比对（tooltip 是 Windows 反斜杠路径，调用方通常传正斜杠 cwd）。
+// UNC 路径（\\server\share）保留开头的双斜杠。
 function normalizeAutomationWorkspaceCwd(value) {
   const raw = String(value == null ? '' : value).trim();
   if (!raw) return '';
-  const unified = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  let unified = raw.replace(/\\/g, '/');
+  unified = unified.startsWith('//')
+    ? '//' + unified.slice(2).replace(/\/{2,}/g, '/')
+    : unified.replace(/\/{2,}/g, '/');
+  unified = unified.replace(/\/+$/, '');
   return unified || raw;
+}
+
+// 工作目录是否等价：归一化后精确比对；Windows 盘符路径大小写不敏感，其它平台保持大小写敏感。
+function automationWorkspaceCwdEquals(a, b) {
+  const left = normalizeAutomationWorkspaceCwd(a);
+  const right = normalizeAutomationWorkspaceCwd(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const windowsDrive = /^[A-Za-z]:(?:\/|$)/;
+  return windowsDrive.test(left) && windowsDrive.test(right) && left.toLowerCase() === right.toLowerCase();
 }
 
 // 分组选择器候选项（label + tooltip cwd）与目标 cwd / 工作区名的匹配规则。
@@ -12594,8 +12609,8 @@ function automationPickerItemMatches(item, cwd, name) {
   const wantedName = String(name || '').trim();
   const itemCwd = normalizeAutomationWorkspaceCwd(item.cwd);
   const itemName = String(item.label || '').trim();
-  if (wantedCwd && wantedName) return !!itemCwd && itemCwd === wantedCwd && itemName === wantedName;
-  if (wantedCwd) return !!itemCwd && itemCwd === wantedCwd;
+  if (wantedCwd && wantedName) return automationWorkspaceCwdEquals(itemCwd, wantedCwd) && itemName === wantedName;
+  if (wantedCwd) return automationWorkspaceCwdEquals(itemCwd, wantedCwd);
   return !!wantedName && itemName === wantedName;
 }
 
