@@ -12460,18 +12460,54 @@ function automationAgentSurfaceExpression(focusComposer) {
       }catch(_){}
       return null;
     }
+    // WorkBuddy 5.13.1 起侧栏分组改为扁平列表（FlatSpaceHeader / FlatSpaceSectionView），
+    // 祖先 fiber 的 props 上不再直接带 cwd：工作区元数据在 row.subfolder.spaceMeta 里
+    // （primaryFolderPath / createFolderPath / folderPaths），没有 spaceMeta 的共享项目
+    // 分组则退回分组内第一条会话的 cwd。旧版与新版结构都要兼容。
+    function fiberFlatRow(el){
+      try{
+        var key=Object.keys(el).find(function(k){return k.indexOf('__reactFiber$')===0||k.indexOf('__reactInternalInstance$')===0});
+        if(!key)return null;
+        var node=el[key];
+        for(var depth=0;depth<14&&node;depth++,node=node.return){
+          var props=node.memoizedProps;
+          if(props&&props.row&&typeof props.row==='object'&&(props.row.type==='subfolder-header'||props.row.subfolder))return props.row;
+        }
+      }catch(_){}
+      return null;
+    }
+    function firstNonEmptyString(values){
+      for(var i=0;i<values.length;i++){var value=values[i];if(typeof value==='string'&&value.trim())return value.trim()}
+      return '';
+    }
+    function workspaceFromFiber(el){
+      var props=fiberProps(el);
+      if(props)return {cwd:props.cwd,displayName:String(props.displayName||'').trim(),groupKey:String(props.groupKey||'').trim()};
+      var row=fiberFlatRow(el);
+      if(!row)return null;
+      var subfolder=row.subfolder&&typeof row.subfolder==='object'?row.subfolder:{};
+      var meta=subfolder.spaceMeta&&typeof subfolder.spaceMeta==='object'?subfolder.spaceMeta:{};
+      var folderPaths=Array.isArray(meta.folderPaths)?meta.folderPaths:[];
+      var conversations=Array.isArray(subfolder.conversations)?subfolder.conversations:[];
+      var conversationCwds=conversations.map(function(item){return item&&item.cwd});
+      var cwd=firstNonEmptyString([meta.primaryFolderPath,meta.createFolderPath].concat(folderPaths,conversationCwds));
+      var displayName=String(row.label||subfolder.label||'').trim();
+      var groupKey=String(row.groupValue||row.scopeKey||'').trim();
+      if(!cwd||!displayName)return null;
+      return {cwd:cwd,displayName:displayName,groupKey:groupKey};
+    }
     var workspaces=[];
     Array.from(document.querySelectorAll('.collapsible-section')).forEach(function(section){
       var btn=section.querySelector('button.workspace-new-task-button');
       if(!btn)return;
-      var props=fiberProps(section);
-      if(!props)return;
+      var workspace=workspaceFromFiber(section);
+      if(!workspace)return;
       var header=section.querySelector('.collapsible-section-header');
       var btnPoint=centerOf(btn);
       workspaces.push({
-        cwd:props.cwd,
-        displayName:String(props.displayName||'').trim(),
-        groupKey:String(props.groupKey||''),
+        cwd:workspace.cwd,
+        displayName:workspace.displayName,
+        groupKey:workspace.groupKey,
         header:header?{x:header.getBoundingClientRect().left+Math.min(60,header.getBoundingClientRect().width/2),y:header.getBoundingClientRect().top+header.getBoundingClientRect().height/2}:null,
         button:btnPoint,
         // 「新建任务」按钮是 hover-only：未悬停时 visibility:hidden，点击会落空。
