@@ -160,7 +160,9 @@ function probe(documentValue) {
 function navHarness(initial, handlers = {}) {
   const source = extract('// 归一化工作目录：统一分隔符', 'async function ensureAutomationNewTask');
   const calls = [];
+  const logs = [];
   let state = JSON.parse(JSON.stringify(initial));
+  let fakeNow = 1000000;
   const apply = (patch) => { state = Object.assign({}, state, patch); };
   const stubs = {
     readAutomationAgentSurface: async () => JSON.parse(JSON.stringify(state)),
@@ -173,14 +175,24 @@ function navHarness(initial, handlers = {}) {
       if (handlers.send) handlers.send(method, params, apply, stubs);
       return {};
     },
-    sleep: async () => {},
+    sleep: async (ms) => {
+      fakeNow += Number(ms) || 0;
+      if (handlers.sleep) await handlers.sleep(ms);
+    },
+    Date: { now: () => fakeNow },
     log: () => {},
+    appendRunLog: (line) => { logs.push(String(line)); },
+    sqliteQuery: async (sql, params) => {
+      calls.push({ type: 'sql', sql, params });
+      if (handlers.sqliteQuery) return handlers.sqliteQuery(sql, params, () => state);
+      return [];
+    },
   };
   const factory = new Function(
     ...Object.keys(stubs),
-    source + '\nreturn { normalizeAutomationWorkspaceCwd, automationPickerItemMatches, navigateAutomationWorkspace };'
+    source + '\nreturn { normalizeAutomationWorkspaceCwd, automationPickerItemMatches, navigateAutomationWorkspace, verifyAutomationSessionWorkspaceCwd };'
   );
-  return { api: factory(...Object.values(stubs)), calls, getState: () => state };
+  return { api: factory(...Object.values(stubs)), calls, logs, getState: () => state };
 }
 
 const SURFACE_BASE = {
@@ -303,7 +315,7 @@ test('cwd 模式：先点顶部常驻页签，再打开选择器选中目标分�
     },
   });
   const result = await harness.api.navigateAutomationWorkspace({ cwd: 'D:/Coding/Project/other/njgl', workspace: '' });
-  assert.deepEqual(result, { ok: true, bound: 'njgl', label: 'njgl' });
+  assert.deepEqual(result, { ok: true, bound: 'njgl', label: 'njgl', cwd: 'D:\\Coding\\Project\\other\\njgl' });
   assert.deepEqual(harness.calls.filter((call) => call.type === 'click').map((call) => call.from), [
     'automation:ensureNewTask',
     'automation:openWorkspacePicker',
@@ -316,7 +328,7 @@ test('cwd 模式：先点顶部常驻页签，再打开选择器选中目标分�
 test('workspace 名模式：页面已经绑在目标分组上时不展开选择器', async () => {
   const harness = navHarness(Object.assign({}, SURFACE_BASE, { boundWorkspace: 'other', boundWorkspaceFull: 'other' }));
   const result = await harness.api.navigateAutomationWorkspace({ cwd: '', workspace: 'other' });
-  assert.deepEqual(result, { ok: true, already: true, bound: 'other', label: 'other' });
+  assert.deepEqual(result, { ok: true, already: true, bound: 'other', label: 'other', cwd: '' });
   assert.equal(harness.calls.length, 0);
 });
 
@@ -331,7 +343,7 @@ test('目标项已是选中项时：只发 Escape 收起下拉，不重复点击
     },
   });
   const result = await harness.api.navigateAutomationWorkspace({ cwd: 'D:\\Coding\\Project\\other\\njgl', workspace: '' });
-  assert.deepEqual(result, { ok: true, already: true, bound: 'njgl', label: 'njgl' });
+  assert.deepEqual(result, { ok: true, already: true, bound: 'njgl', label: 'njgl', cwd: 'D:\\Coding\\Project\\other\\njgl' });
   assert.equal(harness.calls.some((call) => call.type === 'send' && call.params.key === 'Escape'), true);
   assert.equal(harness.calls.some((call) => call.from === 'automation:workspacePickerItem'), false);
 });
@@ -364,7 +376,7 @@ test('同名分组只给了 workspace 名时要求改用 cwd 精确指定；给�
   );
   const byCwd = navHarness(SURFACE_BASE, handlers);
   const result = await byCwd.api.navigateAutomationWorkspace({ cwd: 'D:/Work/dup-a', workspace: '' });
-  assert.deepEqual(result, { ok: true, bound: 'dup', label: 'dup' });
+  assert.deepEqual(result, { ok: true, bound: 'dup', label: 'dup', cwd: 'D:\\Work\\dup-a' });
   const pick = byCwd.calls.find((call) => call.from === 'automation:workspacePickerItem');
   assert.deepEqual({ x: pick.x, y: pick.y }, { x: 781, y: 634 });
 });
@@ -376,4 +388,75 @@ test('导航实现不再包含侧栏 hover 入口（无悬停兜底）', () => {
   assert.equal(source.includes('workspaceHover'), false);
   assert.equal(daemonSource.includes('automation:workspaceHover'), false);
   assert.equal(daemonSource.includes('automation:workspaceNewTask'), false);
+});
+
+test('选择器缺失（新建任务页没有下拉入口）时降级放行，返回 deferred 交给落库后复核', async () => {
+  const harness = navHarness(Object.assign({}, SURFACE_BASE, { pickerTrigger: null, pickerItems: [], boundWorkspace: '选择分组' }));
+  const result = await harness.api.navigateAutomationWorkspace({ cwd: 'D:/Coding/Project/other/njgl', workspace: '' });
+  assert.deepEqual(result, { ok: false, deferred: true, reason: 'picker-unavailable', cwd: 'D:/Coding/Project/other/njgl', name: '', label: '' });
+  assert.equal(harness.calls.filter((call) => call.type === 'click').length, 0);
+  assert.equal(harness.logs.includes('session:workspace:picker-unavailable'), true);
+});
+
+test('选择器点击后仍未展开时同样降级放行（reason=picker-not-open）', async () => {
+  const harness = navHarness(SURFACE_BASE, {
+    click(from, x, y, apply) {
+      // 点开了触发按钮，但下拉始终没有候选项
+      if (from !== 'automation:openWorkspacePicker') throw new Error('unexpected click ' + from);
+    },
+  });
+  const result = await harness.api.navigateAutomationWorkspace({ cwd: '', workspace: 'njgl' });
+  assert.deepEqual(result, { ok: false, deferred: true, reason: 'picker-not-open', cwd: '', name: 'njgl', label: 'njgl' });
+  assert.equal(harness.logs.includes('session:workspace:picker-not-open'), true);
+});
+
+test('发送后复核：目标 cwd 为空时跳过；落库 cwd 归一化后一致（Windows 大小写不敏感）则通过', async () => {
+  const skipped = navHarness(SURFACE_BASE);
+  const r0 = await skipped.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-1', expectedCwd: '', deferredReason: 'picker-unavailable' });
+  assert.deepEqual(r0, { ok: true, skipped: true });
+  assert.equal(skipped.calls.some((call) => call.type === 'sql'), false);
+  assert.equal(skipped.logs.includes('session:workspace:db-verify-skipped:picker-unavailable'), true);
+
+  const okHarness = navHarness(SURFACE_BASE, {
+    sqliteQuery(sql, params) {
+      assert.match(sql, /SELECT cwd FROM sessions WHERE id = \?/);
+      assert.deepEqual(params, ['c-9']);
+      return [{ cwd: 'D:\\Coding\\Project\\Other\\NJGL' }];
+    },
+  });
+  const r1 = await okHarness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-9', expectedCwd: 'd:////coding//project/other/njgl/', deferredReason: 'picker-not-open' });
+  assert.deepEqual(r1, { ok: true, cwd: 'D:\\Coding\\Project\\Other\\NJGL' });
+  assert.equal(okHarness.logs.some((line) => line.startsWith('session:workspace:db-verify:ok')), true);
+});
+
+test('发送后复核：落库 cwd 与目标不一致时直接报错（含降级路径）', async () => {
+  const harness = navHarness(SURFACE_BASE, {
+    sqliteQuery() { return [{ cwd: 'D:/Coding/Project/WorkBuddy/2026-12-15-10-00-00' }]; },
+  });
+  await assert.rejects(
+    () => harness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-2', expectedCwd: 'D:/Coding/Project/other/njgl', deferredReason: 'picker-unavailable' }),
+    /会话已创建，但落库工作目录为 D:\/Coding\/Project\/WorkBuddy\/2026-12-15-10-00-00，与目标 D:\/Coding\/Project\/other\/njgl 不一致/
+  );
+  assert.equal(harness.logs.includes('session:workspace:db-verify:mismatch'), true);
+});
+
+test('发送后复核：会话迟迟未落库时超时返回（不抛错），并记日志', async () => {
+  const harness = navHarness(SURFACE_BASE, { sqliteQuery() { return []; } });
+  const result = await harness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-3', expectedCwd: 'D:/Coding/Project/other', timeoutMs: 2000 });
+  assert.equal(result.ok, false);
+  assert.equal(result.timeout, true);
+  assert.equal(harness.logs.some((line) => line.startsWith('session:workspace:db-verify-timeout')), true);
+  // 超时前确实按 250ms 间隔轮询过
+  assert.equal(harness.calls.filter((call) => call.type === 'sql').length, 8);
+});
+
+test('session.create 发送回执确认后调用 sessions.cwd 复核；ensure 对 deferred 结果不因绑定不符而抛错', () => {
+  const sessionSlice = extract("if (op === 'session.create' && !isCodeBuddyProfile() && (detail.cwd || detail.workspace)) {", 'return lastReceipt;');
+  assert.match(sessionSlice, /verifyAutomationSessionWorkspaceCwd\(\{/);
+  assert.match(sessionSlice, /expectedWorkspaceCwd/);
+  const ensureSlice = extract('async function ensureAutomationNewTask', 'const originalDraftText = surface.composerText;');
+  assert.match(ensureSlice, /if \(navigated && navigated\.deferred\)/);
+  assert.match(ensureSlice, /deferredWorkspace/);
+  // 正常路径（非 deferred）仍必须在发送前校验页面绑定
+  assert.match(ensureSlice, /新建任务页当前绑定工作区为/);
 });
