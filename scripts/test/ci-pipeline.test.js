@@ -158,3 +158,28 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
     fs.rmSync(stray, { force: true });
   }
 });
+
+test('macOS 按产品并行构建并复用运行时缓存，避免串行四遍与最高压缩', () => {
+  const macJob = workflow.slice(workflow.indexOf('build-macos:'), workflow.indexOf('smoke-linux:'));
+  assert.ok(macJob.length > 0, '必须能定位 build-macos 作业');
+  assert.match(
+    macJob,
+    /matrix:\s*\n\s*profile: \[workbuddy-cn, workbuddy-ai, codebuddy-cn, codebuddy-intl\]/,
+    'macOS 必须按四个产品拆成并行矩阵',
+  );
+  assert.match(macJob, /WORKDADDY_BUILD_PROFILE: \$\{\{ matrix\.profile \}\}/, '每个矩阵任务只构建对应产品');
+  assert.match(macJob, /actions\/cache@v4/, 'macOS 必须缓存 Node 运行时归档');
+  assert.match(macJob, /key: macos-runtime-/, 'macOS 缓存键必须与 Windows 缓存隔离');
+  assert.match(macJob, /name: WorkDaddy-macOS-\$\{\{ matrix\.profile \}\}/, '每个产品独立上传产物');
+  assert.match(workflow, /pattern: WorkDaddy-macOS-\*/, '发布作业必须按前缀收集四个 macOS 制品');
+  assert.match(macJob, /期望 1 个 macOS 安装包/, '每个矩阵任务只应产出一个 dmg');
+  const mac = read('scripts/build-mac-dmg.sh');
+  const level = mac.match(/hdiutil convert [^\n]*-imagekey zlib-level=(\d+)/);
+  assert.ok(level, 'DMG 压缩级别必须显式固定');
+  assert.ok(Number(level[1]) <= 6, `DMG 压缩级别过高会拖慢构建: zlib-level=${level[1]}`);
+  assert.match(
+    macJob,
+    /stop_smoke\(\) \{[\s\S]*?for _ in \$\(seq 1 20\); do[\s\S]*?kill -9 "\$smoke_pid"/,
+    '冒烟停止必须有限等待并强杀，避免 daemon 不退出时卡住任务',
+  );
+});

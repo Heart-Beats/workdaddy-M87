@@ -691,7 +691,8 @@ chflags hidden "$MOUNT_DIR/.background" "$MOUNT_DIR/.fseventsd" 2>/dev/null || t
 hdiutil detach "$DMG_DEVICE" >/dev/null
 DMG_DEVICE=""
 rm -f "$OUT"
-hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
+# 不采用最高压缩档：体积收益极小却明显拖慢写入；固定 6 档兼顾体积与耗时。
+hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=6 -o "$OUT" >/dev/null
 
 echo "==> 完成: $(ls -lh "$OUT" | awk '{print $5}')"
 echo "    校验: hdiutil attach -nobrowse -readonly '$OUT' 后检查"
