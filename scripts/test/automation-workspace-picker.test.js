@@ -7,6 +7,7 @@
 // DOM/fiber 结构与选择流程，避免升级 WorkBuddy 后工作区绑定再次静默失效。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 
@@ -170,6 +171,10 @@ function navHarness(initial, handlers = {}) {
       calls.push({ type: 'click', from, x, y });
       if (handlers.click) handlers.click(from, x, y, apply, stubs);
     },
+    cdpMouseMove: async (from, x, y) => {
+      calls.push({ type: 'move', from, x, y });
+      if (handlers.move) handlers.move(from, x, y, apply, stubs);
+    },
     cdpSend: async (method, params) => {
       calls.push({ type: 'send', method, params });
       if (handlers.send) handlers.send(method, params, apply, stubs);
@@ -267,7 +272,7 @@ test('选择分组下拉未展开时 pickerItems 为空，仍给出触发按钮�
   assert.equal(result.boundWorkspace, 'other');
 });
 
-test('未在新建任务页时：只暴露顶部常驻「新建任务」页签按钮，不含侧栏 hover 入口', () => {
+test('未在新建任务页时：只暴露顶部常驻「新建任务」页签按钮，侧栏入口只作旧版兜底', () => {
   const { documentValue } = newTaskDocument({ topButton: true, noPicker: true });
   const result = probe(documentValue);
   assert.equal(result.newTaskReady, false);
@@ -275,7 +280,12 @@ test('未在新建任务页时：只暴露顶部常驻「新建任务」页签�
   assert.equal(result.pickerTrigger, null);
   assert.equal(result.pickerItems.length, 0);
   const expression = surfaceExpression(false);
-  assert.equal(expression.includes('workspace-new-task-button'), false);
+  // 常驻入口候选里不能混入 hover-only 的侧栏按钮
+  const candidatesLine = expression.split('\n').find((line) => line.includes('var candidates=')) || '';
+  assert.equal(candidatesLine.includes('workspace-new-task-button'), false);
+  // 侧栏入口只作为选择器不可用时的旧版兜底来源暴露
+  assert.match(expression, /legacyWorkspaces:legacyWorkspaceList/);
+  assert.deepEqual(result.legacyWorkspaces, []);
 });
 
 test('cwd 匹配：正/反斜杠、尾部分隔符归一化后精确比对；workspace 名只比 label', () => {
@@ -356,7 +366,7 @@ test('选择器里没有目标工作区时报错，并列出可选分组', async
   });
   await assert.rejects(
     () => harness.api.navigateAutomationWorkspace({ cwd: '', workspace: 'Hello World' }),
-    /未在分组选择器中找到工作区 Hello World（可选：other, redmiK40, njgl, Switch2Android, CodexUsageMonitor, rpa-ui_detection_model）/
+    /未在分组选择器中找到工作区 Hello World 可选 other, redmiK40, njgl, Switch2Android, CodexUsageMonitor, rpa-ui_detection_model/
   );
 });
 
@@ -372,7 +382,7 @@ test('同名分组只给了 workspace 名时要求改用 cwd 精确指定；给�
   const byName = navHarness(SURFACE_BASE, handlers);
   await assert.rejects(
     () => byName.api.navigateAutomationWorkspace({ cwd: '', workspace: 'dup' }),
-    /分组选择器中有多个匹配的工作区 dup，请改用 cwd 精确指定/
+    /分组选择器中有多个匹配的工作区 dup 请改用 cwd 精确指定/
   );
   const byCwd = navHarness(SURFACE_BASE, handlers);
   const result = await byCwd.api.navigateAutomationWorkspace({ cwd: 'D:/Work/dup-a', workspace: '' });
@@ -381,13 +391,13 @@ test('同名分组只给了 workspace 名时要求改用 cwd 精确指定；给�
   assert.deepEqual({ x: pick.x, y: pick.y }, { x: 781, y: 634 });
 });
 
-test('导航实现不再包含侧栏 hover 入口（无悬停兜底）', () => {
-  const source = extract('async function navigateAutomationWorkspace', 'async function closeAutomationWorkspacePicker');
-  assert.equal(source.includes('cdpMouseMove'), false);
-  assert.equal(source.includes('workspace-new-task-button'), false);
-  assert.equal(source.includes('workspaceHover'), false);
-  assert.equal(daemonSource.includes('automation:workspaceHover'), false);
-  assert.equal(daemonSource.includes('automation:workspaceNewTask'), false);
+test('侧栏 hover 入口只保留在旧版兜底里，主路径仍走分组选择器', () => {
+  const navSource = extract('async function navigateAutomationWorkspace', 'async function closeAutomationWorkspacePicker');
+  assert.equal(navSource.includes('cdpMouseMove'), false);
+  assert.match(navSource, /navigateLegacyWorkspace\(\{/);
+  const legacySource = extract('async function navigateLegacyWorkspace', '// 把「新建任务」页切到指定工作区');
+  assert.match(legacySource, /cdpMouseMove\('automation:workspaceHover'/);
+  assert.match(legacySource, /automation:workspaceNewTask/);
 });
 
 test('选择器缺失（新建任务页没有下拉入口）时降级放行，返回 deferred 交给落库后复核', async () => {
@@ -410,10 +420,39 @@ test('选择器点击后仍未展开时同样降级放行（reason=picker-not-op
   assert.equal(harness.logs.includes('session:workspace:picker-not-open'), true);
 });
 
+test('选择器不可用时回退旧版侧栏分组：悬停后点分组自己的新建任务并校验绑定', async () => {
+  const entry = { cwd: 'D:\\Old\\proj', displayName: 'proj', groupKey: 'g', header: { x: 60, y: 200 }, button: { x: 200, y: 200 }, clickable: false };
+  const harness = navHarness(Object.assign({}, SURFACE_BASE, { pickerTrigger: null, boundWorkspace: '选择分组', legacyWorkspaces: [entry] }), {
+    move(from, x, y, apply) {
+      assert.equal(from, 'automation:workspaceHover');
+      apply({ legacyWorkspaces: [Object.assign({}, entry, { clickable: true })] });
+    },
+    click(from, x, y, apply) {
+      if (from === 'automation:workspaceNewTask') apply({ boundWorkspace: 'proj', boundWorkspaceFull: 'proj' });
+    },
+  });
+  const result = await harness.api.navigateAutomationWorkspace({ cwd: 'D:////Old//proj', workspace: '' });
+  assert.deepEqual(result, { ok: true, bound: 'proj', label: 'proj', cwd: 'D:\\Old\\proj' });
+  assert.equal(harness.logs.includes('session:workspace:legacy-fallback'), true);
+  assert.deepEqual(
+    harness.calls.filter((call) => call.type === 'move' || call.from).slice(0, 2).map((call) => call.type + ':' + call.from),
+    ['move:automation:workspaceHover', 'click:automation:workspaceNewTask']
+  );
+});
+
+test('旧版兜底里没有目标分组时仍降级放行（deferred，交给落库复核）', async () => {
+  const entry = { cwd: 'D:\\Old\\proj', displayName: 'proj', header: { x: 1, y: 2 }, button: { x: 3, y: 4 }, clickable: false };
+  const harness = navHarness(Object.assign({}, SURFACE_BASE, { pickerTrigger: null, legacyWorkspaces: [entry] }));
+  const result = await harness.api.navigateAutomationWorkspace({ cwd: '', workspace: 'missing' });
+  assert.equal(result.deferred, true);
+  assert.equal(result.reason, 'picker-unavailable');
+  assert.equal(harness.logs.includes('session:workspace:legacy-miss'), true);
+});
+
 test('发送后复核：目标 cwd 为空时跳过；落库 cwd 归一化后一致（Windows 大小写不敏感）则通过', async () => {
   const skipped = navHarness(SURFACE_BASE);
   const r0 = await skipped.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-1', expectedCwd: '', deferredReason: 'picker-unavailable' });
-  assert.deepEqual(r0, { ok: true, skipped: true });
+  assert.deepEqual(r0, { ok: false, skipped: true });
   assert.equal(skipped.calls.some((call) => call.type === 'sql'), false);
   assert.equal(skipped.logs.includes('session:workspace:db-verify-skipped:picker-unavailable'), true);
 
@@ -435,25 +474,91 @@ test('发送后复核：落库 cwd 与目标不一致时直接报错（含降级
   });
   await assert.rejects(
     () => harness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-2', expectedCwd: 'D:/Coding/Project/other/njgl', deferredReason: 'picker-unavailable' }),
-    /会话已创建，但落库工作目录为 D:\/Coding\/Project\/WorkBuddy\/2026-12-15-10-00-00，与目标 D:\/Coding\/Project\/other\/njgl 不一致/
+    /会话已创建 但落库工作目录为 D:\/Coding\/Project\/WorkBuddy\/2026-12-15-10-00-00 与目标 D:\/Coding\/Project\/other\/njgl 不一致/
   );
   assert.equal(harness.logs.includes('session:workspace:db-verify:mismatch'), true);
 });
 
-test('发送后复核：会话迟迟未落库时超时返回（不抛错），并记日志', async () => {
+test('发送后复核：会话迟迟未落库时超时直接报错（不能静默通过），并记日志', async () => {
   const harness = navHarness(SURFACE_BASE, { sqliteQuery() { return []; } });
-  const result = await harness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-3', expectedCwd: 'D:/Coding/Project/other', timeoutMs: 2000 });
-  assert.equal(result.ok, false);
-  assert.equal(result.timeout, true);
+  await assert.rejects(
+    () => harness.api.verifyAutomationSessionWorkspaceCwd({ conversationId: 'c-3', expectedCwd: 'D:/Coding/Project/other', timeoutMs: 2000 }),
+    /未能在 2 秒内确认会话落库的工作目录 目标 D:\/Coding\/Project\/other 请手动核对/
+  );
   assert.equal(harness.logs.some((line) => line.startsWith('session:workspace:db-verify-timeout')), true);
   // 超时前确实按 250ms 间隔轮询过
   assert.equal(harness.calls.filter((call) => call.type === 'sql').length, 8);
+});
+
+test('能力协议按传入 profileId 动态生成 session.create 说明与示例，不固化默认产品文案', () => {
+  const automation = require('../automation.js');
+  const wbAiZh = automation.capabilityText('zh', 'workbuddy-ai');
+  assert.match(wbAiZh, /WorkBuddy AI 默认目录/, '跨 profile 时客户端名必须跟随传入 profileId');
+  assert.match(wbAiZh, /"cwd": "\/Users\/me\/project"/);
+  const cnZh = automation.capabilityText('zh', 'codebuddy-cn');
+  assert.match(cnZh, /CodeBuddy CN 默认目录/);
+  assert.doesNotMatch(cnZh, /"cwd": "\/Users\/me\/project"/, '没有工作区选择器的产品示例不能带 cwd');
+  const wbAiEn = automation.capabilityText('en', 'workbuddy-ai');
+  assert.match(wbAiEn, /WorkBuddy AI default directory/);
+  // 先渲染不支持工作区的产品，再渲染支持的 profile，不能互相污染。
+  const wbZh = automation.capabilityText('zh', 'workbuddy-cn');
+  assert.match(wbZh, /通过新建任务页底部的分组选择器绑定并校验/);
+  assert.match(wbZh, /"cwd": "\/Users\/me\/project"/);
+});
+
+test('任务包预检/导入与内置任务校验透传 profileId，环境变量仅兜底', () => {
+  const automation = require('../automation.js');
+  const { previewPackage } = require('../automation-packages.js');
+  const { previewImport } = require('../automation-transfer.js');
+  const task = {
+    schemaVersion: 3, id: 'profile-validation', name: 'profile validation', enabled: true,
+    trigger: { type: 'manual' },
+    steps: [{ op: 'session.create', message: '你好', cwd: '/tmp/project' }],
+  };
+  const document = { task };
+  const oldProfileEnv = process.env.WBSWITCH_PROFILE;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-profile-validation-'));
+  try {
+    process.env.WBSWITCH_PROFILE = 'workbuddy-cn';
+    const blocked = previewPackage(document, { runtime: { profileId: 'codebuddy-cn' } });
+    assert.equal(blocked.compatible, false);
+    assert.ok(blocked.issues.some(issue => issue.code === 'invalid_task' && /不支持为自动化新会话指定工作目录或工作区/.test(issue.message)), 'CodeDaddy 预检必须按传入 profileId 拒绝 cwd');
+    const allowed = previewPackage(document, { runtime: { profileId: 'workbuddy-cn' } });
+    assert.equal(allowed.compatible, true, 'WorkBuddy 预检继续允许 cwd');
+
+    const payload = { content: JSON.stringify(task), encoding: 'utf8' };
+    const importedBlocked = previewImport(payload, [], { profileId: 'codebuddy-cn' });
+    assert.equal(importedBlocked.entries[0].compatible, false, '导入预检同样要按 profileId 拒绝');
+    const importedAllowed = previewImport(payload, [], { profileId: 'workbuddy-cn' });
+    assert.equal(importedAllowed.entries[0].compatible, true);
+
+    // 不显式传 profileId 时环境变量仍作为兜底。
+    assert.equal(previewPackage(document, { runtime: {} }).compatible, true);
+    process.env.WBSWITCH_PROFILE = 'codebuddy-cn';
+    assert.equal(previewPackage(document, { runtime: {} }).compatible, false);
+    process.env.WBSWITCH_PROFILE = 'workbuddy-cn';
+
+    const presetFile = path.join(dir, 'preset.json');
+    fs.writeFileSync(presetFile, JSON.stringify(task));
+    assert.throws(
+      () => automation.installBuiltinTask(dir, presetFile, { id: 'codebuddy-cn', kind: 'codebuddy', apiHost: 'https://www.codebuddy.cn' }),
+      /不支持为自动化新会话指定工作目录或工作区/,
+      '内置任务校验必须使用传入 profile.id，而非环境变量'
+    );
+  } finally {
+    if (oldProfileEnv === undefined) delete process.env.WBSWITCH_PROFILE;
+    else process.env.WBSWITCH_PROFILE = oldProfileEnv;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('session.create 发送回执确认后调用 sessions.cwd 复核；ensure 对 deferred 结果不因绑定不符而抛错', () => {
   const sessionSlice = extract("if (op === 'session.create' && !isCodeBuddyProfile() && (detail.cwd || detail.workspace)) {", 'return lastReceipt;');
   assert.match(sessionSlice, /verifyAutomationSessionWorkspaceCwd\(\{/);
   assert.match(sessionSlice, /expectedWorkspaceCwd/);
+  // 无法复核时必须显式标记，不能默认成功
+  assert.match(sessionSlice, /workspaceVerified/);
+  assert.match(sessionSlice, /session:workspace:unverified/);
   const ensureSlice = extract('async function ensureAutomationNewTask', 'const originalDraftText = surface.composerText;');
   assert.match(ensureSlice, /if \(navigated && navigated\.deferred\)/);
   assert.match(ensureSlice, /deferredWorkspace/);
