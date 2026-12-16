@@ -67,7 +67,8 @@ test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
   assert.match(workflow, /runs-on: ubuntu-latest/);
   assert.match(workflow, /bash scripts\/build-linux-deb\.sh/);
   assert.match(workflow, /build-macos:/);
-  assert.match(workflow, /runs-on: macos-latest/);
+  assert.match(workflow, /runs-on: macos-15-intel/);
+  assert.doesNotMatch(workflow, /runs-on: macos-latest/, 'macOS 作业不能继续使用受限的 arm64 macos-latest 池');
   assert.match(workflow, /bash scripts\/build-mac-dmg\.sh/);
   assert.match(workflow, /WORKDADDY_BUILD_ARCH: \$\{\{ matrix\.arch \}\}/);
   assert.match(workflow, /release\/linux\/\*\.deb/);
@@ -139,7 +140,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 120, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 121, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');
@@ -159,20 +160,16 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   }
 });
 
-test('macOS 按产品并行构建并复用运行时缓存，避免串行四遍与最高压缩', () => {
+test('macOS 单作业固定 Intel runner 并复用运行时缓存，避免 arm64 队列耗尽与最高压缩', () => {
   const macJob = workflow.slice(workflow.indexOf('build-macos:'), workflow.indexOf('smoke-linux:'));
   assert.ok(macJob.length > 0, '必须能定位 build-macos 作业');
-  assert.match(
-    macJob,
-    /matrix:\s*\n\s*profile: \[workbuddy-cn, workbuddy-ai, codebuddy-cn, codebuddy-intl\]/,
-    'macOS 必须按四个产品拆成并行矩阵',
-  );
-  assert.match(macJob, /WORKDADDY_BUILD_PROFILE: \$\{\{ matrix\.profile \}\}/, '每个矩阵任务只构建对应产品');
+  assert.match(macJob, /runs-on: macos-15-intel/, '必须固定 Intel runner 避开容量受限的 arm64 池');
+  assert.doesNotMatch(macJob, /matrix:/, 'macOS 必须保持单作业：4 个并行任务会同时抢 4 台稀缺 runner');
   assert.match(macJob, /actions\/cache@v4/, 'macOS 必须缓存 Node 运行时归档');
   assert.match(macJob, /key: macos-runtime-/, 'macOS 缓存键必须与 Windows 缓存隔离');
-  assert.match(macJob, /name: WorkDaddy-macOS-\$\{\{ matrix\.profile \}\}/, '每个产品独立上传产物');
-  assert.match(workflow, /pattern: WorkDaddy-macOS-\*/, '发布作业必须按前缀收集四个 macOS 制品');
-  assert.match(macJob, /期望 1 个 macOS 安装包/, '每个矩阵任务只应产出一个 dmg');
+  assert.match(macJob, /期望 4 个 macOS 安装包/, '单作业应产出四个产品的 dmg');
+  assert.match(macJob, /name: WorkDaddy-macOS\n/, '单作业上传制品名必须保持 WorkDaddy-macOS');
+  assert.match(workflow, /pattern: WorkDaddy-macOS\n/, '发布作业必须按原名收集 macOS 制品');
   const mac = read('scripts/build-mac-dmg.sh');
   const level = mac.match(/hdiutil convert [^\n]*-imagekey zlib-level=(\d+)/);
   assert.ok(level, 'DMG 压缩级别必须显式固定');
