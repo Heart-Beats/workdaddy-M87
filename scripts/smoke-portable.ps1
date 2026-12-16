@@ -276,6 +276,20 @@ foreach ($product in $products) {
         # CI 没有安装客户端时 CDP 不可达，只验证服务端；面板检查记录为跳过。
         $result.panel = 'skip-no-renderer'
       }
+    } else {
+      # 失败时把启动器 / watchdog / daemon 的日志尾部打到 CI 输出里，
+      # 否则只剩一行 status=fail，无法判断是没启动、启动报错还是端口不对。
+      $detail = if ($status) { "ok=$($status.ok) profile=$($status.profile.id)" } else { '无响应' }
+      Write-Host ("[smoke] {0}: {1} 秒内未就绪 ui={2}（{3}）" -f $base, $StartupTimeoutSeconds, $uiPort, $detail)
+      foreach ($logName in @('launcher.log', 'watchdog.log', 'daemon.log')) {
+        $logPath = Join-Path $dataDir $logName
+        if (Test-Path -LiteralPath $logPath) {
+          Write-Host ("[smoke] {0}: {1} 尾部:" -f $base, $logName)
+          Get-Content -LiteralPath $logPath -Tail 15 -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host ("[smoke]   " + $_)
+          }
+        }
+      }
     }
   } finally {
     $result.residual = Stop-SmokeInstance $dataDir $uiPort $process

@@ -160,6 +160,18 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   }
 });
 
+test('原生启动入口先拉起后台服务再探测客户端，保证无客户端环境冒烟可验证', () => {
+  const launcher = read('scripts/win-launcher.js');
+  const start = launcher.indexOf('async function nativeStartupMain()');
+  const end = launcher.indexOf('// ---------- legacy script entry ----------');
+  assert.ok(start > 0 && end > start, '必须能定位 nativeStartupMain');
+  const body = launcher.slice(start, end);
+  const daemonAt = body.indexOf('await ensureDaemonNative(nodeBin)');
+  const discoverAt = body.indexOf('findWorkBuddyNative()');
+  assert.ok(daemonAt > 0, '原生入口必须调用 ensureDaemonNative');
+  assert.ok(discoverAt > daemonAt, '必须先启动 daemon 再探测客户端（CI 冒烟环境未安装客户端）');
+});
+
 test('macOS 单作业固定 Intel runner 并复用运行时缓存，避免 arm64 队列耗尽与最高压缩', () => {
   const macJob = workflow.slice(workflow.indexOf('build-macos:'), workflow.indexOf('smoke-linux:'));
   assert.ok(macJob.length > 0, '必须能定位 build-macos 作业');
