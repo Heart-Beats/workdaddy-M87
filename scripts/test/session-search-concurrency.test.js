@@ -244,10 +244,13 @@ test('全量索引对单个项目目录权限错误跳过并记录，不中止�
   fs.mkdirSync(blocked, { recursive: true });
   fs.writeFileSync(path.join(good, 'good-1.jsonl'), '{"text":"ok"}\n');
   fs.writeFileSync(path.join(blocked, 'blocked-1.jsonl'), '{"text":"hidden"}\n');
+  // 实现内部会把数据根 realpath 成磁盘真实大小写，补丁比较前必须同样规范化；
+  // 否则在 TEMP 大小写与磁盘不一致的环境（CI）里比较永远不相等，补丁不命中。
+  const blockedCanonical = await fs.promises.realpath(blocked);
   const originalReaddir = fs.promises.readdir;
   const reported = [];
   fs.promises.readdir = async function patchedReaddir(dir, options) {
-    if (path.resolve(String(dir)) === path.resolve(blocked)) {
+    if (path.resolve(String(dir)) === path.resolve(blockedCanonical)) {
       const error = new Error('EACCES: permission denied');
       error.code = 'EACCES';
       throw error;
