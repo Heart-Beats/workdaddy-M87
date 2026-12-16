@@ -226,3 +226,42 @@ test('存储：不建用不到的 uid 索引，同毫秒转移不虚报 closed',
   db.close();
   assert.equal(indexes.length, 0, 'uid 索引没有查询用到，升级时清掉');
 });
+
+test('存储：重放已收尾的同一时刻不复活旧段', async (t) => {
+  const { store } = temporaryStore(t);
+  // a 从 T0 起、在 T0+DAY 收尾，之后归 b。崩溃后补账会拿同一个 at 重放。
+  await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-a' }], targetUid: 'account-b', at: T0 });
+  await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-b' }], targetUid: 'account-c', at: T0 + DAY });
+  const replayed = await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-a' }], targetUid: 'account-b', at: T0 });
+  assert.equal(replayed.opened, 0, '同一时刻已有收尾段时不产生新语句');
+  const periods = (await store.listOwnerPeriods(['s1'])).get('s1');
+  assert.deepEqual(periods.map((item) => [item.uid, item.fromAt, item.toAt]), [
+    ['account-b', T0, T0 + DAY],
+    ['account-c', T0 + DAY, null],
+  ], '重放不能把已经收尾的段重新打开，否则后一个账号的时段会被前一个吞掉');
+  assert.equal(resolveOwnerAt(periods, T0 + DAY + 1), 'account-c');
+});
+
+test('存储：补记时刻早于已有段时，新段收在下一个段起点', async (t) => {
+  const { store } = temporaryStore(t);
+  // 先有一条更晚开始的段（例如客户端自己先切过一次），再补记更早的一次转移。
+  await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-b' }], targetUid: 'account-c', at: T0 + 2 * DAY });
+  await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-a' }], targetUid: 'account-b', at: T0 });
+  const periods = (await store.listOwnerPeriods(['s1'])).get('s1');
+  assert.deepEqual(periods.map((item) => [item.uid, item.fromAt, item.toAt]), [
+    ['account-b', T0, T0 + 2 * DAY],
+    ['account-c', T0 + 2 * DAY, null],
+  ], '补记出来的段必须在下一个段起点收尾，不能留成永不收尾的开口段');
+  assert.equal(resolveOwnerAt(periods, T0 + DAY), 'account-b');
+  assert.equal(resolveOwnerAt(periods, T0 + 3 * DAY), 'account-c', '否则之后所有时间都会被第一次补记兜底命中');
+});
+
+test('存储：同一时刻同一目标重复记账不新增段', async (t) => {
+  const { store } = temporaryStore(t);
+  await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-a' }], targetUid: 'account-b', at: T0 });
+  const again = await store.recordOwnershipTransfer({ rows: [{ id: 's1', uid: 'account-a' }], targetUid: 'account-b', at: T0 });
+  assert.equal(again.opened, 0, '幂等重放不产生语句');
+  const periods = (await store.listOwnerPeriods(['s1'])).get('s1');
+  assert.equal(periods.length, 1, '同一 (会话, from_at) 只能有一段');
+  assert.equal(periods[0].uid, 'account-b');
+});
