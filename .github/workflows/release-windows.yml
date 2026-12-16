@@ -343,15 +343,14 @@ jobs:
           path: release/linux/*.deb
 
   build-macos:
-    name: Build macOS dmg packages (${{ matrix.profile }})
+    name: Build macOS dmg packages
     needs: plan
     if: needs.plan.outputs.release == 'true'
-    runs-on: macos-latest
+    # macos-latest 指向 arm64 池，容量受限时会排队十几分钟后被取消
+    # （The job was not acquired by Runner of type hosted）；固定 Intel 池
+    # 避开 arm64 争抢，产物仍同时内含 arm64 与 x64 两套运行时。
+    runs-on: macos-15-intel
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [workbuddy-cn, workbuddy-ai, codebuddy-cn, codebuddy-intl]
 
     steps:
       - name: Checkout
@@ -376,7 +375,6 @@ jobs:
       - name: Build dmg packages
         env:
           WORKDADDY_BUILD_VERSION: ${{ needs.plan.outputs.version }}
-          WORKDADDY_BUILD_PROFILE: ${{ matrix.profile }}
           WORKDADDY_SKIP_FINDER: '1'
         run: |
           set -o pipefail
@@ -390,19 +388,15 @@ jobs:
         shell: bash
         env:
           WORKDADDY_BUILD_VERSION: ${{ needs.plan.outputs.version }}
-          WORKDADDY_BUILD_PROFILE: ${{ matrix.profile }}
         run: |
           set -euo pipefail
           exec > >(tee -a "$PWD/mac-verify.log") 2>&1
           shopt -s nullglob
           dmgs=(release/macos/*-"${WORKDADDY_BUILD_VERSION}".dmg)
-          if [ "${#dmgs[@]}" -ne 1 ]; then
-            echo "期望 1 个 macOS 安装包，实际 ${#dmgs[@]} 个"
+          if [ "${#dmgs[@]}" -ne 4 ]; then
+            echo "期望 4 个 macOS 安装包，实际 ${#dmgs[@]} 个"
             exit 1
           fi
-          expected="$(node -p "require('./scripts/profiles.js').packageNameFor(process.argv[1])" "$WORKDADDY_BUILD_PROFILE")-${WORKDADDY_BUILD_VERSION}.dmg"
-          actual="$(basename "${dmgs[0]}")"
-          [ "$actual" = "$expected" ] || { echo "安装包名称与 profile ${WORKDADDY_BUILD_PROFILE} 不匹配: ${actual} != ${expected}"; exit 1; }
           for dmg in "${dmgs[@]}"; do
             hdiutil imageinfo "$dmg" >/dev/null
           done
@@ -489,7 +483,7 @@ jobs:
       - name: Upload macOS packages
         uses: actions/upload-artifact@v4
         with:
-          name: WorkDaddy-macOS-${{ matrix.profile }}
+          name: WorkDaddy-macOS
           if-no-files-found: error
           retention-days: 14
           path: release/macos/*.dmg
@@ -817,7 +811,7 @@ jobs:
         if: steps.plan.outputs.release == 'true'
         uses: actions/download-artifact@v4
         with:
-          pattern: WorkDaddy-macOS-*
+          pattern: WorkDaddy-macOS
           path: release/macos
           merge-multiple: true
 
