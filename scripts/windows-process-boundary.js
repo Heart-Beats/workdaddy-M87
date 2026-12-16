@@ -273,6 +273,17 @@ function cimProcessRecordError(row, error) {
   };
 }
 
+// CIM/WMI 的 ObjectNotFound 在中文 Windows 上只有「找不到」四个字，既没有 HRESULT
+// 也没有 not found。进程在枚举途中退出时 GetOwner 回的就是这句，必须认成「已消失」，
+// 否则退出客户端、恢复共享池备份会被判成「进程状态无法确认」而永久失败关闭。
+// 只看整句结尾：Resolve-Path 的「找不到路径 '…'。」是另一类错误，仍要按失败处理。
+function isCimObjectMissingText(message) {
+  const text = String(message || '').trim();
+  if (!text) return false;
+  if (/(0x80041002|ObjectNotFound|not found)/i.test(text)) return true;
+  return /(?:^|[\s:：])(找不到|未找到)$/.test(text);
+}
+
 function parseCimProcessResultDetailed(result, options = {}) {
   const failed = (code, message) => createProcessEnumeration({
     processes: [], skipped: 0, errors: [{ code, message }], complete: false,
@@ -283,7 +294,7 @@ function parseCimProcessResultDetailed(result, options = {}) {
   }
   if (result.status !== 0) {
     const detail = String(result.stderr || '').trim();
-    if (options.allowTransientNotFound && /(0x80041002|ObjectNotFound|not found)/i.test(detail)) {
+    if (options.allowTransientNotFound && isCimObjectMissingText(detail)) {
       // 明确确认对象不存在：这是完整的空结果，而不是读取失败。
       return createProcessEnumeration({ processes: [], skipped: 0, errors: [], complete: true });
     }
@@ -306,9 +317,14 @@ function parseCimProcessResultDetailed(result, options = {}) {
       const detail = row.WorkDaddyProcessError;
       const pid = Number.isSafeInteger(detail.ProcessId) && detail.ProcessId > 0 ? detail.ProcessId : null;
       const name = typeof detail.Name === 'string' && detail.Name.trim() ? detail.Name.trim() : '';
+      const message = String(detail.Message || '进程记录无法验证');
+      // 进程在枚举途中退出时 GetOwner 只会回「找不到」。旧版 helper 不认识中文
+      // not found，会把它当成「无法验证的行」，让退出客户端和恢复备份永久失败关闭。
+      // 这里只放过「对象已不存在」这一种文本，其余不可读行仍然失败关闭。
+      if (options.allowTransientNotFound && isCimObjectMissingText(message)) continue;
       errors.push({
         code: String(detail.Code || 'unreadable-process'),
-        message: String(detail.Message || '进程记录无法验证'),
+        message,
         ...(pid ? { pid } : {}),
         ...(name ? { name } : {}),
       });
@@ -771,6 +787,7 @@ module.exports = {
   nativeLauncherFileName,
   installRootsOf,
   isForeignProductInstall,
+  isCimObjectMissingText,
   profileExclusiveBinaryNames,
   officialInstallEntry,
   resolveNativeLauncher,

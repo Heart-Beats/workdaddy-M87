@@ -2,6 +2,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const path = require('path');
 
 const WINDOWS_TRANSIENT_CODES = new Set(['UNKNOWN', 'EPERM', 'EACCES', 'EBUSY', 'EMFILE', 'ENFILE']);
 
@@ -112,4 +113,65 @@ function renameWithRetry(from, to, options = {}) {
   throw lastError;
 }
 
-module.exports = { replaceFileWithRetry, renameWithRetry, WINDOWS_TRANSIENT_CODES };
+function existsError(target) {
+  const error = new Error('目标已存在: ' + target);
+  error.code = 'EEXIST';
+  return error;
+}
+
+function lstatOrNull(fileSystem, target) {
+  try { return fileSystem.lstatSync(target); } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+// 逐项复制目录树。不用 fs.cpSync：在 Windows 上对包含非 ASCII 字符的路径递归
+// 调用 cpSync 会直接让 Node 进程异常终止（0xC0000409），中文项目目录必现。
+// 链接按链接复制，不跟随；目标已存在时统一按 EEXIST 抛错（悬空链接用 lstat
+// 检测，existsSync 会对它返回 false）。部分失败时清理本次创建的目录与文件。
+function copyTreeSync(source, target, options = {}) {
+  const fileSystem = options.fs || fs;
+  const created = { files: [], dirs: [] };
+  try {
+    copyEntry(source, target, fileSystem, created);
+  } catch (error) {
+    for (const file of created.files.reverse()) {
+      try { fileSystem.unlinkSync(file); } catch (_) {}
+    }
+    for (const dir of created.dirs.reverse()) {
+      try { fileSystem.rmdirSync(dir); } catch (_) {}
+    }
+    throw error;
+  }
+}
+
+function copyEntry(source, target, fileSystem, created) {
+  const stat = fileSystem.lstatSync(source);
+  if (stat.isSymbolicLink()) {
+    if (lstatOrNull(fileSystem, target)) throw existsError(target);
+    fileSystem.symlinkSync(fileSystem.readlinkSync(source), target);
+    created.files.push(target);
+    return;
+  }
+  if (stat.isDirectory()) {
+    const existing = lstatOrNull(fileSystem, target);
+    if (existing) {
+      if (!existing.isDirectory()) throw existsError(target);
+    } else {
+      fileSystem.mkdirSync(target, { recursive: true, mode: 0o700 });
+      created.dirs.push(target);
+    }
+    for (const entry of fileSystem.readdirSync(source, { withFileTypes: true })) {
+      copyEntry(path.join(source, entry.name), path.join(target, entry.name), fileSystem, created);
+    }
+    return;
+  }
+  if (lstatOrNull(fileSystem, target)) throw existsError(target);
+  const excl = (fileSystem.constants && fileSystem.constants.COPYFILE_EXCL) || (fs.constants && fs.constants.COPYFILE_EXCL) || 1;
+  fileSystem.copyFileSync(source, target, excl);
+  created.files.push(target);
+  try { fileSystem.utimesSync(target, stat.atime, stat.mtime); } catch (_) {}
+}
+
+module.exports = { replaceFileWithRetry, renameWithRetry, copyTreeSync, WINDOWS_TRANSIENT_CODES };

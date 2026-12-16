@@ -586,9 +586,51 @@ func normalizeProfile(profile string) string {
 	return profileCN
 }
 
+// profileFromLauncherName 按启动器自身文件名判定产品。源码树里四个产品的启动器是
+// 同一份二进制的副本，scripts/profile-id.txt 恒为 workbuddy-cn，无法用它区分产品；
+// 用户直接双击 CodeDaddyCNLauncher.exe（不经 Start-*.cmd、不带 --profile）时，
+// 只能靠 EXE 文件名认领自己的产品。发布包里文件名被改成 <fileBase>Launcher.exe，
+// 与 profile-id.txt 一致，文件名判定同样成立，且在读 profile-id.txt 之前优先。
+func profileFromLauncherName() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return profileFromLauncherBaseName(filepath.Base(exe))
+}
+
+func profileFromLauncherBaseName(exeName string) string {
+	switch strings.ToLower(exeName) {
+	case "workdaddylauncher.exe":
+		return profileCN
+	case "workdaddyailauncher.exe":
+		return profileAI
+	case "codedaddycnlauncher.exe":
+		return profileCodeCN
+	case "codedaddylauncher.exe":
+		return profileCodeIntl
+	}
+	return ""
+}
+
 func readProfile(appDir string) string {
+	launcherName := ""
+	if exe, err := os.Executable(); err == nil {
+		launcherName = filepath.Base(exe)
+	}
+	return readProfileWithLauncher(appDir, launcherName)
+}
+
+// readProfileWithLauncher 显式参数 > 启动器文件名 > profile-id.txt。
+// 启动器名可注入，便于测试在测试二进制名下验证真实产品启动器的优先级。
+func readProfileWithLauncher(appDir, launcherName string) string {
 	if value := argumentValue("--profile"); value != "" {
 		return normalizeProfile(value)
+	}
+	if launcherName != "" {
+		if profile := profileFromLauncherBaseName(filepath.Base(launcherName)); profile != "" {
+			return profile
+		}
 	}
 	data, err := os.ReadFile(filepath.Join(appDir, "scripts", "profile-id.txt"))
 	if err == nil {

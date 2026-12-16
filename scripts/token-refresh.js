@@ -38,10 +38,10 @@ function responseMessage(payload, status) {
 async function refreshAuthToken(auth, options = {}) {
   const original = auth && typeof auth === 'object' ? auth : {};
   const refreshToken = tokenValue(original, 'refreshToken', 'refresh_token');
-  if (!refreshToken) return { ok: false, auth: original, error: '缺少 refresh token，无法刷新' };
+  if (!refreshToken) return { ok: false, auth: original, error: '缺少 refresh token 无法刷新' };
 
   const apiHost = String(options.apiHost || '').replace(/\/$/, '');
-  if (!apiHost) return { ok: false, auth: original, error: '缺少认证 API 地址，无法刷新' };
+  if (!apiHost) return { ok: false, auth: original, error: '缺少认证 API 地址 无法刷新' };
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   if (typeof fetchImpl !== 'function') return { ok: false, auth: original, error: '当前运行时不支持 fetch' };
 

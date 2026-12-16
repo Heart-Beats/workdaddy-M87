@@ -224,13 +224,32 @@ test('执行范围只有两个取值，空值按每账号提交', () => {
   assert.equal(message, '已改为只跑一次');
 });
 
-test('会话任务列表按钮跟在分段控件后面，不再顶到行尾', () => {
-  const rowStart = injectSource.indexOf('id="wbs-sess-official-scope"');
+test('会话任务列表按钮跟在执行范围下拉后面，两者都靠左', () => {
+  const rowStart = injectSource.indexOf('id="wbs-sess-syncbar"');
   const rowEnd = injectSource.indexOf('id="wbs-sess-export-progress"', rowStart);
-  assert.ok(rowStart > 0 && rowEnd > rowStart, '找不到执行范围行');
+  assert.ok(rowStart > 0 && rowEnd > rowStart, '找不到同步定时任务行');
   const row = injectSource.slice(rowStart, rowEnd);
-  const seg = row.indexOf('id="wbs-sess-official-scope-seg"');
+  // 执行范围用主题化下拉，不再是分段按钮：主界面一行要放得下开关、范围与列表入口。
+  const scope = row.indexOf('id="wbs-sess-official-scope-select"');
+  const toggle = row.indexOf('id="wbs-sess-auto-automations"');
   const list = row.indexOf('id="wbs-sess-official-list"');
-  assert.ok(seg > 0 && list > seg, '列表按钮必须排在分段控件之后，保持左对齐');
+  assert.ok(toggle > 0 && scope > toggle && list > scope, '顺序必须是开关 → 执行范围 → 会话任务列表');
   assert.doesNotMatch(injectSource, /#wbs-sess-official-list\{margin-left:auto\}/, '不能用 margin-left:auto 把它推到右边');
+  // 这一行必须在会话页主界面，不在同步设置弹窗里：弹窗只留同步方式与目标账号。
+  const dialogStart = injectSource.indexOf('id="wbs-sess-settings-modal"');
+  const dialogEnd = injectSource.indexOf('id="wbs-sess-export-progress"', dialogStart);
+  const dialog = injectSource.slice(dialogStart, dialogEnd);
+  assert.doesNotMatch(dialog, /id="wbs-sess-auto-automations"/, '同步定时任务不能再塞进同步设置弹窗');
+});
+
+test('入口与窗口标题写定时任务列表，不再叫会话任务列表', () => {
+  // 这个入口进去看的是「定时任务会在哪个账号重跑」，叫会话任务列表会让人以为
+  // 它和左边的会话列表是同一份东西。
+  assert.match(injectSource, /id="wbs-sess-official-list"[^>]*aria-label="定时任务列表"/);
+  assert.match(injectSource, /id="wbs-sess-official-list"[^>]*title="定时任务列表"/);
+  assert.match(injectSource, /<span class="wbs-sess-official-label">定时任务列表<\/span>/);
+  assert.match(injectSource, /id="wbs-oat-title">定时任务列表</);
+  assert.doesNotMatch(injectSource, /会话任务列表/, '旧名不能再出现在界面文案与注释里');
+  // 英文词条跟着改名，否则英文环境下按钮还是中文。
+  assert.match(injectSource, /'定时任务列表': 'Scheduled task list'/);
 });

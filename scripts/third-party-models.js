@@ -15,7 +15,7 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const str = value => typeof value === 'string' ? value.trim() : '';
 
 function readJson(file) {
-  if (fs.statSync(file).size > MAX_JSON_BYTES) throw new Error('CC Switch 配置过大，无法读取');
+  if (fs.statSync(file).size > MAX_JSON_BYTES) throw new Error('CC Switch 配置过大 无法读取');
   try { return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')); }
   catch (_) { throw new Error('CC Switch 配置不是有效 JSON'); }
 }
@@ -139,11 +139,11 @@ function convertProvider(provider, env = process.env) {
       if (id.length > 256 || /[\x00-\x1f]/.test(id)) throw new Error('模型名无效');
       if (meta.authBinding && !str(key)) throw new Error('账号登录授权不能作为 API Key 导入');
       const apiKey = secret(key, env);
-      if (!apiKey) throw new Error('缺少 API Key，或环境变量尚未配置（OAuth 登录不能直接导入）');
+      if (!apiKey) throw new Error('缺少 API Key 或环境变量尚未配置 且 OAuth 登录不能直接导入');
       if (apiKey.length > 20000) throw new Error('API Key 格式无效');
       if (!['openai_chat', 'openai_responses', 'anthropic', 'gemini_native'].includes(format)) throw new Error('此供应商协议暂不支持');
       const url = chatEndpoint(base, format);
-      const model = { id, name: label + ' · ' + (str(details.name) || id), vendor: 'Custom', url, apiKey,
+      const model = { id, name: label + ' ' + (str(details.name) || id), vendor: 'Custom', url, apiKey,
         useCustomProtocol: false, supportsToolCall: details.tool_call !== false, supportsImages: !!details.images, supportsReasoning: !!details.reasoning };
       for (const [field, value] of [['maxInputTokens', details.context], ['maxOutputTokens', details.output]]) {
         if (Number.isSafeInteger(value) && value > 0) model[field] = value;
@@ -175,18 +175,18 @@ function convertProvider(provider, env = process.env) {
     } else if (type === 'opencode') {
       const opts = object(config.options);
       const format = { '@ai-sdk/openai-compatible': 'openai_chat', '@ai-sdk/openai': 'openai_responses', '@ai-sdk/anthropic': 'anthropic', '@ai-sdk/google': 'gemini_native' }[config.npm];
-      if (Object.keys(object(opts.headers)).length) throw new Error('包含额外认证请求头，不能直接导入');
+      if (Object.keys(object(opts.headers)).length) throw new Error('包含额外认证请求头 不能直接导入');
       for (const [id, model] of Object.entries(object(config.models))) {
         const d = object(model), limit = object(d.limit);
         add(id, opts.baseURL, opts.apiKey, format, { ...d, context: limit.context, output: limit.output, images: (object(d.modalities).input || []).includes('image') });
       }
     } else if (type === 'openclaw') {
       const format = { 'openai-completions': 'openai_chat', 'openai-responses': 'openai_responses', 'anthropic-messages': 'anthropic', 'google-generative-ai': 'gemini_native' }[config.api];
-      if (Object.keys(object(config.headers)).length) throw new Error('包含额外认证请求头，不能直接导入');
+      if (Object.keys(object(config.headers)).length) throw new Error('包含额外认证请求头 不能直接导入');
       for (const d of Array.isArray(config.models) ? config.models : []) add(d.id, config.baseUrl, config.apiKey, format, { ...d, context: d.contextWindow, output: d.maxTokens, images: (d.input || []).includes('image') });
     } else blocked('此客户端的供应商配置暂不支持导入');
-  } catch (_) { blocked('模型配置格式暂不支持，或包含无法迁移的认证设置'); }
-  if (!rows.length) blocked('未配置明确的模型名；请先在 CC Switch 中填写模型和 API Key');
+  } catch (_) { blocked('模型配置格式暂不支持 或包含无法迁移的认证设置'); }
+  if (!rows.length) blocked('未配置明确的模型名 请先在 CC Switch 中填写模型和 API Key');
   return rows;
 }
 
@@ -205,7 +205,7 @@ async function readCCSwitch(options = {}) {
       if (tables.length) {
         for (const row of await db.all("SELECT key, value FROM settings WHERE key IN ('common_config_claude', 'common_config_codex', 'common_config_gemini')")) common[row.key.replace('common_config_', '')] = row.value;
       }
-    } catch (_) { throw new Error('无法读取 CC Switch 数据库，请关闭 CC Switch 后重试或检查版本'); }
+    } catch (_) { throw new Error('无法读取 CC Switch 数据库 请关闭 CC Switch 后重试或检查版本'); }
   } else {
     const config = object(readJson(source.file));
     for (const [type, manager] of Object.entries(config)) {
@@ -274,11 +274,11 @@ function createThirdPartyImport(options) {
     async import(body) {
       if (!body) throw new Error('未选择有效模型');
       const snapshot = snapshots.get(body.snapshot);
-      if (!snapshot || now() - snapshot.created > 10 * 60 * 1000) throw new Error('模型列表已失效，请重新读取');
+      if (!snapshot || now() - snapshot.created > 10 * 60 * 1000) throw new Error('模型列表已失效 请重新读取');
       if (!Array.isArray(body.ids) || !body.ids.length || body.ids.length > MAX_MODELS || body.ids.some(id => typeof id !== 'string')) throw new Error('未选择有效模型');
       const ids = [...new Set(body.ids)];
       const selected = ids.map(id => snapshot.rows.find(row => row.key === id));
-      if (selected.some(row => !row || !row.model)) throw new Error('模型选择无效，请重新读取');
+      if (selected.some(row => !row || !row.model)) throw new Error('模型选择无效 请重新读取');
       // WorkBuddy has one physical config per model ID. Preserve every selected
       // provider in backups before resolving same-ID conflicts in source order.
       const { writeModelBackup } = require('./lib');

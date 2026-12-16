@@ -11,7 +11,9 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { copyTreeSync } = require('./atomic-file-write.js');
 const { invalidateReadCache } = require('./session-db.js');
+const { invalidateAutoCopyConfigCache } = require('./lib.js');
 
 function text(value) {
   return value == null ? '' : String(value).trim();
@@ -183,6 +185,69 @@ function planSharedPoolDedupe(options = {}) {
   }
 
   return { keep, remove, branches, conflicts, detach, lineages: keep.length };
+}
+
+const MAX_SESSION_ID_LENGTH = 200;
+
+// 与 daemon 的 isValidSessionId 同口径，但在这里本地实现：本模块要能被单元测试
+// 单独 require，不能反向依赖 daemon（daemon 会拉起整个进程环境）。
+// 判定必须比 daemon 更严或相同，否则会出现「daemon 认为是合法 id、函数拒收」的
+// 候选缺口，plan 会因缺少指纹把整组判成 conflicts。
+function isFingerprintableSessionId(id) {
+  if (typeof id !== 'string' || !id || id.length > MAX_SESSION_ID_LENGTH) return false;
+  if (id === '.' || id === '..' || /[\\/\x00-\x1f\x7f]/.test(id)) return false;
+  if (/^[ .]|[ .]$/.test(id) || /[<>:"|?*]/.test(id)) return false;
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(id)) return false;
+  if (/^[A-Za-z]:/.test(id) || path.posix.isAbsolute(id) || path.win32.isAbsolute(id)) return false;
+  return true;
+}
+
+/**
+ * 计算需要读取内容指纹的候选副本集合。
+ *
+ * 这是 planSharedPoolDedupe 候选判定的同源实现：plan 对 candidates.length < 2 的
+ * lineage 直接跳过，所以只有「同一 lineage 里 2 个以上真实存在的成员」才值得读正文。
+ * 之前 daemon 里内联的这段计算与 plan 靠「无指纹 → conflicts」隐式兜底，一旦两边
+ * 口径漂移，多读一份只是变慢，少读一份却会让 plan 失去指纹并误判为冲突。
+ *
+ * config: readAutoCopyConfig() 的返回值，只读 sessions。
+ * rows: [{ id, deleted_at }]，用于剔除数据库里不存在或已删除的会话。
+ *
+ * 返回：
+ *   candidateIds — 需要读快照指纹的会话 id
+ *   membersById  — sessionId -> 该 id 所属全部 lineage 的成员 id 并集。
+ *                  同一 id 出现在多条 lineage 时取并集（而不是后者覆盖前者），
+ *                  否则两条 lineage 的 knownIds 不对称，快照别名找不到文件、
+ *                  指纹为空，plan 会把本可合并的组判成 missing-message-fingerprint。
+ *
+ * branchCopy 成员同样留在候选里：plan 会先把它们移出 candidates 再判定，
+ * 多读一份不会改变判定结果，只是让 daemon 不必重复实现一套 branch 过滤。
+ */
+function sharedPoolFingerprintTargets(config, rows) {
+  const sessions = config && config.sessions && typeof config.sessions === 'object'
+    ? config.sessions : {};
+  const liveIds = new Set();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const id = text(row && row.id);
+    if (!id) continue;
+    if (row.deleted_at !== null && row.deleted_at !== undefined && Number(row.deleted_at) > 0) continue;
+    liveIds.add(id);
+  }
+  const membersById = new Map();
+  for (const lineageId of Object.keys(sessions)) {
+    const lineage = sessions[lineageId];
+    const members = Array.isArray(lineage && lineage.members) ? lineage.members : [];
+    const memberIds = Array.from(new Set(members
+      .map((member) => text(member && member.id))
+      .filter((id) => isFingerprintableSessionId(id) && liveIds.has(id))));
+    if (memberIds.length < 2) continue;
+    for (const id of memberIds) {
+      const existing = membersById.get(id);
+      // 并集而非覆盖：跨 lineage 共享的 id 要能看到所有同源副本，别名才有用。
+      membersById.set(id, existing ? Array.from(new Set(existing.concat(memberIds))) : memberIds.slice());
+    }
+  }
+  return { candidateIds: Array.from(membersById.keys()), membersById };
 }
 
 const BACKUP_DIR_NAME = 'shared-pool-backup';
@@ -424,14 +489,14 @@ function removeFileWithRetry(file, attempts = 3) {
 function assertBackupDbUsable(backupDbPath) {
   if (!looksLikeSqlite(backupDbPath)) {
     throw Object.assign(
-      new Error('共享池备份数据库缺少有效 SQLite 文件头，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      new Error('共享池备份数据库缺少有效 SQLite 文件头 已停止恢复以免覆盖现有数据 ' + backupDbPath),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
   const db = openSqliteReadOnly(backupDbPath);
   if (!db) {
     throw Object.assign(
-      new Error('共享池备份数据库无法打开，已停止恢复以免覆盖现有数据：' + backupDbPath),
+      new Error('共享池备份数据库无法打开 已停止恢复以免覆盖现有数据 ' + backupDbPath),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
@@ -446,7 +511,7 @@ function assertBackupDbUsable(backupDbPath) {
   }
   if (verdict.trim().toLowerCase() !== 'ok') {
     throw Object.assign(
-      new Error('共享池备份数据库未通过完整性校验，已停止恢复以免覆盖现有数据：' + (verdict || '未知结果')),
+      new Error('共享池备份数据库未通过完整性校验 已停止恢复以免覆盖现有数据 ' + (verdict || '未知结果')),
       { code: 'EBADBACKUP', backupDir: path.dirname(backupDbPath), backupDbPath }
     );
   }
@@ -582,7 +647,7 @@ function restoreRecoveryResult(reason, marker, extra = {}) {
     ? '另一个进程仍在执行恢复'
     : reason === 'db-locked'
       ? '会话库仍被官方客户端占用'
-      : 'undo 快照已不存在，无法判断上次覆盖进行到哪一步';
+      : 'undo 快照已不存在 无法判断上次覆盖进行到哪一步';
   return Object.assign({
     recovered: false,
     blocked: reason === 'in-progress' || reason === 'db-locked',
@@ -590,7 +655,7 @@ function restoreRecoveryResult(reason, marker, extra = {}) {
     undoDir,
     dbFileName: marker ? dbFileNameOf(marker.dbFileName) : '',
     sessionDbPath,
-    message: '上次共享池恢复没有完成（' + detail + '）',
+    message: '上次共享池恢复没有完成 ' + detail,
   }, extra);
 }
 
@@ -623,7 +688,7 @@ function recoverInterruptedRestore(appDataDir) {
   const expectedParent = path.resolve(root);
   if (path.dirname(undoDir) !== expectedParent || !path.basename(undoDir).startsWith(RESTORE_UNDO_PREFIX)) {
     throw Object.assign(
-      new Error('共享池恢复标记中的 undo 目录不合法，已停止自动恢复：' + marker.undoDir),
+      new Error('共享池恢复标记中的 undo 目录不合法 已停止自动恢复 ' + marker.undoDir),
       { code: 'EBADRESTOREMARKER', undoDir }
     );
   }
@@ -632,7 +697,7 @@ function recoverInterruptedRestore(appDataDir) {
   const sessionDbPath = marker.sessionDbPath;
   if (!sessionDbPath) {
     throw Object.assign(
-      new Error('共享池恢复标记缺少目标会话库路径，已停止自动恢复'),
+      new Error('共享池恢复标记缺少目标会话库路径 已停止自动恢复'),
       { code: 'EBADRESTOREMARKER', undoDir }
     );
   }
@@ -650,7 +715,7 @@ function recoverInterruptedRestore(appDataDir) {
     }
     if (!fs.existsSync(undoDb)) {
       throw Object.assign(
-        new Error('共享池恢复标记指向的 undo 快照缺少主库：' + undoDb),
+        new Error('共享池恢复标记指向的 undo 快照缺少主库 ' + undoDb),
         { code: 'EBADRESTOREMARKER', undoDir }
       );
     }
@@ -668,11 +733,11 @@ function recoverInterruptedRestore(appDataDir) {
     invalidateSessionDbReadCache(sessionDbPath);
     fsyncSessionDbFiles(sessionDbPath, RESTORE_SIDECARS.filter((suffix) => suffix !== '-journal'));
     if (!inspectSqliteDb(sessionDbPath).usable) {
-      throw new Error('回滚后的会话库未通过完整性校验：' + sessionDbPath);
+      throw new Error('回滚后的会话库未通过完整性校验 ' + sessionDbPath);
     }
   } catch (error) {
     error.undoDir = undoDir;
-    error.message += '；undo 快照仍保留在 ' + undoDir + '，请勿删除';
+    error.message += ' undo 快照仍保留在 ' + undoDir + ' 请勿删除';
     throw error;
   }
   removeRestoreMarker(root);
@@ -737,7 +802,7 @@ function backupSharedPoolState(options = {}) {
       walCopied,
       shmOmitted: true,
       consistent: dbSnapshot === 'vacuum-into',
-      note: '始终只保留最新一份备份。恢复请使用 WorkDaddy 面板的「恢复备份」，它会先关闭 WorkBuddy，再用这些文件覆盖回原位置。',
+      note: '始终只保留最新一份备份 恢复请使用 WorkDaddy 面板的恢复备份 它会先关闭 WorkBuddy 再用这些文件覆盖回原位置',
     }, null, 2), { mode: 0o600 });
     const replaced = fs.existsSync(backupDir);
     let oldDir = '';
@@ -748,7 +813,7 @@ function backupSharedPoolState(options = {}) {
       } catch (error) {
         // 旧备份移不开时绝不能删除：那可能是磁盘上唯一一份可恢复数据。
         throw Object.assign(
-          new Error('无法替换旧备份（' + error.message + '），已保留原备份且未做任何改动'),
+          new Error('无法替换旧备份 ' + error.message + ' 已保留原备份且未做任何改动'),
           { code: 'EBACKUPPRESERVE', oldBackupDir: backupDir }
         );
       }
@@ -761,7 +826,7 @@ function backupSharedPoolState(options = {}) {
         // Windows 上跨卷 rename 会抛 EXDEV（备份目录可能是指向别的盘的 junction）。
         // tempDir 是我们自己的临时目录，复制后删除是安全的。
         if (!error || error.code !== 'EXDEV') throw error;
-        fs.cpSync(tempDir, backupDir, { recursive: true, errorOnExist: true, force: false });
+        copyTreeSync(tempDir, backupDir);
         fs.rmSync(tempDir, { recursive: true, force: true });
       }
     };
@@ -783,7 +848,7 @@ function backupSharedPoolState(options = {}) {
         // 新备份没落位、旧备份也改不回来时，旧备份仍完整地留在 oldDir，
         // 必须把路径告诉用户，不能静默吞掉这次失败。
         throw Object.assign(
-          new Error('新备份未能落位（' + error.message + '），旧备份已保留在 ' + oldDir),
+          new Error('新备份未能落位 ' + error.message + ' 旧备份已保留在 ' + oldDir),
           { code: 'EBACKUPPRESERVE', oldBackupDir: oldDir }
         );
       }
@@ -812,7 +877,7 @@ function restoreSharedPoolState(options = {}) {
   // 覆盖：把结构化原因抛给调用方，由接口层原样告诉面板，而不是伪装成库不可读。
   const interrupted = recoverInterruptedRestore(appDataDir);
   if (interrupted && interrupted.blocked) {
-    throw Object.assign(new Error((interrupted.message || '上次共享池恢复没有完成') + '，已停止本次恢复'), {
+    throw Object.assign(new Error((interrupted.message || '上次共享池恢复没有完成') + ' 已停止本次恢复'), {
       code: 'ERESTOREINTERRUPTED',
       reason: interrupted.reason,
       undoDir: interrupted.undoDir || '',
@@ -907,7 +972,7 @@ function restoreSharedPoolState(options = {}) {
       // 可用的恢复点，绝不能删；路径必须带回给调用方和日志。
       error.undoDir = undoDir;
       error.rollbackFailed = true;
-      error.message += '；回滚也失败，当前库快照已保留在 ' + undoDir + '（' + rollbackError.message + '）';
+      error.message += ' 回滚也失败 当前库快照已保留在 ' + undoDir + ' ' + rollbackError.message;
       error.backupDir = dir;
       throw error;
     }
@@ -925,9 +990,9 @@ function restoreSharedPoolState(options = {}) {
   const verdict = inspectSqliteDb(sessionDbPath);
   if (!verdict.usable) {
     throw Object.assign(
-      new Error('恢复后的会话库未通过完整性校验（'
+      new Error('恢复后的会话库未通过完整性校验 '
         + (verdict.locked ? '库仍被占用' : '数据损坏')
-        + '），已保留 undo 快照与恢复标记：' + sessionDbPath),
+        + ' 已保留 undo 快照与恢复标记 ' + sessionDbPath),
       {
         code: 'ERESTOREINCOMPLETE',
         sessionDbPath,
@@ -978,6 +1043,9 @@ function mergeRestoredSharedPoolMeta(metaPath, backupMeta, patch = {}) {
   fs.writeFileSync(tmp, JSON.stringify(current, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, target);
   try { fs.chmodSync(target, 0o600); } catch (_) {}
+  // 这里绕过 writeMeta：恢复成功后必须主动清掉旧自动同步配置，
+  // 否则 mtime:size 指纹不变时 readAutoCopyConfig 会继续返回恢复前的规则。
+  invalidateAutoCopyConfigCache(path.dirname(target));
   return current;
 }
 
@@ -997,6 +1065,8 @@ function spaceGroupKey(projectPath, userId, isWindows) {
 module.exports = {
   sessionSnapshotFingerprint,
   planSharedPoolDedupe,
+  sharedPoolFingerprintTargets,
+  isFingerprintableSessionId,
   assertBackupDbUsable,
   backupSharedPoolState,
   restoreSharedPoolState,

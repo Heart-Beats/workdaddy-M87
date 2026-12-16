@@ -10,6 +10,69 @@ import (
 	"testing"
 )
 
+func TestProfileFromLauncherBaseName(t *testing.T) {
+	for _, item := range []struct {
+		exeName string
+		want    string
+	}{
+		{"WorkDaddyLauncher.exe", profileCN},
+		{"workdaddylauncher.exe", profileCN},
+		{"WorkDaddyAILauncher.exe", profileAI},
+		{"CodeDaddyCNLauncher.exe", profileCodeCN},
+		{"codedaddycnlauncher.exe", profileCodeCN},
+		{"CodeDaddyLauncher.exe", profileCodeIntl},
+		{"SomeOtherLauncher.exe", ""},
+		{"WorkDaddyLauncher.EXE", profileCN},
+	} {
+		if got := profileFromLauncherBaseName(item.exeName); got != item.want {
+			t.Errorf("launcher %q: got %q, want %q", item.exeName, got, item.want)
+		}
+	}
+}
+
+func TestReadProfilePrefersExplicitThenLauncherNameThenFile(t *testing.T) {
+	// 文件名判定发生在读 profile-id.txt 之前：源码树里 profile-id.txt 恒为
+	// workbuddy-cn，但双击 CodeDaddyCNLauncher.exe 必须认领 codebuddy-cn。
+	// 这里用 --profile 显式参数锁定最高优先级，避免文件名覆盖调用方意图。
+	root := t.TempDir()
+	scripts := filepath.Join(root, "scripts")
+	if err := os.MkdirAll(scripts, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(scripts, "profile-id.txt"), []byte("workbuddy-cn"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// 显式 --profile 必须压过任何文件名/文件判定。
+	args := os.Args
+	defer func() { os.Args = args }()
+	os.Args = []string{args[0], "--profile", "codebuddy-intl"}
+	if got := readProfile(root); got != profileCodeIntl {
+		t.Fatalf("explicit --profile ignored: got %q", got)
+	}
+	os.Args = args
+	// profile-id.txt 仍作为无参数、无产品名启动器时的兜底。
+	if got := readProfile(root); got != profileCN {
+		t.Fatalf("profile-id.txt fallback broken: got %q", got)
+	}
+	// 产品启动器文件名必须压过 profile-id.txt（源码树里文件恒为 workbuddy-cn）。
+	for _, item := range []struct {
+		launcher string
+		want     string
+	}{
+		{"CodeDaddyCNLauncher.exe", profileCodeCN},
+		{"CodeDaddyLauncher.exe", profileCodeIntl},
+		{"WorkDaddyLauncher.exe", profileCN},
+		{"WorkDaddyAILauncher.exe", profileAI},
+	} {
+		if got := readProfileWithLauncher(root, item.launcher); got != item.want {
+			t.Fatalf("launcher %q: got %q, want %q", item.launcher, got, item.want)
+		}
+	}
+	if got := readProfileWithLauncher(root, "SomeOtherLauncher.exe"); got != profileCN {
+		t.Fatalf("unknown launcher should fall back to profile-id.txt: got %q", got)
+	}
+}
+
 func TestResolveAppDirNormalizesScriptsEntry(t *testing.T) {
 	root := t.TempDir()
 	scripts := filepath.Join(root, "scripts")

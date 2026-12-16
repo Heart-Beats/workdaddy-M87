@@ -135,7 +135,7 @@ test('daemon 的解析路径接入自愈，环境变量显式覆盖仍然失败�
     '重启入口要落在安装根的启动桩上');
   // 显式指定的二进制是管理员的明确意图，不能静默改写。
   assert.ok(daemon.includes('if (runningBin && !sameWindowsInstall(runningBin, envBin))'));
-  assert.ok(daemon.includes('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改'));
+  assert.ok(daemon.includes('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序 登录信息未修改'));
 });
 
 // 同一台机器可能同时装国内版与国际版。国际版预览包复用 WorkBuddy-app.exe 进程名，

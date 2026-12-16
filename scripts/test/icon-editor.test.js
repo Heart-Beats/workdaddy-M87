@@ -57,6 +57,17 @@ test('图标卡只改程序图标，不覆盖用户自己的头像', () => {
   assert.ok(injectSource.includes("document.querySelectorAll('[data-wbs-avatar-app]')"), '旧版本残留要能清掉');
 });
 
+test('图标卡的门禁只看 programIcon，不跟随宿主形态', () => {
+  // 曾经 applyAvatar 头一行是 `if (CAPS.nativeComposer || !avatarLibrary) return;`，
+  // CodeDaddy 走原生输入框就永远不执行图标卡回填与程序图标应用，
+  // 而 /api/avatar-icon 对 CodeDaddy 一直返回 200——「新功能没同步到 CodeDaddy」的成因之一。
+  assert.match(injectSource, /function applyAvatar\(\) \{\n      if \(CAPS\.programIcon === false \|\| !avatarLibrary\) return;/,
+    'applyAvatar 必须按 CAPS.programIcon 判定');
+  assert.doesNotMatch(injectSource, /if \(CAPS\.nativeComposer \|\| !avatarLibrary\) return;/,
+    '不能再用 nativeComposer 关掉图标卡');
+  assert.match(injectSource, /if \(hasProgramIcon\) applyAvatar\(\);/, '主题页构建后必须按能力回填图标卡');
+});
+
 test('重启资源管理器提示跟随面板主题并支持多语言', () => {
   const block = injectSource.slice(injectSource.indexOf('function gateIconChange('), injectSource.indexOf('function pushAvatarIcon('));
   assert.ok(block.includes("mask.id = 'wbs-icon-gate-mask'"), '提示弹窗要有唯一 id，避免重复叠加');
@@ -122,7 +133,7 @@ test('删掉当前程序图标时恢复出厂图标并刷新缓存', () => {
   assert.ok(block.includes('restoreAvatarProgramIcon({ silent: true })'), '删除当前图标要复用恢复链路');
   assert.ok(block.includes('restartPending = true'), 'Windows 删除图标后要标记重建资源管理器');
   assert.ok(block.includes('finishIconChange()'), '恢复完成后要触发刷新，否则任务栏仍是旧图');
-  assert.ok(block.includes('图标已删除，程序图标已恢复默认'), '要说明程序图标已恢复');
+  assert.ok(block.includes('图标已删除 程序图标已恢复默认'), '要说明程序图标已恢复');
 });
 
 test('切换图标的选中态不被 2 秒轮询拨回旧值', () => {

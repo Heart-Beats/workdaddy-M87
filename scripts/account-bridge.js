@@ -122,7 +122,7 @@ async function importBridgeAccount(options = {}) {
   if (!sourceProfile || !currentProfileId || sourceProfile === currentProfileId) throw new Error('源产品无效');
   // 直接调用导入接口时也要拦一次：跨区备份写进本产品账号池只会多一个切不过去的账号。
   if (isCrossRegion(options.regionOf, currentProfileId, sourceProfile)) {
-    throw new Error('仅支持同区域账号互通：国内版与国际版的登录互不通用');
+    throw new Error('仅支持同区域账号互通 国内版与国际版的登录互不通用');
   }
   if (typeof dataDirOf !== 'function') throw new Error('账号互通导入缺少数据目录解析');
   const sourceFile = path.join(accountDir(dataDirOf(sourceProfile)), id + '.info');
@@ -185,7 +185,7 @@ async function importAllBridgeAccounts(options = {}) {
   const local = new Set(listLocalAccountIds(dataDirOf(currentProfileId)));
   const pending = listed.accounts.filter((item) => !local.has(item.uid));
   if (pending.length > limit) {
-    throw new Error(`待导入账号过多（${pending.length} 个，上限 ${limit}），请先分批处理`);
+    throw new Error(`待导入账号过多 ${pending.length} 个 上限 ${limit} 请先分批处理`);
   }
   const results = [];
   for (const item of pending) {
