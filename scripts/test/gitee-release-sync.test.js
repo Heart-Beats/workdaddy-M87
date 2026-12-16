@@ -6,6 +6,7 @@
 //   3. 单版本资产不能超过 Gitee 社区版 1GB 附件配额。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -21,6 +22,8 @@ const {
   giteeDownloadRoot,
   expectedAssetUrl,
   redact,
+  describeError,
+  uploadAttachment,
   selectAssets,
   assertBudget,
   assetNameOf,
@@ -601,4 +604,50 @@ test('脚本默认值说明配额取舍', () => {
   assert.match(source, /单仓库附件总量 1GB/, '必须写明 Gitee 配额事实');
   assert.match(source, /1\.02GB/, '必须写明三平台全量超配额');
   assert.match(source, /GITEE_TOKEN/, '令牌来源必须写明');
+});
+
+test('真实上传走流式 multipart，不受内置 fetch 5 分钟超时限制', async (t) => {
+  const dir = temporaryDir(t);
+  const name = 'workdaddy-Portable-5.2.0.10.zip';
+  const filePath = path.join(dir, name);
+  const payload = Buffer.alloc(128 * 1024, 7);
+  fs.writeFileSync(filePath, payload);
+  let received = null;
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      received = { headers: req.headers, body: Buffer.concat(chunks) };
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ name, browser_download_url: expectedAssetUrl(DEFAULT_REPO, TAG, name) }));
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const result = await uploadAttachment({
+    api: 'http://127.0.0.1:' + port + '/api/v5',
+    repo: DEFAULT_REPO,
+    releaseId: 100,
+    token: 'test-token',
+    name,
+    filePath,
+  });
+  assert.equal(result.browser_download_url, expectedAssetUrl(DEFAULT_REPO, TAG, name));
+  assert.ok(received, '必须收到 multipart 请求');
+  assert.match(received.headers['content-type'], /^multipart\/form-data; boundary=/);
+  assert.equal(Number(received.headers['content-length']), received.body.length, 'Content-Length 必须与 multipart 实际长度一致');
+  const text = received.body.toString('latin1');
+  assert.match(text, /name="access_token"\r\n\r\ntest-token/);
+  assert.match(text, /name="file"; filename="workdaddy-Portable-5\.2\.0\.10\.zip"/);
+  assert.ok(received.body.includes(payload), '文件内容必须完整流式写入');
+});
+
+test('describeError 展开 fetch failed 的底层原因', () => {
+  const error = new TypeError('fetch failed');
+  error.cause = Object.assign(new Error('Headers Timeout Error'), { code: 'UND_ERR_HEADERS_TIMEOUT' });
+  const text = describeError(error);
+  assert.match(text, /fetch failed/);
+  assert.match(text, /UND_ERR_HEADERS_TIMEOUT/);
+  assert.match(text, /Headers Timeout Error/);
 });

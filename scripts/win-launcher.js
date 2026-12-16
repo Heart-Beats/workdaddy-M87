@@ -2031,6 +2031,10 @@ async function nativeStartupMain() {
 
   await configureCdpPort();
   await configureUiPort();
+  // 先拉起后台 daemon 再探测客户端，与旧版入口的顺序保持一致：CI 冒烟环境
+  // 没有安装 WorkBuddy/CodeBuddy，仍应能通过 /api/status 验证便携包的后台服务；
+  // 早期把客户端探测放在前面，会让无客户端环境下 daemon 根本没启动就报错退出。
+  await ensureDaemonNative(nodeBin);
   let wb = null;
   if (!(await isWorkBuddyCdp())) {
     // 首次启动需要在同步的 findWorkBuddyNative 中做注册表/常见目录探测（兜底还有全盘扫描），
@@ -2047,7 +2051,6 @@ async function nativeStartupMain() {
       throw error;
     }
   }
-  await ensureDaemonNative(nodeBin);
 
   if (await isWorkBuddyCdp()) {
     await injectNowOrPending();
