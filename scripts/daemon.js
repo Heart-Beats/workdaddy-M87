@@ -33,6 +33,7 @@ const { sanitizeSessionCopyError } = require('./session-copy-error');
 const { auditAutoCopyConfig, validateDuplicateMergeMembers } = require('./auto-copy-audit.js');
 const {
   planSharedPoolDedupe,
+  sharedPoolFingerprintTargets,
   sessionSnapshotFingerprint,
   backupSharedPoolState,
   restoreSharedPoolState,
@@ -53,12 +54,14 @@ const {
   verifyMessageSnapshots,
 } = require('./shared-pool-journal.js');
 const { pollRendererAccount, createOwnershipMigration } = require('./ownership-migration.js');
+const sharedPoolRowRestore = require('./shared-pool-row-restore.js');
 const {
   quarantineRoot,
   quarantineSessionDir,
   quarantineSessionFiles,
   restoreQuarantinedFiles,
 } = require('./session-quarantine.js');
+const sessionOps = require('./session-ops.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const {
   compareVersions,
@@ -182,7 +185,11 @@ const {
   readSharedSessionPool,
   writeSharedSessionPool,
   setAutoCopyRule,
-  setAutoCopyAllSessions,
+  setAutoCopySettings,
+  setAutoCopyTargets,
+  invalidateAutoCopyConfigCache,
+  autoCopyTargetAllows,
+  resolveAutoCopyTargets,
   isAutoCopySessionSelected,
   getAutoCopySession,
   getAutoCopySessionMembers,
@@ -192,8 +199,10 @@ const {
   normalizeAutoCopyLineages,
   mergeAutoCopyLineages,
   addAutoCopySessionMember,
+  setAutoCopySessionMemberAndMapping,
   removeAutoCopySessionMember,
   removeAutoCopyLineageMembers,
+  pruneAutoCopyStaleEntries,
   adoptAutoCopySessions,
   moveAutoCopySession,
   removeAutoCopySession,
@@ -224,6 +233,7 @@ const {
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
+  recoverCorruptMetaFromBackup,
 } = require('./lib.js');
 const { createThirdPartyImport } = require('./third-party-models.js');
 const { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, ENTERPRISE_EDITIONS } = require('./credit-segments.js');
@@ -232,7 +242,7 @@ const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usa
 const { createCreditHistorySync, historyRange } = require('./credit-history-sync.js');
 const { createCreditUsageStore } = require('./credit-usage-store.js');
 const { createCodeBuddyRateLimitLogWatcher, RATE_LIMIT_REASON_CODE } = require('./codebuddy-rate-limit-log.js');
-const { scanTokenStatsCached, tokenStatsCacheReady, MAX_CACHE_DAYS: TOKEN_STATS_MAX_DAYS } = require('./token-stats.js');
+const { scanTokenStatsCached, scanTokenWindow, tokenStatsCacheReady, readSessionSubagentUsage, readSessionRequestUsage, MAX_CACHE_DAYS: TOKEN_STATS_MAX_DAYS } = require('./token-stats.js');
 const { planBackupPeriods } = require('./session-owner-ledger.js');
 const { classifyCheckinResult, checkinEndpointsForToken, resolveCheckinIdentity } = require('./checkin-result.js');
 const {
@@ -277,7 +287,7 @@ const {
   requiredPassword,
   resolveArchiveTarget,
 } = require('./secure-transfer.js');
-const { writeSessionTransfer, readSessionTransfer, receiveSessionUpload, createSessionExportJobs } = require('./session-transfer.js');
+const { writeSessionTransfer, writeLegacySessionTransfer, readSessionTransfer, receiveSessionUpload, createSessionExportJobs, isSessionRecordArchivePath } = require('./session-transfer.js');
 const { forkedTitle, planForkAtMessage } = require('./session-fork.js');
 const { pipeline: transferPipeline } = require('node:stream/promises');
 const { replaceFileWithRetry } = require('./atomic-file-write.js');
@@ -287,6 +297,8 @@ const {
   SCHEMA_VERSION: AUTOMATION_SCHEMA_VERSION,
   AGENT_EXAMPLES: AUTOMATION_AGENT_EXAMPLES,
   capabilityText: automationCapabilityText,
+  sessionCreateDescriptions: automationSessionCreateDescriptions,
+  sessionCreateExample: automationSessionCreateExample,
   agentBridgePaths,
   ensureAgentBridge,
   createAgentRequest,
@@ -307,6 +319,7 @@ const {
   configureAutomationRuntime,
   installBuiltinTask,
   removeBuiltinTasks,
+  removeUnlistedBuiltinTasks,
 } = require('./automation.js');
 const {
   ACCOUNT_SCOPE_KEY: AUTOMATION_ACCOUNT_SCOPE_KEY,
@@ -334,6 +347,7 @@ const { exportTasks, importTasks, readTransferBody } = require('./automation-tra
 const { createAutomationDiscovery } = require('./automation-discovery.js');
 const { createAutomationLikesClient } = require('./automation-likes.js');
 const { createOfficialAutomationSync } = require('./official-automation-sync.js');
+const automationSessionRetention = require('./automation-session-retention.js');
 
 const { createAutomationNotifier } = require('./toast-options.js');
 const { runCompletionReport, probeAccountCompletion } = require('./completion-report.js');
@@ -379,7 +393,7 @@ if (DETECTED_WORKBUDDY_ROOT && DETECTED_WORKBUDDY_ROOT !== PROFILE.dataRoot) {
   // 只修正会话库路径，不改 dataRoot/modelsFile：账号凭据、模型清单仍在原目录，
   // 避免把共享的 PROFILES 对象改脏导致两个产品互相串数据。
   PROFILE.sessionDb = path.join(DETECTED_WORKBUDDY_ROOT, 'workbuddy.db');
-  pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置，已切换: ' + PROFILE.sessionDb + '（原配置: ' + path.join(configuredRoot, 'workbuddy.db') + '）';
+  pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置 已切换: ' + PROFILE.sessionDb + ' 原配置: ' + path.join(configuredRoot, 'workbuddy.db');
 }
 const DATA_DIR = defaultDataDir();
 // 自定义头像 → 程序图标：产物落 DATA_DIR/avatar-icon，只改 ico/icns、快捷方式与 .desktop
@@ -415,11 +429,102 @@ if (process.platform === 'win32') {
     }
   } catch (_) {}
 }
+// 本地跨账号会话检索的装配在 codeBuddyFiles 之后（CodeDaddy 需要注入正文解析器）。
+const codeBuddyFiles = PROFILE.kind === 'codebuddy' ? createCodeBuddyFiles({root: PROFILE.historyRoot, dataRoot: PROFILE.dataRoot, sync:sessionSync, resolveAccountUid: uid => assertSessionAccountIdentity(uid)}) : null;
+if (codeBuddyFiles) sessionSync = codeBuddyFiles.sync;
+
+// ===== CodeDaddy 会话正文落点 =====
+// 正文有两个落点：
+//   1. 新版 <dataRoot>/projects/<cwd 编码>/<id>.jsonl：与 WorkDaddy 同构，
+//      SESSION_SEARCH 默认的 projects 扫描即可命中；
+//   2. 旧版 per-account 历史树 <historyRoot>/<owner>/CodeBuddyIDE/<owner>/
+//      history/<cwd md5>/<id>/：index.json + messages/*.json。
+// 默认扫描只认 projects，所以旧树里的会话始终只索引到标题，正文永远搜不到。
+// 这里按会话 id 直接遍历历史树定位目录（不做 cwd 编码，不复制 codebuddy-files
+// 的规则，也不在多账号目录间猜测归属）。
+const CODEBUDDY_HISTORY_SCAN_TTL_MS = 60 * 1000;
+const CODEBUDDY_TRANSCRIPT_FILES_MAX = 400;
+let codeBuddyHistoryIndex = { at: 0, value: null };
+function codeBuddySubdirectories(dir) {
+  try { return fs.readdirSync(dir, { withFileTypes: true }).filter(entry => entry.isDirectory() && !entry.isSymbolicLink()); }
+  catch (_) { return []; }
+}
+// 目录名不一定是 uid（实测还有 default/CodeBuddyIDE/<cwd 的 base64>/history），
+// 所以只做「任意 owner → 任意 CodeBuddyIDE 子目录 → history」的结构遍历。
+function codeBuddyHistoryRoots() {
+  const roots = [];
+  if (!PROFILE.historyRoot) return roots;
+  for (const owner of codeBuddySubdirectories(PROFILE.historyRoot)) {
+    if (!/^[-A-Za-z0-9_]{1,200}$/.test(owner.name)) continue;
+    for (const ide of codeBuddySubdirectories(path.join(PROFILE.historyRoot, owner.name, 'CodeBuddyIDE'))) {
+      roots.push({ owner: owner.name, history: path.join(PROFILE.historyRoot, owner.name, 'CodeBuddyIDE', ide.name, 'history') });
+    }
+  }
+  return roots;
+}
+// id -> [{owner, dir}]；默认节流复用 60 秒内的扫描结果，避免自动查找重复同步遍历；
+// force 用于恢复/迁移后立即重扫，不吃 TTL。
+function refreshCodeBuddySessionIndex(options) {
+  const force = !!(options && options.force);
+  if (!force && codeBuddyHistoryIndex.value &&
+      Date.now() - codeBuddyHistoryIndex.at <= CODEBUDDY_HISTORY_SCAN_TTL_MS) {
+    return codeBuddyHistoryIndex.value;
+  }
+  const index = new Map();
+  for (const { owner, history } of codeBuddyHistoryRoots()) {
+    for (const workspace of codeBuddySubdirectories(history)) {
+      const base = path.join(history, workspace.name);
+      for (const session of codeBuddySubdirectories(base)) {
+        if (!isValidSessionId(session.name)) continue;
+        const dir = path.join(base, session.name);
+        const list = index.get(session.name);
+        if (list) { if (!list.some(item => item.dir === dir)) list.push({ owner, dir }); }
+        else index.set(session.name, [{ owner, dir }]);
+      }
+    }
+  }
+  codeBuddyHistoryIndex = { at: Date.now(), value: index };
+  return codeBuddyHistoryIndex.value;
+}
+function codeBuddySessionDirectories(sessionId, refresh) {
+  const stale = !codeBuddyHistoryIndex.value ||
+      Date.now() - codeBuddyHistoryIndex.at > CODEBUDDY_HISTORY_SCAN_TTL_MS;
+  if (refresh || stale) refreshCodeBuddySessionIndex({ force: true });
+  return codeBuddyHistoryIndex.value.get(String(sessionId)) || [];
+}
+function codeBuddySessionTranscriptFiles(sessionId) {
+  const files = [];
+  for (const entry of codeBuddySessionDirectories(sessionId)) {
+    let names = [];
+    try { names = fs.readdirSync(entry.dir).sort(); } catch (_) { continue; }
+    for (const name of names) {
+      if (files.length >= CODEBUDDY_TRANSCRIPT_FILES_MAX) break;
+      const full = path.join(entry.dir, name);
+      let stat;
+      try { stat = fs.lstatSync(full); } catch (_) { continue; }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isFile() && /\.json$/i.test(name)) { files.push(full); continue; }
+      if (stat.isDirectory() && name === 'messages') {
+        let inner = [];
+        try { inner = fs.readdirSync(full).sort(); } catch (_) { continue; }
+        for (const message of inner) {
+          if (files.length >= CODEBUDDY_TRANSCRIPT_FILES_MAX) break;
+          if (/\.json$/i.test(message)) files.push(path.join(full, message));
+        }
+      }
+    }
+  }
+  return files;
+}
+
 // 本地跨账号会话检索：独立索引库，绝不写入官方 sessions.db。
 // listSessions 只读取未删除、非后台自动化会话的元数据；正文由索引器按需读取 JSONL。
+// 只有 CodeDaddy 额外注入旧历史树的正文定位；WorkDaddy 完全不传这两个参数，
+// 默认 dataRoot/projects 行为保持不变。
 const SESSION_SEARCH = createSessionSearch({
   dbPath: path.join(DATA_DIR, 'session-search.db'),
   dataRoot: PROFILE.dataRoot,
+  ...(PROFILE.kind === 'codebuddy' ? { resolveTranscriptFiles: (sessionId) => codeBuddySessionTranscriptFiles(sessionId) } : {}),
   listSessions: () => sqliteQuery(
     'SELECT id, user_id, title, custom_title, cwd, updated_at, last_activity_at ' +
     'FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 ' +
@@ -427,8 +532,6 @@ const SESSION_SEARCH = createSessionSearch({
   ),
   log,
 });
-const codeBuddyFiles = PROFILE.kind === 'codebuddy' ? createCodeBuddyFiles({root: PROFILE.historyRoot, sync:sessionSync, resolveAccountUid: uid => assertSessionAccountIdentity(uid)}) : null;
-if (codeBuddyFiles) sessionSync = codeBuddyFiles.sync;
 
 // CN and international CodeBuddy share the history tree, but their WorkDaddy
 // account stores are profile-specific. Exclude owners known to the sibling
@@ -725,8 +828,9 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // #507: explicit cleanup of old Windows client temp files, only before a verified cold launch.
 // 1.2.81：在共享目标分支加入视频壁纸及失败重试、主题路径边界修复。
 // 1.2.85：成长计划连续登录奖励支持在面板内直接领取到对应账号。
-const DAEMON_VERSION = '5.2.0.11';
-const DAEMON_BUILD_ID = 'release-5.2.0.11-official-space-groups';
+// 模型页额度：宿主不下发 freeQuota 时按官方 rate-limit progress 代查。
+const DAEMON_VERSION = '5.2.0.12';
+const DAEMON_BUILD_ID = 'release-5.2.0.12-official-space-groups';
 // 进程启动时刻：面板重启等待用它和 pid 一起判断「服务确实换了一个进程」。
 // 只比版本号会在同版本重建包（版本号不变）时永远判不出结果。
 const DAEMON_STARTED_AT = Date.now();
@@ -788,8 +892,6 @@ const creditHistorySync = createCreditHistorySync({
 });
 const CREDIT_USAGE_REFRESH_MS = 15000;
 const creditUsageSyncInFlight = new Map();
-const { selectRotationCandidate } = require('./credit-rotation.js');
-const { selectRotationCandidate: selectRotationPlanCandidate } = require('./rotation-plan.js');
 const WATCH_INTERVAL = 3000; // 文件监听兜底
 const BACKUP_DEBOUNCE = 1500; // CDP 事件触发的备份防抖
 const CDP_RECONNECT_MS = 5000;
@@ -938,13 +1040,13 @@ async function findAvailableCdpPort() {
   for (const port of cdpPortCandidates()) {
     if (await isLocalPortAvailable(port)) return port;
   }
-  throw new Error('9222-9232、9333 均被占用，无法为 WorkBuddy 分配 CDP 端口');
+  throw new Error('9222-9232 9333 均被占用 无法分配 CDP 端口');
 }
 
 async function selectCdpPort(logFn = log) {
   const port = await findAvailableCdpPort();
   writeCdpPortFile(port, logFn);
-  logFn(`[cdp] 为 WorkBuddy 选择端口 ${port}`);
+  logFn(`[cdp] 为 ${PROFILE.name} 选择端口 ${port}`);
   return port;
 }
 
@@ -1208,7 +1310,7 @@ function resolveApplyUpdateVbs() {
     updateDebug('apply-vbs-fallback', { packaged, fallback });
     return fallback;
   } catch (e) {
-    throw new Error(`缺少 apply-update.vbs，且运行时桥接创建失败: ${e.message}`);
+    throw new Error(`缺少 apply-update.vbs 且运行时桥接创建失败: ${e.message}`);
   }
 }
 
@@ -1401,7 +1503,7 @@ function restoreDownloadedUpdateState() {
       updateState.downloadRate = 0;
       updateState.etaSeconds = 0;
       updateState.status = 'idle';
-      updateState.message = '安装包已就绪（校验通过）';
+      updateState.message = '安装包已就绪 校验通过';
       log('[update] 已从磁盘恢复已校验更新包: ' + path.basename(finalPath));
       updateDebug('download-restore', {
         assetName: path.basename(finalPath),
@@ -1412,7 +1514,7 @@ function restoreDownloadedUpdateState() {
     }
     // 哈希不一致说明文件已损坏/被替换，不能继续用于安装。
     try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
-    log('[update] 磁盘上的更新包哈希不匹配，已删除: ' + path.basename(finalPath));
+    log('[update] 磁盘上的更新包哈希不匹配 已删除: ' + path.basename(finalPath));
     updateDebug('download-restore-invalid', { assetName: path.basename(finalPath) });
   }
   return false;
@@ -1438,7 +1540,7 @@ function checkUpdateWindows(force) {
     return Promise.resolve(updateState);
   }
   updateState.status = 'checking';
-  updateState.message = '正在检查更新…';
+  updateState.message = '正在检查更新';
   updateState.error = null;
   updateState.lastCheckAttemptAt = Date.now();
   const order = updateSourceOrder();
@@ -1454,13 +1556,13 @@ function checkUpdateWindows(force) {
     const fetchRelease = () => httpsGet(source.api).catch((error) => {
       if (!isCertificateError(error)) throw error;
       updateUsesPowerShellTransport = true;
-      log(`[update] Node TLS 证书链不可用，改用系统证书链请求 ${source.id} Releases: ` + (error.message || error));
+      log(`[update] Node TLS 证书链不可用 改用系统证书链请求 ${source.id} Releases: ` + (error.message || error));
       return httpsGetPowerShell(source.api, UPDATE_REQ_TIMEOUT);
     });
     return fetchRelease()
       .then(({ status, body }) => {
         if (status !== 200) {
-          throw new Error(source.id + ' Releases API ' + status + (status === 404 ? '（仓库暂无 Release）' : status === 403 ? '（请求被限流）' : ''));
+          throw new Error(source.id + ' Releases API ' + status + (status === 404 ? ' 仓库暂无 Release' : status === 403 ? ' 请求被限流' : ''));
         }
         let release;
         try {
@@ -1505,7 +1607,7 @@ function checkUpdateWindows(force) {
           updateState.error = null;
           updateState.message = '已是最新版本';
           try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
-          log('[update] 所有更新源均暂无 Release，按已是最新版本处理');
+          log('[update] 所有更新源均暂无 Release 按已是最新版本处理');
           updateDebug('check-no-release', { sources: order.map((source) => source.id) });
           return updateState;
         }
@@ -1559,7 +1661,7 @@ function checkUpdateWindows(force) {
       if (!updateState.hasUpdate) {
         updateState.message = '已是最新版本';
       } else if (!selectedAsset) {
-        updateState.message = '发现新版本 v' + latest + '，但没有适用于当前版本和平台的安装包';
+        updateState.message = '发现新版本 v' + latest + ' 但没有适用于当前版本和平台的安装包';
       } else {
         updateState.message = '发现新版本 v' + latest;
       }
@@ -1711,7 +1813,7 @@ function downloadUrlToFilePowerShell(url, dest, options) {
       // 6 = 超过 maxBytes：超限的半成品没有续传价值，必须删掉，否则每次重试都会再超限。
       if (code === 6) {
         try { fs.rmSync(dest, { force: true, maxRetries: 5, retryDelay: 50 }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制（500MB）'));
+        return fail(new Error('更新包超过大小限制 500MB'));
       }
       // 3 = 服务端 416：本地字节数已不小于远端文件，按下载完成处理，交给哈希校验裁决。
       const complete = code === 0 || code === 3 || (code === 4 && size > existing && size > 0);
@@ -1721,11 +1823,11 @@ function downloadUrlToFilePowerShell(url, dest, options) {
       if (size <= 0) return fail(new Error('下载文件为空'));
       if (size > maxBytes) {
         try { fs.rmSync(dest, { force: true }); } catch (_) {}
-        return fail(new Error('更新包超过大小限制（500MB）'));
+        return fail(new Error('更新包超过大小限制 500MB'));
       }
       // 请求被中途打断但已有增量：当作可续传的错误，让上层重试。
       if (code === 4 && size <= existing) {
-        return fail(new Error('系统证书链下载中断，已保留 ' + existing + ' 字节供续传'));
+        return fail(new Error('系统证书链下载中断 已保留 ' + existing + ' 字节供续传'));
       }
       if (typeof opts.onProgress === 'function') {
         try { opts.onProgress(size, size); } catch (_) {}
@@ -1742,7 +1844,7 @@ async function downloadAssetWithFallback(url, dest, options) {
   } catch (error) {
     if (!isCertificateError(error)) throw error;
     updateUsesPowerShellTransport = true;
-    log('[update] Node TLS 证书链不可用，改用系统证书链下载: ' + (error.message || error));
+    log('[update] Node TLS 证书链不可用 改用系统证书链下载: ' + (error.message || error));
     return downloadUrlToFilePowerShell(url, dest, options);
   }
 }
@@ -1893,7 +1995,7 @@ function downloadUrlToFile(url, dest, options) {
             const start = range ? Number(range[1]) : -1;
             if (start !== existing) {
               res.resume();
-              return fail(new Error('续传位置不匹配（本地 ' + existing + ' 字节），已丢弃重下'), false);
+              return fail(new Error('续传位置不匹配 本地 ' + existing + ' 字节 已丢弃重下'), false);
             }
             startAt = existing;
             if (range && range[3] !== '*') declaredTotal = Number(range[3]) || 0;
@@ -1908,7 +2010,7 @@ function downloadUrlToFile(url, dest, options) {
           const total = declaredTotal || (startAt + contentLength);
           if (total > maxBytes) {
             res.resume();
-            return fail(new Error('更新包超过大小限制（500MB）'), false);
+            return fail(new Error('更新包超过大小限制 500MB'), false);
           }
           let received = startAt;
           let out;
@@ -1944,7 +2046,7 @@ function downloadUrlToFile(url, dest, options) {
           res.on('error', (error) => abort(error, true));
           res.on('data', (chunk) => {
             received += chunk.length;
-            if (received > maxBytes) return abort(new Error('更新包超过大小限制（500MB）'), false);
+            if (received > maxBytes) return abort(new Error('更新包超过大小限制 500MB'), false);
             if (onProgress) onProgress(received, total);
           });
           out.on('finish', () => {
@@ -1993,7 +2095,7 @@ async function downloadUpdateWindowsInternal() {
   updateState.etaSeconds = null;
 
   if (!updateState.dmgUrl || !updateState.assetName) {
-    throw new Error('没有可下载的更新包，请重新检查更新');
+    throw new Error('没有可下载的更新包 请重新检查更新');
   }
   const assetName = path.basename(updateState.assetName);
   if (!/\.(exe|zip)$/i.test(assetName)) {
@@ -2008,7 +2110,7 @@ async function downloadUpdateWindowsInternal() {
     ? String(updateState.assetSha256).trim().toLowerCase()
     : null;
   if (!updateState.checksumsUrl && !knownSha) {
-    throw new Error('发布缺少 SHA256SUMS.txt，也没有可用的 SHA-256，无法校验更新包');
+    throw new Error('发布缺少 SHA256SUMS.txt 也没有可用的 SHA-256 无法校验更新包');
   }
   if (updateState.checksumsUrl && !validateAssetUrl(updateState.checksumsUrl)) {
     throw new Error('校验文件下载地址不在允许的白名单');
@@ -2037,7 +2139,7 @@ async function downloadUpdateWindowsInternal() {
 
   try {
     updateState.status = 'downloading';
-    updateState.message = '正在下载校验文件…';
+    updateState.message = '正在下载校验文件';
     updateDebug('download-start', {
       assetName,
       assetUrl: updateState.dmgUrl,
@@ -2066,10 +2168,10 @@ async function downloadUpdateWindowsInternal() {
         // 离线/限流时取不到 SHA256SUMS，但上次检查已经把哈希缓存下来：
         // 只要缓存哈希还在，就仍然能校验已下载的包，不该让 40MB 白下。
         if (!expectedSha) throw error;
-        log('[update] 取校验文件失败，改用上次缓存的 SHA-256 校验: ' + (error && error.message ? error.message : error));
+        log('[update] 取校验文件失败 改用上次缓存的 SHA-256 校验: ' + (error && error.message ? error.message : error));
       }
     } else {
-      log('[update] 发布没有 SHA256SUMS.txt，改用 release notes 里的 SHA-256 校验');
+      log('[update] 发布没有 SHA256SUMS.txt 改用 release notes 里的 SHA-256 校验');
     }
     updateState.assetSha256 = expectedSha;
 
@@ -2084,7 +2186,7 @@ async function downloadUpdateWindowsInternal() {
       updateState.downloadRate = 0;
       updateState.etaSeconds = 0;
       updateState.status = 'idle';
-      updateState.message = '安装包已就绪（校验通过）';
+      updateState.message = '安装包已就绪 校验通过';
       updateDebug('download-cache-hit', { assetName, size, sha256: expectedSha });
       return finalPath;
     }
@@ -2099,8 +2201,8 @@ async function downloadUpdateWindowsInternal() {
     const resumedFrom = partialBytes();
     updateState.status = 'downloading';
     updateState.message = resumedFrom > 0
-      ? '正在下载安装包…（从 ' + formatMegabytes(resumedFrom) + ' 处续传）'
-      : '正在下载安装包…';
+      ? '正在下载安装包 从 ' + formatMegabytes(resumedFrom) + ' 处续传'
+      : '正在下载安装包';
     const sampler = createDownloadProgressSampler(partPath, () => expectedTotal, (bytes, total, rate) => {
       if (total) expectedTotal = total;
       updateState.downloadedBytes = bytes;
@@ -2125,9 +2227,9 @@ async function downloadUpdateWindowsInternal() {
         const mirror = mirrors[(attempt - 1) % mirrors.length];
         if (attempt > 1) {
           const at = partialBytes();
-          updateState.message = '下载中断，正在重试（' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + '）'
-            + '，源 ' + mirror.source
-            + (at > 0 ? '，从 ' + formatMegabytes(at) + ' 处续传…' : '…');
+          updateState.message = '下载中断 正在重试 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS
+            + ' 源 ' + mirror.source
+            + (at > 0 ? ' 从 ' + formatMegabytes(at) + ' 处续传' : '');
           updateDebug('download-retry', { attempt, source: mirror.source, resumeFrom: at, error: lastError && lastError.message });
           await new Promise((r) => setTimeout(r, 1500 * attempt));
         }
@@ -2135,20 +2237,20 @@ async function downloadUpdateWindowsInternal() {
           await downloadAssetWithFallback(mirror.url, partPath, {
             maxBytes: UPDATE_MAX_DOWNLOAD_BYTES,
             resume: true,
-            onResumeReset: (bytes) => log('[update] 服务端未返回 206，丢弃已下载 ' + bytes + ' 字节重下'),
+            onResumeReset: (bytes) => log('[update] 服务端未返回 206 丢弃已下载 ' + bytes + ' 字节重下'),
           });
           lastError = null;
           if (attempt > 1) log('[update] 换源下载成功: ' + mirror.source);
           break;
         } catch (error) {
           lastError = error;
-          log('[update] 下载失败（第 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + ' 次，源 ' + mirror.source + '）：'
+          log('[update] 下载失败 第 ' + attempt + '/' + UPDATE_DOWNLOAD_ATTEMPTS + ' 次 源 ' + mirror.source + ' '
             + (error && error.message ? error.message : error));
           if (attempt >= UPDATE_DOWNLOAD_ATTEMPTS) throw error;
           if (mirrors.length > 1) {
             const next = mirrors[attempt % mirrors.length];
             if (next.source !== mirror.source) {
-              log('[update] ' + mirror.source + ' 不可用，改用 ' + next.source + ' 上的同一安装包');
+              log('[update] ' + mirror.source + ' 不可用 改用 ' + next.source + ' 上的同一安装包');
               updateDebug('download-mirror-switch', { from: mirror.source, to: next.source, error: error && error.message });
             }
           }
@@ -2160,14 +2262,14 @@ async function downloadUpdateWindowsInternal() {
 
     updateState.status = 'verifying';
     updateState.progress = 100;
-    updateState.message = '校验安装包…';
+    updateState.message = '校验安装包';
     const stat = fs.statSync(partPath);
     if (!stat.isFile() || stat.size <= 0) {
       throw new Error('下载的安装包为空');
     }
     if (!verifySha256(partPath, expectedSha)) {
       try { fs.rmSync(partPath, { force: true }); } catch (_) {}
-      throw new Error('SHA-256 校验失败，已删除损坏的安装包');
+      throw new Error('SHA-256 校验失败 已删除损坏的安装包');
     }
     try { fs.rmSync(finalPath, { force: true }); } catch (_) {}
     fs.renameSync(partPath, finalPath);
@@ -2181,7 +2283,7 @@ async function downloadUpdateWindowsInternal() {
     updateState.downloadRate = 0;
     updateState.etaSeconds = 0;
     updateState.status = 'idle';
-    updateState.message = '安装包已就绪（校验通过）';
+    updateState.message = '安装包已就绪 校验通过';
     log(`[update] 下载并校验完成 ${assetName} sha256=${expectedSha}`);
     updateDebug('download-verified', { assetName, size: stat.size, sha256: expectedSha });
     // 把哈希一起缓存：下次 daemon 重启、或离线取不到 SHA256SUMS 时，
@@ -2197,7 +2299,7 @@ async function downloadUpdateWindowsInternal() {
     if (kept > 0) {
       updateState.downloadedBytes = kept;
       if (!updateState.totalBytes) updateState.totalBytes = expectedTotal || 0;
-      updateState.message = '下载中断：已保留 ' + formatMegabytes(kept) + '，点「重试」可从中断处续传';
+      updateState.message = '下载中断 已保留 ' + formatMegabytes(kept) + ' 点重试可从中断处续传';
     }
     log(`[update] 下载失败 ${assetName}: ${updateState.error}`);
     updateDebug('download-error', { assetName, error: updateState.error, keptBytes: kept });
@@ -2298,7 +2400,7 @@ function watchApplyOutcome(attemptId, applyLogPath) {
         clearInterval(timer);
         updateState.status = 'error';
         updateState.error = receipt.error || '安装脚本执行失败';
-        updateState.message = '安装失败：' + updateState.error;
+        updateState.message = '安装失败 ' + updateState.error;
         log('[update] apply-update.ps1 报告失败 attempt=' + attemptId + ': ' + updateState.error);
         updateDebug('apply-script-failed', {
           attemptId,
@@ -2322,7 +2424,7 @@ function watchApplyOutcome(attemptId, applyLogPath) {
       const reason = (line.split('error=')[1] || '').trim() || '安装脚本执行失败';
       updateState.status = 'error';
       updateState.error = reason;
-      updateState.message = '安装失败：' + reason;
+      updateState.message = '安装失败 ' + reason;
       log('[update] apply-update.ps1 报告失败 attempt=' + attemptId + ': ' + reason);
       updateDebug('apply-script-failed', { attemptId, error: reason });
       return;
@@ -2433,8 +2535,8 @@ function armInstallingWatchdog(attemptId, timeoutMs, applyLogPath) {
         updateState.scriptStillRunning = { attemptId, since: Date.now(), graceMs: APPLY_SCRIPT_GRACE_MS };
         updateState.status = 'error';
         updateState.message = '安装脚本未能启动';
-        updateState.error = '安装脚本未能启动（可能被安全软件拦截）。请将 WorkDaddy 加入安全软件白名单后重试，'
-          + '或手动运行更新目录中的安装包：' + (updateState.packagePath || UPDATE_DIR);
+        updateState.error = '安装脚本未能启动 可能被安全软件拦截 请将 WorkDaddy 加入安全软件白名单后重试 '
+          + '或手动运行更新目录中的安装包 ' + (updateState.packagePath || UPDATE_DIR);
         log('[update] 安装脚本未能启动 attempt=' + attemptId);
         updateDebug('apply-never-started', { attemptId, elapsedMs: elapsed });
         return;
@@ -2453,7 +2555,7 @@ function armInstallingWatchdog(attemptId, timeoutMs, applyLogPath) {
       if (!applyScriptGraceExpired(deadline, Date.now())) {
         if (!updateState.scriptStillRunning || updateState.scriptStillRunning.attemptId !== attemptId) {
           updateState.scriptStillRunning = { attemptId, since: Date.now(), graceMs: APPLY_SCRIPT_GRACE_MS };
-          log('[update] 安装脚本越过截止时间仍存活，最多再等待 ' + Math.round(APPLY_SCRIPT_GRACE_MS / 60000) + ' 分钟');
+          log('[update] 安装脚本越过截止时间仍存活 最多再等待 ' + Math.round(APPLY_SCRIPT_GRACE_MS / 60000) + ' 分钟');
           updateDebug('apply-script-still-running', { attemptId, graceMs: APPLY_SCRIPT_GRACE_MS });
         }
         return;
@@ -2466,8 +2568,8 @@ function armInstallingWatchdog(attemptId, timeoutMs, applyLogPath) {
         stage: updateState.applyStage || undefined,
       });
       updateState.status = 'error';
-      updateState.message = '安装脚本仍在运行，需手动处理';
-      updateState.error = '安装脚本超过截止时间后仍存活，面板已停止等待；请查看安装日志或手动结束该进程后再重试';
+      updateState.message = '安装脚本仍在运行 需手动处理';
+      updateState.error = '安装脚本超过截止时间后仍存活 面板已停止等待 请查看安装日志或手动结束该进程后再重试';
       updateState.scriptStillRunning = { attemptId, since: Date.now(), graceMs: APPLY_SCRIPT_GRACE_MS };
       log('[update] 安装脚本越过宽限仍未结束 attempt=' + attemptId);
       updateDebug('apply-script-still-running-timeout', { attemptId, graceMs: APPLY_SCRIPT_GRACE_MS });
@@ -2481,7 +2583,7 @@ function armInstallingWatchdog(attemptId, timeoutMs, applyLogPath) {
     updateState.status = 'error';
     updateState.message = '安装超时';
     updateState.error = '安装脚本在 ' + Math.round(limit / 1000)
-      + ' 秒内没有完成（可能被安全软件拦截），请查看安装日志或手动运行安装包';
+      + ' 秒内没有完成 可能被安全软件拦截 请查看安装日志或手动运行安装包';
     log('[update] 安装超时 attempt=' + attemptId);
     updateDebug('apply-timeout', { attemptId, limitMs: limit });
   }, 5000);
@@ -2492,7 +2594,7 @@ async function applyUpdateWindowsInternal() {
   // 安装任务的 API 层互斥：脚本已经启动后 updateApplyPromise 就 resolve 了，
   // 连点两次会再 spawn 一个 apply-update.ps1，两个脚本同时移动同一个目录必然互毁。
   if (updateState.status === 'installing' && updateState.attemptId) {
-    log('[update] 已有安装任务在执行 attempt=' + updateState.attemptId + '，忽略重复请求');
+    log('[update] 已有安装任务在执行 attempt=' + updateState.attemptId + ' 忽略重复请求');
     updateDebug('apply-duplicate-ignored', { attemptId: updateState.attemptId });
     return {
       ok: true,
@@ -2500,7 +2602,7 @@ async function applyUpdateWindowsInternal() {
       alreadyRunning: true,
       status: 'installing',
       attemptId: updateState.attemptId,
-      message: '安装已在进行中，无需重复点击',
+      message: '安装已在进行中 无需重复点击',
     };
   }
   // 宽限用尽后状态会退回 error，但旧脚本可能仍在运行；此时放行新的 apply-update
@@ -2509,7 +2611,7 @@ async function applyUpdateWindowsInternal() {
   const stillRunning = updateState.scriptStillRunning;
   if (stillRunning) {
     if (applyScriptProcessAlive(stillRunning.attemptId)) {
-      log('[update] 上一次安装脚本仍在运行 attempt=' + stillRunning.attemptId + '，拒绝并发启动');
+      log('[update] 上一次安装脚本仍在运行 attempt=' + stillRunning.attemptId + ' 拒绝并发启动');
       updateDebug('apply-script-still-running-ignored', { attemptId: stillRunning.attemptId });
       return {
         ok: true,
@@ -2518,10 +2620,10 @@ async function applyUpdateWindowsInternal() {
         status: 'error',
         manualRequired: true,
         attemptId: stillRunning.attemptId,
-        message: '上一次安装脚本仍在运行，请结束该进程或重启客户端后再试',
+        message: '上一次安装脚本仍在运行 请结束该进程或重启客户端后再试',
       };
     }
-    log('[update] 安装脚本已结束，解除并发拦截 attempt=' + stillRunning.attemptId);
+    log('[update] 安装脚本已结束 解除并发拦截 attempt=' + stillRunning.attemptId);
     updateDebug('apply-script-liveness-cleared', { attemptId: stillRunning.attemptId });
     updateState.scriptStillRunning = null;
   }
@@ -2532,14 +2634,14 @@ async function applyUpdateWindowsInternal() {
   }
   if (!updateState.downloaded || !updateState.verified || !updateState.packagePath) {
     updateState.status = 'error';
-    updateState.error = '尚未下载并校验更新包，请先点击「立即更新」完成下载后再安装';
+    updateState.error = '尚未下载并校验更新包 请先点击立即更新完成下载后再安装';
     updateState.message = '更新包未通过校验';
     throw new Error(updateState.error);
   }
   const packagePath = path.resolve(updateState.packagePath);
   if (!/\.(exe|zip)$/i.test(packagePath) || !fs.existsSync(packagePath)) {
     updateState.status = 'error';
-    updateState.error = '已校验的更新包不存在或已被删除，请重新点击「立即更新」下载';
+    updateState.error = '已校验的更新包不存在或已被删除 请重新点击立即更新下载';
     updateState.message = '更新包不存在';
     throw new Error(updateState.error);
   }
@@ -2551,13 +2653,13 @@ async function applyUpdateWindowsInternal() {
     : null;
   if (!expectedSha) {
     updateState.status = 'error';
-    updateState.error = '安装包缺少可信的 SHA-256 校验值，已停止安装';
+    updateState.error = '安装包缺少可信的 SHA-256 校验值 已停止安装';
     updateState.message = '更新包缺少完整性校验';
     throw new Error(updateState.error);
   }
   if (!verifySha256(packagePath, expectedSha)) {
     updateState.status = 'error';
-    updateState.error = '安装前复核 SHA-256 失败，已停止安装';
+    updateState.error = '安装前复核 SHA-256 失败 已停止安装';
     updateState.message = '更新包校验失败';
     throw new Error(updateState.error);
   }
@@ -2566,7 +2668,7 @@ async function applyUpdateWindowsInternal() {
   const scriptPath = path.join(WORKDADDY_DIR_WIN, 'scripts', 'apply-update.ps1');
   if (!fs.existsSync(scriptPath)) {
     updateState.status = 'error';
-    updateState.error = '安装目录缺少 apply-update.ps1，无法启动更新；请重新安装客户端后再试（更新包仍在更新目录，可手动运行）';
+    updateState.error = '安装目录缺少 apply-update.ps1 无法启动更新 请重新安装客户端后再试 更新包仍在更新目录 可手动运行';
     updateState.message = '无法启动更新脚本';
     throw new Error(updateState.error);
   }
@@ -2594,7 +2696,7 @@ async function applyUpdateWindowsInternal() {
   });
   writeUpdateAttempt(attempt);
   updateState.status = 'installing';
-  updateState.message = '正在安装新版本…';
+  updateState.message = '正在安装新版本';
   updateState.error = null;
   updateDebug('apply-start', {
     attemptId: attempt.id,
@@ -2614,7 +2716,7 @@ async function applyUpdateWindowsInternal() {
     attempt.error = error.message;
     writeUpdateAttempt(attempt);
     updateState.status = 'error';
-    updateState.message = '无法确认客户端进程状态，已停止安装';
+    updateState.message = '无法确认客户端进程状态 已停止安装';
     updateState.error = error.message;
     updateDebug('apply-error', {
       attemptId: attempt.id, stage: 'process-enumeration', error: error.message,
@@ -2689,7 +2791,7 @@ async function applyUpdateWindowsInternal() {
     ok: true,
     started: true,
     status: 'installing',
-    message: '已开始安装新版本，请稍候…',
+    message: '已开始安装新版本 请稍候',
     attemptId: attempt.id,
   };
 }
@@ -2756,7 +2858,7 @@ function checkUpdate(force) {
     return Promise.resolve(updateState);
   }
   updateState.status = 'checking';
-  updateState.message = '正在检查更新…';
+  updateState.message = '正在检查更新';
   updateState.error = null;
   updateState.lastCheckAttemptAt = Date.now();
   const order = updateSourceOrder();
@@ -2764,7 +2866,7 @@ function checkUpdate(force) {
   let emptySources = 0;
   const attempts = order.map((source, orderIndex) => httpsGet(source.api).then(({ status, body }) => {
     if (status !== 200) {
-      throw new Error('Releases API ' + status + (status === 404 ? '（仓库暂无 Release）' : ''));
+      throw new Error('Releases API ' + status + (status === 404 ? ' 仓库暂无 Release' : ''));
     }
     return makeUpdateCandidate(source, JSON.parse(body), orderIndex);
   }).catch((err) => {
@@ -2796,7 +2898,7 @@ function checkUpdate(force) {
           updateState.error = null;
           updateState.message = '已是最新版本';
           try { fs.writeFileSync(UPDATE_CHECK_CACHE, JSON.stringify(updateCachePayload())); } catch (_) {}
-          log('[update] 所有更新源均暂无 Release，按已是最新版本处理');
+          log('[update] 所有更新源均暂无 Release 按已是最新版本处理');
           updateDebug('check-no-release', { sources: order.map((source) => source.id) });
           return updateState;
         }
@@ -2932,10 +3034,10 @@ async function downloadUpdateInternal() {
   if (!expectSha) {
     // GitHub 与 Gitee 镜像都必须提供可信摘要；白名单只能证明来源，不能证明
     // 发布资产未被截断、污染或错误关联版本。
-    const error = new Error('发布未提供可信的 SHA-256，已停止更新');
+    const error = new Error('发布未提供可信的 SHA-256 已停止更新');
     updateState.status = 'error';
     updateState.error = error.message;
-    updateState.message = '安装包缺少完整性校验，已停止更新';
+    updateState.message = '安装包缺少完整性校验 已停止更新';
     updateDebug('download-error', { stage: 'preflight', error: error.message, target: path.basename(target) });
     return Promise.reject(error);
   }
@@ -2958,7 +3060,7 @@ async function downloadUpdateInternal() {
   }
   updateState.status = 'downloading';
   updateState.progress = 0;
-  updateState.message = '正在下载安装包…';
+  updateState.message = '正在下载安装包';
   // 所有平台共用同一个下载器：逐跳白名单、最多 5 次重定向、Range 续传、
   // 无数据停滞超时、响应头与流式写入双重 500MB 上限都在这里统一执行。
   return downloadUrlToFile(updateState.dmgUrl, tempTarget, {
@@ -2973,13 +3075,13 @@ async function downloadUpdateInternal() {
   }).then(async ({ size }) => {
     updateState.progress = 100;
     updateState.status = 'verifying';
-    updateState.message = '校验安装包…';
+    updateState.message = '校验安装包';
     const checked = await validateUpdateArtifact(tempTarget, expectSha);
     if (!checked.ok) {
       try { fs.unlinkSync(tempTarget); } catch (_) {}
       updateState.status = 'error';
       updateState.error = checked.reason;
-      updateState.message = '安装包校验失败，已删除损坏包';
+      updateState.message = '安装包校验失败 已删除损坏包';
       log(`[update] 下载失败 stage=verify target=${path.basename(target)}: ${checked.reason}`);
       throw new Error(checked.reason);
     }
@@ -2994,7 +3096,7 @@ async function downloadUpdateInternal() {
     updateState.totalBytes = updateState.downloadedBytes;
     updateState.downloadRate = 0;
     updateState.etaSeconds = 0;
-    updateState.message = '安装包已就绪（校验通过）';
+    updateState.message = '安装包已就绪 校验通过';
     log(`[update] 下载完成 ${target} sha256=${checked.digest}`);
     updateDebug('download-verified', { target: path.basename(target), size, sha256: checked.digest });
     return target;
@@ -3234,7 +3336,7 @@ function scheduleOAuthStateCleanup(loginId) {
 
 // 把无感登录采集到的账号写入 accounts/<uid>.info 备份（不触碰当前登录文件）
 function saveSeamlessAccount(tokenData, accData) {
-  if (!String(accData.uid || '')) throw new Error('官方接口未返回 uid，无法保存账号');
+  if (!String(accData.uid || '')) throw new Error('官方接口未返回 uid 无法保存账号');
   const uid = accountIdentity(accData);
   ensureDirs(DATA_DIR);
   migrateAccountIdentities(DATA_DIR);
@@ -3263,7 +3365,7 @@ async function oauthPollOnce(loginId) {
   if (info.done) return { done: true, result: info.result, error: info.error };
   if (Date.now() > info.expiresAt) {
     info.done = true;
-    info.error = '登录超时，请重新发起';
+    info.error = '登录超时 请重新发起';
     scheduleOAuthStateCleanup(loginId);
     return { done: true, error: info.error };
   }
@@ -3355,7 +3457,7 @@ function applyUpdate() {
       opened: true,
       alreadyOpen: true,
       status: 'installer-opened',
-      message: '安装程序已打开，请到任务栏选择安装窗口完成安装',
+      message: '安装程序已打开 请到任务栏选择安装窗口完成安装',
     });
   }
   if (updateApplyPromise) return updateApplyPromise;
@@ -3367,17 +3469,17 @@ function applyUpdate() {
 
 // 安装前置校验同样走流式 SHA-256（异步），保持返回 Promise 的既有语义。
 async function applyUpdateOnce() {
-  if (IS_PORTABLE_WIN) return Promise.reject(new Error('便携版不能运行安装式更新，请手动下载新版 ZIP'));
+  if (IS_PORTABLE_WIN) return Promise.reject(new Error('便携版不能运行安装式更新 请手动下载新版 ZIP'));
   if (!updateState.downloaded) {
     // daemon 重启后内存态丢失：先从磁盘恢复已校验的安装包。
     restoreDownloadedUpdateState();
   }
   if (!updateState.downloaded) {
     updateDebug('apply-error', { stage: 'preflight', error: '尚未下载完成', latest: updateState.latest });
-    return Promise.reject(new Error('尚未下载完成，请先点击「立即更新」下载后再安装'));
+    return Promise.reject(new Error('尚未下载完成 请先点击立即更新下载后再安装'));
   }
   updateState.status = 'installing';
-  updateState.message = '正在安装新版本…';
+  updateState.message = '正在安装新版本';
   updateState.error = null;
   const { spawn } = require('child_process');
   const attempt = {
@@ -3420,7 +3522,7 @@ async function applyUpdateOnce() {
       return Promise.reject(error);
     }
     if (packageExt !== '.exe') {
-      const error = new Error('此历史版本只提供 ZIP，无法使用新的可见安装流程；请从发布页下载 Setup.exe');
+      const error = new Error('此历史版本只提供 ZIP 无法使用新的可见安装流程 请从发布页下载 Setup.exe');
       markAttemptFailure(error, 'unsupported-artifact');
       return Promise.reject(error);
     }
@@ -3457,7 +3559,7 @@ async function applyUpdateOnce() {
         updateState.status = 'installer-opened';
         updateState.message = '安装程序已打开';
         updateDebug('installer-opened', { attemptId: attempt.id, pid: child.pid, assetName: updateState.assetName });
-        resolve({ ok: true, opened: true, status: 'installer-opened', message: '安装程序已打开，请到任务栏选择安装窗口完成安装' });
+        resolve({ ok: true, opened: true, status: 'installer-opened', message: '安装程序已打开 请到任务栏选择安装窗口完成安装' });
       });
     });
   }
@@ -3477,7 +3579,7 @@ async function applyUpdateOnce() {
       const error = new Error('安装包校验失败: ' + checked.reason);
       updateState.status = 'error';
       updateState.error = error.message;
-      updateState.message = '安装包校验失败，请重新下载';
+      updateState.message = '安装包校验失败 请重新下载';
       markAttemptFailure(error, 'integrity-error');
       return Promise.reject(error);
     }
@@ -3499,7 +3601,7 @@ async function applyUpdateOnce() {
     attempt.assetName = updateState.assetName;
     attempt.scriptsDir = __dirname;
     writeUpdateAttempt(attempt);
-    updateState.message = '正在安装新版本…（如需授权请在系统窗口确认）';
+    updateState.message = '正在安装新版本 如需授权请在系统窗口确认';
     updateDebug('apply-linux-start', {
       attemptId: attempt.id,
       sourcePackage: debPath,
@@ -3529,8 +3631,8 @@ async function applyUpdateOnce() {
         if (!code) return;
         if (updateState.status !== 'installing') return;
         updateState.status = 'error';
-        updateState.error = `Linux 安装脚本退出码 ${code}，请查看安装日志`;
-        updateState.message = 'Linux 安装未完成，旧版本仍在运行，请重试或手动安装';
+        updateState.error = `Linux 安装脚本退出码 ${code} 请查看安装日志`;
+        updateState.message = 'Linux 安装未完成 旧版本仍在运行 请重试或手动安装';
         updateDebug('apply-linux-failed', { attemptId: attempt.id, code, applyLog });
       });
       child.once('spawn', () => {
@@ -3541,7 +3643,7 @@ async function applyUpdateOnce() {
         attempt.scriptPid = child.pid;
         writeUpdateAttempt(attempt);
         updateDebug('apply-linux-spawned', { attemptId: attempt.id, pid: child.pid, scriptPath, applyLog });
-        resolve({ ok: true, message: '已启动更新，请在系统授权窗口确认后自动重启' });
+        resolve({ ok: true, message: '已启动更新 请在系统授权窗口确认后自动重启' });
       });
     });
   }
@@ -3574,8 +3676,8 @@ async function applyUpdateOnce() {
   const preUnpack = cachedMatches
     ? Promise.resolve(srcApp)
     : (fs.existsSync(dmgPath)
-        ? (updateState.message = '正在解包新应用…', extractAppFromDmg(dmgPath))
-        : Promise.reject(new Error('缺少安装包（未找到已下载的 dmg）')));
+        ? (updateState.message = '正在解包新应用', extractAppFromDmg(dmgPath))
+        : Promise.reject(new Error('缺少安装包 未找到已下载的 dmg')));
   return preUnpack.then((p) => {
     if (!fs.existsSync(p)) throw new Error('缺少解包后的新应用');
     const artifact = inspectPackagedApp(p);
@@ -3597,7 +3699,7 @@ async function applyUpdateOnce() {
       updateDebug('apply-script-spawned', { script: 'apply-update.sh', attemptId: attempt.id, pid: child.pid });
     });
     child.unref();
-    return { ok: true, message: '已启动更新，正在替换文件并自动重启，请稍候…' };
+    return { ok: true, message: '已启动更新 正在替换文件并自动重启 请稍候' };
   }).catch((error) => {
     updateState.status = 'error';
     updateState.error = error.message;
@@ -3708,8 +3810,8 @@ function isLockPermissionError(error) {
 
 function reportDaemonLockFallback(error) {
   const code = error && error.code ? error.code : 'unknown';
-  log(`[lock] 数据目录锁不可用 (${code})，已使用临时目录锁`);
-  captureMessage('daemon 使用临时目录锁（数据目录锁权限不可用）', {
+  log(`[lock] 数据目录锁不可用 (${code}) 已使用临时目录锁`);
+  captureMessage('daemon 使用临时目录锁 数据目录锁权限不可用', {
     level: 'warning',
     stage: 'daemon-lock-fallback',
     extra: { lockErrorCode: code, lockFallback: true },
@@ -3783,7 +3885,7 @@ function acquireDaemonLock() {
             }
           }
           if (alive) {
-            process.stdout.write(`[${new Date().toISOString()}] [lock] 已有 daemon 运行 (pid=${ownerPid})，当前进程退出\n`);
+            process.stdout.write(`[${new Date().toISOString()}] [lock] 已有 daemon 运行 (pid=${ownerPid}) 当前进程退出\n`);
             return false;
           }
           try {
@@ -4064,7 +4166,7 @@ async function verifySwitchAccountInRenderer(acct) {
       log('[switch] CodeDaddy 登录文件已确认目标账号');
       return;
     }
-    log('[switch] CodeDaddy 登录文件未确认目标账号，继续复核渲染进程');
+    log('[switch] CodeDaddy 登录文件未确认目标账号 继续复核渲染进程');
   }
   let mismatchReloaded = false;
   for (const delay of SWITCH_ACCOUNT_RECHECK_DELAYS_MS) {
@@ -4073,7 +4175,7 @@ async function verifySwitchAccountInRenderer(acct) {
     try { rendererUid = String(await readRendererAccountUid() || ''); } catch (_) { rendererUid = ''; }
     if (rendererUid && rendererUid !== expectedUid && !mismatchReloaded) {
       mismatchReloaded = true;
-      log(`[switch] 刷新后面板账号仍为 ${rendererUid}，补刷一次`);
+      log(`[switch] 刷新后面板账号仍为 ${rendererUid} 补刷一次`);
       try { await reloadWorkBuddyPage({ waitForInjection: false, account: acct }); } catch (_) {}
     }
     if (rendererUid !== expectedUid) continue;
@@ -4089,11 +4191,11 @@ async function verifySwitchAccountInRenderer(acct) {
     currentUid = String((currentAccount() || {}).uid || '');
   } catch (_) { currentUid = ''; }
   if (currentUid && currentUid !== expectedUid) {
-    log('[switch] 复核目标已被新的切号取代，跳过未核实标记');
+    log('[switch] 复核目标已被新的切号取代 跳过未核实标记');
     return;
   }
   switchUnverified = { uid: expectedUid, at: Date.now() };
-  log('[switch] 渲染进程账号复核未通过，已标记 switchUnverified');
+  log('[switch] 渲染进程账号复核未通过 已标记 switchUnverified');
 }
 
 // 切号后的共享池归属迁移：先确认 renderer 账号，5 秒未确认转内存重试队列。
@@ -4113,7 +4215,7 @@ const ownershipMigration = createOwnershipMigration({
     if (sessionId) {
       const rows = await sqliteQuery('SELECT id FROM sessions WHERE id = ? LIMIT 1;', [sessionId]);
       if (!rows.length) {
-        const missing = new Error('会话已不存在，跳过归属迁移: ' + String(sessionId).slice(0, 8));
+        const missing = new Error('会话已不存在 跳过归属迁移: ' + String(sessionId).slice(0, 8));
         missing.fatal = true;
         throw missing;
       }
@@ -4167,6 +4269,57 @@ function noteAccountSwitchWatermark(since) {
   accountSwitchWatermark = Number.isFinite(since) && since > 0 ? since : Date.now();
 }
 
+const CODEBUDDY_SWITCH_STABLE_DELAYS_MS = [500, 600, 900];
+const CODEBUDDY_SWITCH_MAX_CORRECTIONS = 2;
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// 快速连续切号时，CodeBuddy 扩展宿主可能还在为由旧账号发起的 token 刷新收尾；
+// 刷新结果晚到后会写回共享登录文件，主进程照单全收把刚切好的账号又切回去。
+// 切号事务里给目标账号留一段稳定观察窗：发现回写就用已校验备份重写一次，
+// 稳定通过才继续后续归属迁移，避免在漂移的登录态上搬会话目录。
+async function ensureCodeBuddySwitchStable(session, expectedUid, options = {}) {
+  const expected = String(expectedUid || '');
+  if (!expected) throw new Error('缺少目标账号标识');
+  const previousUid = String(options.previousUid || '');
+  const allowCorrect = options.allowCorrect !== false;
+  const deadline = Date.now() + 8000;
+  let corrections = 0;
+  let index = 0;
+  while (index < CODEBUDDY_SWITCH_STABLE_DELAYS_MS.length) {
+    if (Date.now() > deadline) throw new Error('账号切换后登录态复核超时');
+    await waitMs(CODEBUDDY_SWITCH_STABLE_DELAYS_MS[index]);
+    let current = null;
+    try { current = await codeBuddyNative.read(); } catch (_) { current = null; }
+    const currentUid = current && current.account ? String(current.account.uid || '') : '';
+    if (currentUid === expected) { index += 1; continue; }
+    // 只有「登录态退回切号前已知账号」或「短暂读空」才是宿主晚到刷新写回；
+    // 读到其它账号视为用户在观察窗内新登录，绝不能覆盖。
+    const revertedToKnown = currentUid === '' || (previousUid !== '' && currentUid === previousUid);
+    if (!allowCorrect || !revertedToKnown) {
+      const error = new Error(allowCorrect
+        ? '检测到切换期间登录了其他账号 已停止切换 请确认登录态后重试'
+        : '账号范围任务发现登录态变为其他账号 已停止本次切换');
+      error.code = 'CODEBUDDY_SWITCH_USER_LOGIN';
+      throw error;
+    }
+    corrections += 1;
+    if (corrections > CODEBUDDY_SWITCH_MAX_CORRECTIONS) throw new Error('账号切换后被宿主反复回写为其他账号');
+    log(`[switch] 登录态被宿主回写为 ${currentUid || '空账号'} 重新写入目标账号 ${expected}`);
+    const replaced = await codeBuddyNative.replace(session);
+    if (!replaced || String(replaced.uid) !== expected) throw new Error('CodeBuddy 未确认账号重新写入');
+    const synced = await syncCodeBuddyAuth();
+    if (!synced || accountIdentity(synced.account) !== expected) throw new Error('CodeBuddy 账号复核失败');
+    backupCurrent(DATA_DIR, log);
+    index = 0;
+  }
+  const finalSession = await syncCodeBuddyAuth();
+  if (!finalSession || accountIdentity(finalSession.account) !== expected) throw new Error('CodeBuddy 账号最终复核失败');
+  return finalSession;
+}
+
 async function switchAccountForProfile(uid, options = {}) {
   const switchStartedAt = Date.now();
   await captureSessionPins();
@@ -4208,14 +4361,19 @@ async function switchAccountForProfile(uid, options = {}) {
   if (!parseAuthJson(session, {strict:true})) throw new Error('账号备份无效或不属于当前地区');
   if (accountIdentity(session.account) !== String(uid)) throw new Error('账号备份标识不匹配');
   if (!wdCompatAuthToken(session.auth)) {
-    if (wdCompatContainsEncryptedFields(session)) throw new Error('账号备份中的加密凭据无法解密，请在 WorkBuddy 侧重新登录后再导出');
+    if (wdCompatContainsEncryptedFields(session)) throw new Error('账号备份中的加密凭据无法解密 请重新登录后再导出');
     throw new Error('账号备份中无 accessToken');
   }
+  const previousUid = String((currentAccount() || {}).uid || '');
   const result = await codeBuddyNative.replace(session);
   if (!result || String(result.uid) !== String(session.account.uid)) throw new Error('CodeBuddy 未确认账号切换');
   const current = await syncCodeBuddyAuth();
   if (!current || accountIdentity(current.account) !== String(uid)) throw new Error('CodeBuddy 账号复核失败');
   backupCurrent(DATA_DIR, log);
+  await ensureCodeBuddySwitchStable(session, uid, {
+    previousUid,
+    allowCorrect: options.skipSessionMigration !== true,
+  });
   // 登录态已切换，再把会话归属迁到新账号。存在未确认的迁移 journal 时必须先恢复，
   // 不能在未知状态上继续搬目录，否则会把已提交的数据再次移动/回滚。
   let sharedPoolMigration = null;
@@ -4224,7 +4382,7 @@ async function switchAccountForProfile(uid, options = {}) {
     let pending = null;
     try { pending = codeBuddyFiles.inspectMigration(); } catch (_) {}
     if (pending && pending.recoveryRequired) {
-      sharedPoolMigrationError = '上次会话迁移结果未确认，请先在会话页完成恢复后再切换账号';
+      sharedPoolMigrationError = '上次会话迁移结果未确认 请先在会话页完成恢复后再切换账号';
       log('[shared-pool-switch] ' + sharedPoolMigrationError);
     } else {
       try {
@@ -4537,7 +4695,7 @@ async function cleanupForeignInjectedTarget(target) {
           clearTimeout(timer);
           if (msg.error) log(`[cdp] 清理宿主页旧注入失败: ${msg.error.message || msg.error}`);
           else if (msg.result && msg.result.result && msg.result.result.value && msg.result.result.value.removed) {
-            log(`[cdp] 已清理非 WorkBuddy 目标的旧注入: ${target.url || target.title || 'unknown'}`);
+            log(`[cdp] 已清理非 ${PROFILE.name} 目标的旧注入: ${target.url || target.title || 'unknown'}`);
           }
           finish();
         }
@@ -4618,7 +4776,7 @@ const CDP_COMMAND_TIMEOUT_MS = 15000;
 function cdpSend(method, params = {}, _retry = 0) {
   if (!cdp.ws || cdp.ws.readyState !== 1) {
     if (!IDE_FALLBACK_METHODS.has(method)) {
-      return Promise.reject(new Error('CDP 未连接：' + method + ' 不允许回落到 IDE 窗口'));
+      return Promise.reject(new Error('CDP 未连接 ' + method + ' 不允许回落到 IDE 窗口'));
     }
     const pages = activeIdePages();
     if (!pages.length) return Promise.reject(new Error('CDP 未连接'));
@@ -4819,25 +4977,25 @@ async function rasterizeAvatarSvg(svg, sizes = AVATAR_RASTER_SIZES) {
 }
 
 async function connectCdp() {
-  if (!WebSocketCtor) throw new Error('当前 Node 运行时没有 WebSocket，且未找到内置 ws 模块');
+  if (!WebSocketCtor) throw new Error('当前 Node 运行时没有 WebSocket 且未找到内置 ws 模块');
   cdp.port = await findCdpEndpoint();
   if (!cdp.port) {
     cdp.connected = false;
     cdp.error = cdp.endpointReachable
-      ? '调试端口可达，但未找到与当前配置匹配的客户端页面，请检查所选客户端路径与 profile 配置'
-      : '未发现 CDP 端口（WorkBuddy 需以 --remote-debugging-port 启动）';
+      ? '调试端口可达 但未找到与当前配置匹配的客户端页面 请检查所选客户端路径与 profile 配置'
+      : '未发现 CDP 端口 请以 --remote-debugging-port 启动客户端';
     return false;
   }
   const target = await getPageTarget(cdp.port).catch(() => null);
   if (!target) {
     cdp.connected = false;
-    cdp.error = `端口 ${cdp.port} 上没有 WorkBuddy 页面目标`;
+    cdp.error = `端口 ${cdp.port} 上没有可注入的页面目标`;
     return false;
   }
   return new Promise((resolve) => {
     if (!isLoopbackWebSocketUrl(target.webSocketDebuggerUrl)) {
       cdp.connected = false;
-      cdp.error = 'CDP 目标地址不是本机回环，已拒绝连接';
+      cdp.error = 'CDP 目标地址不是本机回环 已拒绝连接';
       log('[cdp] 拒绝非回环调试目标: ' + String(target.webSocketDebuggerUrl || '').slice(0, 80));
       resolve(false);
       return;
@@ -4857,7 +5015,7 @@ async function connectCdp() {
       // Target ids survive a transient WebSocket reconnect but change with a
       // restarted renderer, unlike the navigation serial missed while offline.
       cdpPageSessionId = String(target.id || target.webSocketDebuggerUrl || 'unknown');
-      log(`[cdp] 已连接 WorkBuddy (port=${cdp.port}, target=${cdp.targetUrl})`);
+      log(`[cdp] 已连接 ${PROFILE.name} (port=${cdp.port}, target=${cdp.targetUrl})`);
       // 打开感兴趣的能力域
       cdpSend('Page.enable').catch(() => {});
       cdpSend('Network.enable').catch(() => {});
@@ -4917,7 +5075,7 @@ async function connectCdp() {
       if (pendingReloadInjection) settlePendingReloadInjection(pendingReloadInjection, false);
       // 客户端可能刚刚关闭：立刻触发一次真实探测，不再等下一轮轮询。
       try { if (kickClientExitWatch) kickClientExitWatch(); } catch (_) {}
-      log('[cdp] 连接已断开，5 秒后重连');
+      log('[cdp] 连接已断开 5 秒后重连');
     };
   });
 }
@@ -5103,9 +5261,9 @@ function injectionTrustProfile() {
     const host = resolveElectronHostDirectory();
     if (host) {
       root = host;
-      log('[cdp] 多实例安装目录无法唯一判定，改用 Electron 实体进程目录: ' + root);
+      log('[cdp] 多实例安装目录无法唯一判定 改用 Electron 实体进程目录: ' + root);
     } else {
-      log('[cdp] 解析客户端安装目录失败，沿用 profile 安装根: ' + e.message);
+      log('[cdp] 解析客户端安装目录失败 沿用 profile 安装根: ' + e.message);
     }
   }
   if (root && root !== path.win32.dirname(PROFILE.appPath)) {
@@ -5192,7 +5350,7 @@ function onCdpEvent(method, params) {
         runPendingReloadInjection('reload-page-load');
       } else if (suppressPageLoadInjectionForNavigation === mainFrameNavigationSerial) {
         suppressPageLoadInjectionForNavigation = 0;
-        log('[cdp] 页面加载完成，早期注入已挂载，跳过重复注入');
+        log('[cdp] 页面加载完成 早期注入已挂载 跳过重复注入');
       } else {
         suppressPageLoadInjectionForNavigation = 0;
         // 非 WorkDaddy 触发的刷新仍在页面加载完成后恢复组件。
@@ -5483,7 +5641,8 @@ function updateClientDebugState({ cdpConnected, cdpReachable, clientRunning }) {
   if (clientDebugState.consecutiveMiss >= CLIENT_DEBUG_MISS_THRESHOLD && !clientDebugState.needsDebugRelaunch) {
     clientDebugState.needsDebugRelaunch = true;
     clientDebugState.updatedAt = Date.now();
-    log('[cdp] 检测到 WorkBuddy 正在运行但调试端口不可达（疑似官方自动更新后重启），请在状态页一键恢复');
+    // 这条日志在四个产品都会走，不能写死某个产品名；具体是哪个客户端由行首的 [client=…] 给。
+    log('[cdp] 检测到客户端进程在运行但调试端口不可达 疑似官方自动更新后重启 请在状态页一键恢复');
   }
   return clientDebugState;
 }
@@ -5676,7 +5835,7 @@ async function cdpLoop() {
 }
 
 async function reloadWorkBuddyPage(options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接，无法自动刷新窗口');
+  if (!cdp.connected) throw new Error('CDP 未连接 无法自动刷新窗口');
   const withTimeout = (promise, ms, label) => new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -5701,14 +5860,14 @@ async function reloadWorkBuddyPage(options = {}) {
     const tree = await withTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
     frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
   } catch (error) {
-    log(`[cdp] 获取主页面 frame 失败，将在页面加载完成后注入: ${error.message}`);
+    log(`[cdp] 获取主页面 frame 失败 将在页面加载完成后注入: ${error.message}`);
   }
   let navigationPlan = null;
   if (options.account && PROFILE.kind === 'workbuddy') {
     try {
       navigationPlan = await withTimeout(readRendererAccountSnapshot(options.account.uid), 10000, '读取切换后的 WorkBuddy 账号');
     } catch (_) {
-      log('[cdp] 账号快照导航失败，回退页面刷新');
+      log('[cdp] 账号快照导航失败 回退页面刷新');
     }
   }
   const pending = armPendingReloadInjection(frameId);
@@ -5720,7 +5879,7 @@ async function reloadWorkBuddyPage(options = {}) {
         if (navigation && navigation.errorText) throw new Error(navigation.errorText);
         navigated = true;
       } catch (_) {
-        log('[cdp] 账号快照导航失败，回退页面刷新');
+        log('[cdp] 账号快照导航失败 回退页面刷新');
       }
     }
     if (!navigated) {
@@ -5740,13 +5899,13 @@ async function reloadWorkBuddyPage(options = {}) {
           }), 10000, '清除旧账号快照');
           cleared = !!(result && !result.exceptionDetails && result.result && result.result.value === true);
         } catch (_) {}
-        if (!cleared) throw new Error('无法清除旧账号快照，请重新打开 WorkDaddy 后重试切换');
+        if (!cleared) throw new Error('无法清除旧账号快照 请重新打开 WorkDaddy 后重试切换');
       }
       await withTimeout(cdpSend('Page.reload', { ignoreCache: false }), 10000, '刷新 WorkBuddy 页面');
     }
     if (options.waitForInjection === false) return true;
     const mounted = await pending.ready;
-    if (!mounted) log('[cdp] 页面重载后组件未在 5 秒内确认挂载，继续后台流程');
+    if (!mounted) log('[cdp] 页面重载后组件未在 5 秒内确认挂载 继续后台流程');
     return mounted;
   } catch (error) {
     settlePendingReloadInjection(pending, false);
@@ -5779,9 +5938,9 @@ async function readRendererAccountSnapshot(expectedUid) {
     awaitPromise: true, returnByValue: true,
   });
   const profile = result && result.result && result.result.value;
-  if (!profile || profile.error || accountIdentity(profile) !== uid) throw new Error('切换后的 WorkBuddy 账号未就绪');
+  if (!profile || profile.error || accountIdentity(profile) !== uid) throw new Error('切换后的客户端账号未就绪');
   if (typeof profile.nickname !== 'string' || typeof profile.type !== 'string' || typeof profile.href !== 'string') {
-    throw new Error('切换后的 WorkBuddy 账号资料不完整');
+    throw new Error('切换后的客户端账号资料不完整');
   }
   const snapshot = { version: 1, uid: String(profile.uid), nickname: profile.nickname, type: profile.type, savedAt: Date.now() };
   for (const key of ['editionType', 'enterpriseId', 'enterpriseName', 'enterpriseUserName', 'avatarUrl', 'isPro', 'isAdmin', 'oneidAccountId', 'enableArdotDesign', 'showDefaultPermission']) {
@@ -5871,7 +6030,7 @@ function healWorkBuddyTarget(binary, configuredTarget) {
     return true;
   } catch (error) {
     // 便携版没有安装根启动桩时会走到这里：本次继续用运行中的实体进程，不改记录。
-    log('[target] 更新客户端路径失败，本次按实际安装继续: ' + (error && error.message || error));
+    log('[target] 更新客户端路径失败 本次按实际安装继续: ' + (error && error.message || error));
     return false;
   }
 }
@@ -5917,18 +6076,18 @@ function resolveWorkBuddyBinary() {
   // 选择入口；按「记录缺失」继续解析，选中本产品安装后再把记录改回来。
   const recordIsForeign = !!recordedBin && foreignInstall(recordedBin);
   const configuredBin = recordIsForeign ? null : recordedBin;
-  if (recordIsForeign) log('[target] 记录的客户端路径属于另一产品的安装，已忽略: ' + recordedBin);
+  if (recordIsForeign) log('[target] 记录的客户端路径属于另一产品的安装 已忽略: ' + recordedBin);
   // 1) 显式指定；若当前 profile 已运行，必须与运行路径完全一致。
   const envCandidate = tryFile(process.env.WBSWITCH_WORKBUDDY_BIN);
   const envBin = envCandidate && !foreignInstall(envCandidate) ? envCandidate : null;
   if (process.env.WBSWITCH_WORKBUDDY_BIN && !envBin) {
-    throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序；登录信息未修改');
+    throw new Error('WBSWITCH_WORKBUDDY_BIN 不是可验证的当前 profile 主程序 登录信息未修改');
   }
   if (envBin) {
     // 官方安装版的启动桩与 versions/<版本>/ 实体进程属于同一次安装，
     // 这里按“同一安装”比较，不能要求可执行文件目录完全相等。
     if (runningBin && !sameWindowsInstall(runningBin, envBin)) {
-      throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
+      throw new Error('检测到当前 profile 正从另一安装目录运行 登录信息未修改');
     }
     return (wbBinaryCache = envBin);
   }
@@ -5937,7 +6096,7 @@ function resolveWorkBuddyBinary() {
   const healForeignRecord = (binary) => {
     if (!recordIsForeign || !binary) return binary;
     const entry = officialInstallEntry(binary, PROFILE.binaryNames) || binary;
-    log('[target] 记录的客户端路径属于另一产品安装，已改写为本产品安装: ' + entry);
+    log('[target] 记录的客户端路径属于另一产品安装 已改写为本产品安装: ' + entry);
     healWorkBuddyTarget(entry, configuredTarget);
     if (entry) PROFILE.appPath = entry;
     return entry;
@@ -5959,7 +6118,7 @@ function resolveWorkBuddyBinary() {
       // 继续按实际运行的安装执行，并把记录改回可用状态。否则切换账号与重新登录会
       // 永久停在「正从另一安装目录运行」，导入的账号连重新登录都做不到。
       const entry = officialInstallEntry(selection.binary, PROFILE.binaryNames) || selection.binary;
-      log('[target] 记录的客户端路径与运行中的安装不一致，已改用实际安装: recorded=' +
+      log('[target] 记录的客户端路径与运行中的安装不一致 已改用实际安装: recorded=' +
         ((configuredTarget && configuredTarget.binary) || 'missing') + ' entry=' + entry);
       healWorkBuddyTarget(entry, configuredTarget);
       if (entry) PROFILE.appPath = entry;
@@ -6030,7 +6189,7 @@ function resolveWorkBuddyBinary() {
   for (const candidate of psCmd(command).split(/\r?\n/).map((line) => line.trim()).filter(Boolean)) addCandidate(candidate);
   const selected = selectPreferredDiscoveredBinary(PROFILE_BINARY_NAMES, discovered);
   if (discovered.length > 1) {
-    log('检测到多个 dormant WorkBuddy 安装目录，按发现优先级选择: ' + selected);
+    log('检测到多个 dormant WorkBuddy 安装目录 按发现优先级选择: ' + selected);
   }
   return selected ? (wbBinaryCache = healForeignRecord(selected)) : null;
 }
@@ -6096,7 +6255,7 @@ async function restoreWorkBuddyWindow(pid) {
 }
 
 function verifiedWindowsWorkBuddyProcesses(binary) {
-  if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法验证运行中的进程');
+  if (!binary) throw new Error('未找到客户端可执行文件 无法验证运行中的进程');
   const enumeration = enumerateWindowsWorkBuddyProcesses();
   // 退出/重启/替换等破坏性路径都依赖本函数：枚举不完整时必须失败关闭。
   assertProcessEnumerationComplete(enumeration);
@@ -6107,7 +6266,7 @@ function verifiedWindowsWorkBuddyProcesses(binary) {
     binary, enumeration.processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   if (enumeration.processes.length !== verified.length) {
-    throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
+    throw new Error('存在当前 profile 进程 但没有进程属于已验证安装目录 登录信息未修改');
   }
   return attachProcessEnumerationMetadata(verified, {
     processes: verified,
@@ -6122,7 +6281,7 @@ function revalidateWindowsWorkBuddyProcess(original, binary, options = {}) {
     .find((process) => process.ProcessId === original.ProcessId);
   if (!current) {
     if (options.tolerateMissing) return null;
-    throw new Error(`结束前无法再次验证 WorkBuddy PID=${original.ProcessId}`);
+    throw new Error(`结束前无法再次验证客户端 PID=${original.ProcessId}`);
   }
   return assertSameProcessIdentity(original, current);
 }
@@ -6187,7 +6346,7 @@ async function waitForWorkBuddyExit(timeoutMs = 10000, binary = null) {
 async function quitWorkBuddyInternal() {
   if (IS_WIN) {
     const binary = resolveWorkBuddyBinary();
-    if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法安全退出；登录信息未修改');
+    if (!binary) throw new Error('未找到客户端可执行文件 无法安全退出 登录信息未修改');
     let processes = verifiedWindowsWorkBuddyProcesses(binary);
     if (!processes.length) return true;
 
@@ -6198,7 +6357,7 @@ async function quitWorkBuddyInternal() {
       if (result.error || result.code !== 0) {
         // Console-less Electron children commonly reject the graceful pass.
         // Continue so the verified survivor set can enter the force pass.
-        log(`[relaunch] taskkill 普通退出未结束 PID=${process.ProcessId}，将复验后强制退出`);
+        log(`[relaunch] taskkill 普通退出未结束 PID=${process.ProcessId} 将复验后强制退出`);
       }
     }
     if (await waitForWorkBuddyExit(1800, binary)) return true;
@@ -6215,7 +6374,7 @@ async function quitWorkBuddyInternal() {
     }
     if (await waitForWorkBuddyExit(2500, binary)) return true;
 
-    throw new Error('无法以普通用户权限安全退出 WorkBuddy。请手动关闭该程序；若它以管理员身份运行，请先退出后再重试。登录信息未修改');
+    throw new Error('无法以普通用户权限安全退出客户端 请手动关闭该程序 若它以管理员身份运行 请先退出后再重试 登录信息未修改');
   }
 
   if (!workBuddyRunning()) return true;
@@ -6231,7 +6390,7 @@ async function quitWorkBuddyInternal() {
       try { process.kill(pid, 'SIGKILL'); } catch (_) {}
     }
     if (await waitForWorkBuddyExit(3000)) return true;
-    throw new Error('无法确认 WorkBuddy 已退出');
+    throw new Error('无法确认客户端已退出');
   }
 
   // 先尝试正常退出（给 Electron 一次处理机会），再强制 kill 并验证。
@@ -6241,7 +6400,7 @@ async function quitWorkBuddyInternal() {
   if (await waitForWorkBuddyExit(2500)) return true;
   await runCommand('pkill', ['-9', '-f', WORKBUDDY_APP]);
   if (await waitForWorkBuddyExit(3000)) return true;
-  throw new Error('无法确认 WorkBuddy 已退出');
+  throw new Error('无法确认客户端已退出');
 }
 
 /**
@@ -6305,7 +6464,7 @@ function resolveLinuxLaunchTarget() {
       fs.accessSync(launcher, fs.constants.X_OK);
       return { command: launcher, viaLauncher: true };
     } catch (_) {
-      log(`[logout] 启动器不可用，回退直接启动应用: ${launcher}`);
+      log(`[logout] 启动器不可用 回退直接启动应用: ${launcher}`);
     }
   }
   const bin = resolveWorkBuddyBinary();
@@ -6324,12 +6483,12 @@ function relaunchWorkBuddy() {
       let viaLauncher = false;
       if (IS_LINUX) {
         const target = resolveLinuxLaunchTarget();
-        if (!target) throw new Error('未找到 WorkBuddy 可执行文件（可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定）');
+        if (!target) throw new Error('未找到客户端可执行文件 可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定');
         command = target.command;
         viaLauncher = target.viaLauncher;
       } else {
         command = resolveWorkBuddyBinary();
-        if (!command) throw new Error('未找到 WorkBuddy 可执行文件（WorkBuddy.exe）（可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定）');
+        if (!command) throw new Error('未找到 WorkBuddy 可执行文件 WorkBuddy.exe 可用环境变量 WBSWITCH_WORKBUDDY_BIN 指定');
       }
       // 日志用 ASCII 标记（非用户可见文案，无需进 i18n 词典）
       log(`[logout] 以 ${environmentMode ? '环境变量' : '命令行参数'} CDP=${port} 重启 WorkBuddy: ${command}${viaLauncher ? ' [via launcher]' : ''}`);
@@ -6369,7 +6528,7 @@ function relaunchWorkBuddy() {
     }
     const workDaddy = findWorkDaddyApp();
     if (workDaddy) {
-      log(`[logout] 正在打开 WorkDaddy (${workDaddy})，由其 launcher 重启 WorkBuddy`);
+      log(`[logout] 正在打开 WorkDaddy (${workDaddy}) 由其 launcher 重启 WorkBuddy`);
       const child = spawn('open', [workDaddy], { detached: true, stdio: 'ignore' });
       await new Promise((resolve, reject) => {
         child.once('error', reject);
@@ -6381,7 +6540,7 @@ function relaunchWorkBuddy() {
     if (!fs.existsSync(WORKBUDDY_BINARY)) {
       throw new Error(`未找到 WorkBuddy 可执行文件: ${WORKBUDDY_BINARY}`);
     }
-    log(`[logout] 未找到 WorkDaddy.app，直接重新启动 WorkBuddy（带 CDP 端口 ${port}）`);
+    log(`[logout] 未找到 WorkDaddy.app 直接重新启动 WorkBuddy 带 CDP 端口 ${port}`);
     const child = spawn(WORKBUDDY_BINARY, [`--remote-debugging-port=${port}`, ...(PROFILE.nativeDebugPort ? [`--inspect=127.0.0.1:${PROFILE.nativeDebugPort}`] : [])], {
       detached: true,
       stdio: 'ignore',
@@ -6647,12 +6806,12 @@ async function automationDomAction(op, locator, detail) {
   if (op === 'dom.find') return found;
   if (op === 'dom.readText') return found.text;
   if (op === 'dom.readAttribute') return found.attribute;
-  if (found.inFrame) throw new Error('暂不支持 iframe 内的输入或点击，请使用主页面定位器');
+  if (found.inFrame) throw new Error('暂不支持 iframe 内的输入或点击 请使用主页面定位器');
   if (op === 'dom.clear' && !found.editable) throw new Error('目标不是可编辑输入框');
   if (!found.visible) throw new Error('页面元素不可见');
   if (op === 'dom.click') {
     assertActive();
-    if (found.blocked) throw new Error('页面元素被遮挡或禁用，稍后重试');
+    if (found.blocked) throw new Error('页面元素被遮挡或禁用 稍后重试');
     const x = found.x + found.w / 2; const y = found.y + found.h / 2;
     const locators = Array.isArray(locator) ? locator : [locator];
     const locatorLabel = locators.map((item) => item && item.value || '').filter(Boolean).join(' | ');
@@ -6715,7 +6874,7 @@ function automationPanelSetInputActive(active) {
     expression: `window.__wbsAutomationInputActive=${!!active};${active ? "window.dispatchEvent(new CustomEvent('workdaddy:panel-open',{detail:{open:false,automation:true}}));" : ''}`,
     returnByValue: false,
   }).then((result) => {
-    if (result && result.exceptionDetails) throw new Error('无法关闭面板，请重试');
+    if (result && result.exceptionDetails) throw new Error('无法关闭面板 请重试');
   });
 }
 
@@ -6765,12 +6924,12 @@ function automationMarkerProbeExpression() {
 }
 
 async function automationNotifyToast(detail) {
-  if (!cdp.connected) throw new Error('WorkBuddy 未连接，无法显示通知');
+  if (!cdp.connected) throw new Error('客户端未连接 无法显示通知');
   const response = await cdpSend('Runtime.evaluate', {
     expression: `typeof window.__wbsNotifyToast === 'function' ? window.__wbsNotifyToast(${JSON.stringify(detail)}) : null`,
     returnByValue: true,
   });
-  if (response.exceptionDetails || !response.result || !response.result.value || !response.result.value.ok) throw new Error('WorkBuddy 通知组件未就绪');
+  if (response.exceptionDetails || !response.result || !response.result.value || !response.result.value.ok) throw new Error('通知组件未就绪');
   return response.result.value;
 }
 let accountSwitchInProgress = false;
@@ -6789,16 +6948,16 @@ function getAccountSyncFailure(uid) {
 function isIgnorableAutomationSyncFailure(job) {
   if (!job || job.status === 'done' || !Array.isArray(job.details) || !job.details.length) return false;
   const failed = job.details.filter(item => item && item.status === 'failed');
-  return failed.length > 0 && failed.every(item => ['会话消息文件没有消息，未同步', '会话消息文件为空，未同步'].includes(item.error));
+  return failed.length > 0 && failed.every(item => ['会话消息文件没有消息 未同步', '会话消息文件为空 未同步'].includes(item.error));
 }
 async function assertSessionSyncIdle(sessionIds = []) {
   if (PROFILE.kind === 'codebuddy') {
     const sessions=(await codeBuddyNative.sessionItems()).map(item=>JSON.parse(item.value));
-    if(sessions.some(s=>(!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working','Planning'].includes(s.status))) throw new Error('当前账号有会话仍在运行，请等待完成或停止后再同步');
+    if(sessions.some(s=>(!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working','Planning'].includes(s.status))) throw new Error('当前账号有会话仍在运行 请等待完成或停止后再同步');
     return;
   }
   if (PROFILE.kind !== 'workbuddy') return;
-  if (!cdp.connected) throw new Error('无法确认会话状态，请连接 WorkBuddy 后重试');
+  if (!cdp.connected) throw new Error('无法确认会话状态 请连接客户端后重试');
   const ids = Array.isArray(sessionIds) ? sessionIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
   const expression = ids.length
     ? "typeof window.__wbsSessionsBusy === 'function' ? window.__wbsSessionsBusy(" + JSON.stringify(ids) + ") : (typeof window.__wbsAnySessionBusy === 'function' ? window.__wbsAnySessionBusy() : null)"
@@ -6808,13 +6967,13 @@ async function assertSessionSyncIdle(sessionIds = []) {
     returnByValue: true,
   });
   const busy = result && result.result && result.result.value;
-  if (result.exceptionDetails || typeof busy !== 'boolean') throw new Error('无法确认会话状态，请等待面板加载后重试');
-  if (busy) throw new Error('当前账号有会话仍在运行，请等待完成或停止后再同步');
+  if (result.exceptionDetails || typeof busy !== 'boolean') throw new Error('无法确认会话状态 请等待面板加载后重试');
+  if (busy) throw new Error('当前账号有会话仍在运行 请等待完成或停止后再同步');
 }
 
 async function assertAccountSwitchIdle() {
-  if (accountSwitchInProgress) throw new Error('账号正在切换，请稍后重试');
-  if (autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size) throw new Error('会话同步尚未完成，请稍后切换账号');
+  if (accountSwitchInProgress) throw new Error('账号正在切换 请稍后重试');
+  if (autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size) throw new Error('会话同步尚未完成 请稍后切换账号');
   accountSwitchInProgress = true;
   return () => { accountSwitchInProgress = false; };
 }
@@ -6822,7 +6981,7 @@ async function assertAccountSwitchIdle() {
 let automationAccountSwitchTail = Promise.resolve();
 function assertAutoCopySucceeded(job) {
   if (job && !isIgnorableAutomationSyncFailure(job) && (job.status !== 'done' || job.processed !== job.total || job.failed || job.failedItems || job.partial || job.conflicts)) {
-    throw new Error('会话同步未成功完成，已停止自动切换（同步任务 ' + job.id + '，状态 ' + job.status + '）');
+    throw new Error('会话同步未成功完成 已停止自动切换 同步任务 ' + job.id + ' 状态 ' + job.status);
   }
 }
 
@@ -6906,7 +7065,7 @@ function automationSwitchAccount(account, options = {}) {
       let automationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
       let officialAutomationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
       if (!sourceUid && typeof automationSyncEnabled === 'function' && automationSyncEnabled()) {
-        log('[automation-switch] 当前账号未识别，跳过定时任务与会话同步');
+        log('[automation-switch] 当前账号未识别 跳过定时任务与会话同步');
       }
       if (sourceUid && sourceUid !== uid && typeof automationSyncEnabled === 'function' && automationSyncEnabled()) {
         automationSync.enabled = true;
@@ -6928,7 +7087,7 @@ function automationSwitchAccount(account, options = {}) {
       }
       const rules = sourceUid ? getAutoCopyRules(DATA_DIR, sourceUid) : {};
       let job = null;
-      if (!sharedSessionPoolEnabled() && (rules.allSessions || (rules.sessionIds || []).length || (rules.workspaces || []).length)) {
+      if (!sharedSessionPoolEnabled() && hasRunnableAutoCopy(rules)) {
         job = startAutoCopyJob(sourceUid, uid, [], { sourceName: active.nickname, targetName: acct.nickname });
       }
       // Sync yields to reload priority: release it before awaiting the job.
@@ -6956,6 +7115,340 @@ function automationNotificationNamespace(task, runId) {
   // navigation update the existing toast instead of stacking another copy.
   return taskIsPassiveCleanup(task) ? 'automation-task:' + task.id : 'automation:' + runId;
 }
+// ---- 自动化会话保留（#60）----
+// 自动化任务的 session.create 每跑一次就新建一个会话，按小时轮询时会在会话页
+// 堆出成百条「任务名 + 一行提示词」。面板可以设置只保留最近 0-5 次：运行结束
+// 后把更早的自动化会话软删（deleted_at），行与正文都留在本机，可从回收站恢复。
+function automationSessionRetentionSettings() {
+  try {
+    return automationSessionRetention.readSettings(DATA_DIR);
+  } catch (_) {
+    return automationSessionRetention.normalizeSettings(null);
+  }
+}
+
+// 计算一轮自动化保留清理要软删的会话：目标任务行 + 其 lineage 里仍然活着的
+// 同源副本。预览与实际清理共用此规划，避免「写的排除是全 lineage，但只软删
+// 目标行」导致核对把其它账号活副本误判为用户恢复。
+async function planAutomationSoftDelete(ids) {
+  const wanted = [...new Set((Array.isArray(ids) ? ids : []).map(id => String(id == null ? '' : id).trim()))]
+    .filter(id => isValidSessionId(id));
+  if (!wanted.length) return { wanted: [], missing: [], verified: [], extra: [], targetIds: [] };
+  const rows = await sqliteQuery(
+    'SELECT id, user_id, title, custom_title, updated_at, deleted_at FROM sessions WHERE deleted_at IS NULL AND id IN (' + sqlPlaceholders(wanted) + ');',
+    wanted
+  );
+  const foundIds = new Set(rows.map(row => String(row.id || '')));
+  // 记录里有、库里已经没有的 id 属于「用户自己删过了」，调用方可以据此摘掉记录。
+  const missing = wanted.filter(id => !foundIds.has(id));
+  const verified = [];
+  for (const row of rows) {
+    try { assertSessionAccountIdentity(row.user_id); }
+    catch (error) {
+      log('[automation-retention] 跳过归属不明的会话 ' + String(row.id || '') + ' ' + error.message);
+      continue;
+    }
+    verified.push(row);
+  }
+  const targetIds = verified.map(row => String(row.id || '')).filter(Boolean);
+  const extra = [];
+  if (targetIds.length) {
+    const members = collectLineageMembersForDelete(DATA_DIR, targetIds) || [];
+    const targetSet = new Set(targetIds);
+    const extraIds = [...new Set(members.map(member => String(member && member.id || '')).filter(id => isValidSessionId(id) && !targetSet.has(id)))];
+    if (extraIds.length) {
+      const extraRows = await sqliteQuery(
+        'SELECT id, user_id, title, custom_title, updated_at, deleted_at FROM sessions WHERE deleted_at IS NULL AND id IN (' + sqlPlaceholders(extraIds) + ');',
+        extraIds
+      );
+      const seen = new Set(targetIds);
+      for (const row of extraRows) {
+        const id = String(row.id || '');
+        if (!id || seen.has(id)) continue;
+        try { assertSessionAccountIdentity(row.user_id); }
+        catch (error) {
+          log('[automation-retention] 跳过归属不明的同源会话 ' + id + ' ' + error.message);
+          continue;
+        }
+        seen.add(id);
+        extra.push(row);
+      }
+    }
+  }
+  return { wanted, missing, verified, extra, targetIds: targetIds.concat(extra.map(row => String(row.id || '')).filter(Boolean)) };
+}
+
+// 软删自动化会话：不硬删行、不删消息文件，只写 deleted_at 并登记「已删除」排除，
+// 避免下一次切号按 lineage 把这份会话从其它账号复制回来。调用方必须已持有
+// 切号互斥（assertAccountSwitchIdle），否则会与正在进行的复制互相踩踏。
+async function softDeleteAutomationSessions(ids, reason) {
+  const plan = await planAutomationSoftDelete(ids);
+  const { missing } = plan;
+  const verified = plan.verified.concat(plan.extra);
+  const targetIds = plan.targetIds;
+  if (!targetIds.length) return { deleted: 0, ids: [], missing };
+  // CodeDaddy 的会话视图虽然保留 deleted_at 字段映射，但宿主客户端没有
+  // WorkBuddy 式回收站和删除排除账本，软删不会形成可恢复的中间态：保留策略
+  // 只能直接删除，复用面板删除的同一条路径，保证文件、行与同步记录一起清干净。
+  // 这种情况不登记 7 天账本（没有「待永久删除」的中间态）。
+  if (PROFILE.capabilities.automationRecycleBin === false) {
+    const hard = await deleteSessionCopies(targetIds, verified, { recordDeletion: true, excludeLineageMembers: true });
+    targetIds.forEach((id) => {
+      try { invalidateSessionSize(id); } catch (_) {}
+      try { SESSION_SEARCH.removeSession(id); } catch (_) {}
+    });
+    log('[automation-retention] 已删除 ' + targetIds.length + ' 个会话 ' + reason + ' 该产品无回收站');
+    return { deleted: Number(hard && hard.deleted) || targetIds.length, ids: targetIds, missing, hard: true };
+  }
+  try {
+    recordSessionDeletion(DATA_DIR, verified, { preserveMembers: true, excludeLineageMembers: true });
+  } catch (error) {
+    // 排除没写上时仍然删除：宁可下次同步可能复制回来，也不能把会话留在页面上。
+    log('[automation-retention] 写入删除排除失败: ' + error.message);
+  }
+  const stamp = Date.now();
+  const updateResult = await sqliteRun(
+    'UPDATE sessions SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL AND id IN (' + sqlPlaceholders(targetIds) + ');',
+    [stamp, stamp, ...targetIds]
+  );
+  targetIds.forEach((id) => {
+    try { invalidateSessionSize(id); } catch (_) {}
+    try { SESSION_SEARCH.removeSession(id); } catch (_) {}
+  });
+  // 以真实影响行数为准：查询到 UPDATE 之间可能有别的清理路径先删掉了同一行。
+  const changed = updateResult && updateResult.changes != null ? Number(updateResult.changes) : targetIds.length;
+  const deleted = Number.isFinite(changed) ? changed : targetIds.length;
+  log('[automation-retention] 已清理 ' + deleted + ' 个会话 ' + reason);
+  return { deleted, ids: targetIds, missing };
+}
+
+// 保留档位设置的清理预览：按拟用档位 dry-run，与真正清理共用 planAllPrune +
+// planAutomationSoftDelete 的筛选/同源展开逻辑，不写设置也不删任何会话。
+async function buildAutomationRetentionPreview(settings) {
+  if (!settings || settings.enabled !== true) return { items: [], total: 0, hasMore: false, listTruncated: false };
+  const tracking = automationSessionRetention.readTracking(DATA_DIR);
+  const plans = automationSessionRetention.planAllPrune(tracking, settings.keep);
+  const dropIds = [...new Set((Array.isArray(plans) ? plans : [])
+    .flatMap(plan => (Array.isArray(plan && plan.drop) ? plan.drop : []))
+    .map(id => String(id == null ? '' : id).trim())
+    .filter(id => isValidSessionId(id)))];
+  if (!dropIds.length) return { items: [], total: 0, hasMore: false, listTruncated: false };
+  const plan = await planAutomationSoftDelete(dropIds);
+  const targetSet = new Set(plan.verified.map(row => String(row.id || '')));
+  const allRows = plan.verified.concat(plan.extra);
+  const items = allRows.map(row => ({
+    id: String(row.id || ''),
+    userId: String(row.user_id || ''),
+    title: String(row.title || ''),
+    customTitle: String(row.custom_title || ''),
+    updatedAt: Number(row.updated_at) || null,
+    deletedAt: row.deleted_at == null ? null : Number(row.deleted_at),
+    cascade: !targetSet.has(String(row.id || '')),
+  }));
+  const total = items.length;
+  return { items: items.slice(0, 100), total, hasMore: total > 100, listTruncated: total > 100 };
+}
+
+// 清理动作与切号/会话复制互斥。拿不到就跳过本次（不排队），下次运行再清。
+async function withSessionSwitchGate(run) {
+  let release = null;
+  try {
+    release = await assertAccountSwitchIdle();
+  } catch (error) {
+    log('[automation-retention] 本次跳过清理 ' + error.message);
+    return null;
+  }
+  try { return await run(); } finally { if (release) release(); }
+}
+
+// 单个任务按档位收敛：保留最近 keep 次，更早的软删。
+async function pruneAutomationSessionsForTask(taskId, reason) {
+  const settings = automationSessionRetentionSettings();
+  if (!settings.enabled) return { deleted: 0, ids: [] };
+  const key = String(taskId == null ? '' : taskId).trim();
+  if (!key) return { deleted: 0, ids: [] };
+  const tracking = automationSessionRetention.readTracking(DATA_DIR);
+  const plan = automationSessionRetention.planPrune(tracking.sessions[key] || [], settings.keep);
+  if (!plan.drop.length) return { deleted: 0, ids: [] };
+  const result = await withSessionSwitchGate(() => softDeleteAutomationSessions(plan.drop, reason));
+  if (!result) return { deleted: 0, ids: [] };
+  const forget = result.ids.concat(result.missing || []);
+  if (forget.length) {
+    try { automationSessionRetention.forgetSessions(DATA_DIR, key, forget); }
+    catch (error) { log('[automation-retention] 更新保留记录失败: ' + error.message); }
+  }
+  // 软删的会话进入回收站账本，满 7 天后永久删除；否则它们会一直占着本机空间。
+  // CodeDaddy 走的是直接删除，没有中间态，不登记账本。
+  if (result.ids.length && !result.hard) {
+    try { automationSessionRetention.recordPruned(DATA_DIR, result.ids, Date.now()); }
+    catch (error) { log('[automation-retention] 登记回收站账本失败: ' + error.message); }
+  }
+  return result;
+}
+
+// 设置变更时把所有任务一次性收敛：用户刚把档位调小，不用等任务再跑一次。
+async function pruneAllAutomationSessions(reason) {
+  const settings = automationSessionRetentionSettings();
+  if (!settings.enabled) return { deleted: 0, ids: [] };
+  const tracking = automationSessionRetention.readTracking(DATA_DIR);
+  const plans = automationSessionRetention.planAllPrune(tracking, settings.keep);
+  if (!plans.length) return { deleted: 0, ids: [] };
+  const all = { deleted: 0, ids: [] };
+  let busySkipped = false;
+  for (const plan of plans) {
+    const result = await withSessionSwitchGate(() => softDeleteAutomationSessions(plan.drop, reason));
+    if (!result) { busySkipped = true; continue; }
+    const forget = result.ids.concat(result.missing || []);
+    if (!forget.length) continue;
+    all.deleted += result.deleted;
+    all.ids.push(...result.ids);
+    if (result.hard) all.hard = true;
+    try { automationSessionRetention.forgetSessions(DATA_DIR, plan.taskId, forget); }
+    catch (error) { log('[automation-retention] 更新保留记录失败: ' + error.message); }
+  }
+  // 记进回收站账本：7 天后由 purgeRetiredAutomationSessions 永久删除，
+  // 否则「每小时一条会话」的任务会让已删除会话和消息文件一直累积。
+  // CodeDaddy 直接删除、没有回收站，不登记账本。
+  if (all.ids.length && !all.hard) {
+    try { automationSessionRetention.recordPruned(DATA_DIR, all.ids, Date.now()); }
+    catch (error) { log('[automation-retention] 登记回收站账本失败: ' + error.message); }
+  }
+  if (busySkipped) all.skipped = 'busy';
+  return all;
+}
+
+// 回收站到期永久删除：软删只把会话移进回收站，行与消息文件仍占本机空间。
+// 自动化清理的量级大（每小时一次的任务一天就是几十条），所以留 7 天后硬删。
+// 删除范围包含同源成员，并复用永久清理的元数据收敛，避免留下失效同步记录。
+async function purgeRetiredAutomationSessions(reason) {
+  // 该产品的会话没有回收站，保留策略执行时已经直接删掉，不存在待清理的行。
+  if (PROFILE.capabilities.automationRecycleBin === false) return { purged: 0 };
+  let tracking;
+  try { tracking = automationSessionRetention.readTracking(DATA_DIR); }
+  catch (error) {
+    log('[automation-retention] 读取回收站账本失败: ' + error.message);
+    return { purged: 0 };
+  }
+  const plan = automationSessionRetention.planRetiredPurge(tracking, Date.now());
+  if (!plan.length) return { purged: 0 };
+  const result = await withSessionSwitchGate(() => purgeSoftDeletedSessions(plan, reason));
+  return result || { purged: 0 };
+}
+
+async function purgeSoftDeletedSessions(ids, reason) {
+  const wanted = [...new Set((Array.isArray(ids) ? ids : []).map(id => String(id == null ? '' : id).trim()))]
+    .filter(id => isValidSessionId(id));
+  if (!wanted.length) return { purged: 0, filesRemoved: 0, skipped: 0, failed: 0 };
+  const rows = await sqliteQuery(
+    'SELECT id, user_id FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(wanted) + ');',
+    wanted
+  );
+  // 库里已经没有的账本条目直接摘掉，避免每轮重复计算。
+  const foundIds = new Set(rows.map(row => String(row.id || '')));
+  const missing = wanted.filter(id => !foundIds.has(id));
+  const verified = [];
+  const skippedIds = [];
+  for (const row of rows) {
+    const rowId = String(row.id || '');
+    const rowUid = String(row.user_id || '').trim();
+    if (!rowUid) { skippedIds.push(rowId); continue; }
+    try { assertSessionAccountIdentity(rowUid); }
+    catch (error) {
+      log('[automation-retention] 跳过归属不明的回收站会话 ' + rowId + ' ' + error.message);
+      skippedIds.push(rowId);
+      continue;
+    }
+    verified.push(row);
+  }
+  const targetIds = verified.map(row => String(row.id || '')).filter(Boolean);
+  const forgetIds = [...new Set(missing.concat(skippedIds))];
+  if (!targetIds.length) {
+    if (forgetIds.length) {
+      try { automationSessionRetention.forgetRetired(DATA_DIR, forgetIds); } catch (_) {}
+    }
+    return { purged: 0, filesRemoved: 0, skipped: skippedIds.length, failed: 0 };
+  }
+  // 只硬删「已软删」的目标行及其已软删同源成员；其它账号的活副本必须保留。
+  const targetSet = new Set(targetIds);
+  const members = collectLineageMembersForDelete(DATA_DIR, targetIds) || [];
+  const memberIds = [...new Set(members.map(member => String(member && member.id || '')).filter(id => isValidSessionId(id)))];
+  const softMemberRows = memberIds.length
+    ? await sqliteQuery(
+      'SELECT id, user_id FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(memberIds) + ');',
+      memberIds
+    )
+    : [];
+  const purgeIds = [...targetIds];
+  for (const row of softMemberRows) {
+    const id = String(row.id || '');
+    if (!id || targetSet.has(id) || !isValidSessionId(id)) continue;
+    const memberUid = String(row.user_id || '').trim();
+    if (!memberUid) continue;
+    try { assertSessionAccountIdentity(memberUid); } catch (_) { continue; }
+    if (!purgeIds.includes(id)) purgeIds.push(id);
+  }
+  let filesRemoved = 0;
+  const removedIds = [];
+  const failedIds = [];
+  for (const id of purgeIds) {
+    try {
+      const removed = codeBuddyFiles ? codeBuddyFiles.remove(id) : deleteSessionFiles(PROFILE.dataRoot, id);
+      filesRemoved += Number(removed) || 0;
+      removedIds.push(id);
+    } catch (error) {
+      // 文件没删掉就不删数据库行：保留账本与软删记录，下轮重试，不能留下空壳。
+      failedIds.push(id);
+      log('[automation-retention] 删除消息文件 ' + id + ' 失败: ' + error.message);
+    }
+  }
+  if (removedIds.length) {
+    await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(removedIds) + ');', removedIds);
+    removedIds.forEach((id) => {
+      try { invalidateSessionSize(id); } catch (_) {}
+      try { SESSION_SEARCH.removeSession(id); } catch (_) {}
+    });
+    try {
+      const remaining = await sqliteQuery('SELECT id FROM sessions;');
+      const existingIds = new Set(remaining.map((row) => String(row && row.id || '').trim()).filter(Boolean));
+      pruneAutoCopyStaleEntries(DATA_DIR, existingIds);
+    } catch (error) {
+      log('[automation-retention] 清理失效同步记录失败: ' + error.message);
+    }
+  }
+  // 已摘掉（库里不存在/归属不明）与真正删掉的成功条目都从账本移除；文件失败行保留。
+  const doneIds = [...new Set(forgetIds.concat(removedIds))];
+  if (doneIds.length) {
+    try { automationSessionRetention.forgetRetired(DATA_DIR, doneIds); }
+    catch (error) { log('[automation-retention] 更新回收站账本失败: ' + error.message); }
+  }
+  const purged = removedIds.filter(id => targetSet.has(id)).length;
+  log('[automation-retention] 回收站到期永久删除 ' + purged + ' 个自动化会话'
+    + ' 同源 ' + Math.max(0, removedIds.length - purged) + ' 文件 ' + filesRemoved + ' 项'
+    + ' skipped=' + skippedIds.length + ' failed=' + failedIds.length + ' ' + reason);
+  return { purged, filesRemoved, skipped: skippedIds.length, failed: failedIds.length };
+}
+
+// 空壳会话：没有标题、正文明确 0 字节。用于面板上的「清理空壳会话」。
+async function findShellSessionIds(rows) {
+  if (!rows.length) return [];
+  const ids = rows.map(row => String(row.id || '')).filter(Boolean);
+  let sizes = null;
+  try {
+    sizes = codeBuddyFiles
+      ? await codeBuddyFiles.sessionSizes(ids)
+      : await readSessionSizesCached(ids);
+  } catch (error) {
+    log('[sessions-cleanup-empty] 读取会话体积失败: ' + error.message);
+    return [];
+  }
+  const now = Date.now();
+  return rows.filter((row) => {
+    const id = String(row.id || '');
+    const bytes = sizes && typeof sizes.get === 'function' ? sizes.get(id) : null;
+    return automationSessionRetention.isEmptyShellSession(row, bytes, now);
+  }).map(row => String(row.id));
+}
+
 function startAutomationRun(task, event = null) {
   if (event && (event.navigationSerial == null || event.pageSessionId == null)) event = { ...event, navigationSerial: event.navigationSerial == null ? mainFrameNavigationSerial : event.navigationSerial, pageSessionId: event.pageSessionId || cdpPageSessionId };
   if (automationRuns.size > 200) {
@@ -7022,7 +7515,7 @@ function startAutomationRun(task, event = null) {
     if (op === 'session.wait') {
       const receipt = detail.receipt || lastReceipt;
       if (!receipt || !receipt.userMessageId || !receipt.conversationId || !receipt.accountUid) throw new Error('需要本轮发送返回的会话回执');
-      const accountLabel = receipt.accountNickname ? '账号「' + receipt.accountNickname + '」' : '账号';
+      const accountLabel = receipt.accountNickname ? '账号' + receipt.accountNickname : '账号';
       const end = Date.now() + Math.min(300000,Math.max(1000,Number(detail.timeoutMs)||120000));
       // 账号切换、页面重载和会话重挂载都会让渲染进程短暂读不到会话：空快照或
       // 短暂看到别的会话都属于过渡态。只有确定换了账号、回复失败，或过渡态持续
@@ -7036,7 +7529,7 @@ function startAutomationRun(task, event = null) {
       while (Date.now() < end) {
         // 切换收尾阶段 currentAccount() 可能短暂解析不出账号，不能据此判定账号已变化。
         const active = currentAccount();
-        if (active && active.uid && active.uid !== receipt.accountUid) throw new Error('账号已变化（' + (active.nickname || active.uid) + '），已停止等待');
+        if (active && active.uid && active.uid !== receipt.accountUid) throw new Error('账号已变化 ' + (active.nickname || active.uid) + ' 已停止等待');
         let snapshot = null;
         try { snapshot = await readSession(receipt); }
         catch (error) {
@@ -7071,7 +7564,7 @@ function startAutomationRun(task, event = null) {
         }
         await cancellableWait(250,isCancelled);
       }
-      throw new Error(accountLabel + '的会话回复等待超时，未确认回复完成');
+      throw new Error(accountLabel + '的会话回复等待超时 未确认回复完成');
     }
     const accountUid = (currentAccount() || {}).uid;
     if (!accountUid) throw new Error('没有可用账号');
@@ -7128,14 +7621,14 @@ function startAutomationRun(task, event = null) {
       await withInput(() => acSendPhrase(String(detail.message || ''), { requireEmpty, isCancelled, beforeSubmit: () => {
         sendSubmitted = true;
       }, guard: async () => {
-        if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('账号或运行状态已变化，停止发送');
+        if (isCancelled() || (currentAccount() || {}).uid !== accountUid) throw new Error('账号或运行状态已变化 停止发送');
         const selected = await readSession();
         if (op === 'session.send') {
-          if (!selected || selected.conversationId !== detail.conversationId) throw new Error('会话已变化，停止发送');
+          if (!selected || selected.conversationId !== detail.conversationId) throw new Error('会话已变化 停止发送');
         } else if (selected) {
           if (!sendBaseline) sendBaseline = selected;
           else if (selected.conversationId !== sendBaseline.conversationId) {
-            if (!sendSubmitted) throw new Error('会话已变化，停止发送');
+            if (!sendSubmitted) throw new Error('会话已变化 停止发送');
             // WorkBuddy creates the real conversation immediately after the
             // official send click. Accept that one expected transition.
             sendBaseline = selected;
@@ -7154,7 +7647,7 @@ function startAutomationRun(task, event = null) {
       // Do not retry an unconfirmed send: it may already have reached WorkBuddy.
       const end = Date.now() + 30000;
       while (Date.now() < end) {
-        if ((currentAccount() || {}).uid !== accountUid) throw new Error('发送后账号已变化，请检查会话；不会自动重发');
+        if ((currentAccount() || {}).uid !== accountUid) throw new Error('发送后账号已变化 请检查会话 不会自动重发');
         const snapshot = await readSession();
         // CodeDaddy 发送后先渲染 optimistic-* 的临时消息 id，服务端回执到达才换成
         // 稳定 id；新会话的 id 也会晚一帧挂到 pane 上。用这种半成品 id 建回执会让
@@ -7165,17 +7658,34 @@ function startAutomationRun(task, event = null) {
           continue;
         }
         if (snapshot && snapshot.userMessageId && (!before || snapshot.conversationId !== before.conversationId || snapshot.userMessageId !== before.userMessageId)) {
-          if (op === 'session.send' && snapshot.conversationId !== detail.conversationId) throw new Error('发送后会话发生变化，请检查发送结果');
+          if (op === 'session.send' && snapshot.conversationId !== detail.conversationId) throw new Error('发送后会话发生变化 请检查发送结果');
           if (modelId && op === 'session.create') {
             let confirmed = false;
             for (let attempt = 0; attempt < 20 && !confirmed; attempt++) {
               try { await confirmAutomationModel(modelId, { conversationId: snapshot.conversationId }); confirmed = true; }
               catch (_) { await cancellableWait(150, isCancelled); }
             }
-            if (!confirmed) throw new Error('消息已发送但新会话模型未确认，请检查 WorkBuddy；不会自动重发');
+            if (!confirmed) throw new Error('消息已发送但新会话模型未确认 请检查客户端 不会自动重发');
           }
           lastReceipt = {ok:true,accountUid,accountNickname:String((currentAccount() || {}).nickname || ''),conversationId:snapshot.conversationId,userMessageId:snapshot.userMessageId,requestId:snapshot.requestId,baselineAssistantId:before && before.conversationId===snapshot.conversationId ? before.assistantId : ''};
           if (modelId) lastReceipt.model = modelId;
+          // 记下这次自动化新建的会话，运行结束后按面板档位只保留最近几次。
+          // 记录失败不影响任务本身：最坏是这条会话不被自动清理。
+          if (op === 'session.create' && snapshot.conversationId) {
+            try {
+              const tracked = automationSessionRetention.recordSession(DATA_DIR, {
+                taskId: task.id,
+                runId: id,
+                sessionId: snapshot.conversationId,
+                accountUid,
+                at: Date.now(),
+              });
+              if (tracked && tracked.ok === false) appendRunLog('session:tracked-skipped');
+              else appendRunLog('session:tracked');
+            } catch (error) {
+              appendRunLog('session:tracked-failed:' + String(error && error.message || error).slice(0, 100));
+            }
+          }
           // 指定工作目录的新会话：发送回执确认后，用 sessions 表的 cwd 复核落点
           // （选择器缺失的降级路径只能靠这一步把关，不一致直接报错）。
           if (op === 'session.create' && !isCodeBuddyProfile() && (detail.cwd || detail.workspace)) {
@@ -7188,12 +7698,15 @@ function startAutomationRun(task, event = null) {
               guard: () => { if (isCancelled()) throw new Error('用户停止任务'); },
             });
             if (verified && verified.cwd) lastReceipt.workspaceCwd = verified.cwd;
+            // 无法复核（只给了工作区名且选择器不可用等）时明确标记未校验，避免调用方误判。
+            lastReceipt.workspaceVerified = !!(verified && verified.ok && !verified.skipped);
+            if (!lastReceipt.workspaceVerified) appendRunLog('session:workspace:unverified');
           }
           return lastReceipt;
         }
         await cancellableWait(100,isCancelled);
       }
-      throw new Error('未确认会话发送回执，请检查 WorkBuddy；不会自动重发');
+      throw new Error('未确认会话发送回执 请检查客户端 不会自动重发');
     } finally {
       if (op === 'session.create' && modelSelection && modelSelection.changed) {
         try {
@@ -7224,7 +7737,7 @@ function startAutomationRun(task, event = null) {
     try {
       const result = await runCompletionReport({ timeoutMs, currentAccount, primaryUid: () => primaryAccountStore.get(), isCancelled, log: appendRunLog,
         snapshot: async (uid) => {
-          if (!cdp.connected) throw new Error('WorkBuddy 未连接，未发送汇报');
+          if (!cdp.connected) throw new Error('客户端未连接 未发送汇报');
           const response = await cdpSend('Runtime.evaluate', { expression: '(' + probeAccountCompletion.toString() + ')(' + JSON.stringify(uid) + ')', awaitPromise: true, returnByValue: true });
           return response && response.result && response.result.value;
         },
@@ -7235,7 +7748,7 @@ function startAutomationRun(task, event = null) {
           const token = wdCompatAuthToken(auth);
           if (!token) throw new Error('主账号凭据不可用');
           try { return await activateGrowthAccount(token, { apiHost: PROFILE.apiHost, prompt: message, purpose: 'completion-report', timeoutMs: 60000 }); }
-          catch (_) { throw new Error('云端汇报未确认成功，请检查主账号云端会话；不会自动重试，避免重复发送'); }
+          catch (_) { throw new Error('云端汇报未确认成功 请检查主账号云端会话 不会自动重试 避免重复发送'); }
         },
       });
       appendRunLog(result.skipped ? result.reason : '已向主账号发送云端汇报会话');
@@ -7260,17 +7773,28 @@ function startAutomationRun(task, event = null) {
     appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
     notifyAccountsUpdated();
     return result;
-  }, httpRequest: automationHttpRequest, domAction: (op, locator, detail) => ['dom.click','dom.type','dom.clear','dom.press'].includes(op) ? withInput(() => automationDomAction(op, locator, { ...detail, isCancelled })) : automationDomAction(op, locator, { ...detail, isCancelled }), sessionSendCurrent, sessionWaitReply, getState: runScopedState, setState: setRunState, isCancelled, notifyToast: async (level, message, detail) => { const result = await runNotifier.show(level, message, detail); appendRunLog('notify:toast:' + level); return result; }, notifySession: async () => { throw new Error('主账号会话通知尚未启用，请先验证 WorkBuddy 会话 API'); }, log: appendRunLog };
+  }, httpRequest: automationHttpRequest, domAction: (op, locator, detail) => ['dom.click','dom.type','dom.clear','dom.press'].includes(op) ? withInput(() => automationDomAction(op, locator, { ...detail, isCancelled })) : automationDomAction(op, locator, { ...detail, isCancelled }), sessionSendCurrent, sessionWaitReply, getState: runScopedState, setState: setRunState, isCancelled, notifyToast: async (level, message, detail) => { const result = await runNotifier.show(level, message, detail); appendRunLog('notify:toast:' + level); return result; }, notifySession: async () => { throw new Error('主账号会话通知尚未启用 请先验证客户端会话 API'); }, log: appendRunLog };
   // 等「收起面板」完成后才开始执行任务（executeTask 内部第一步就点新建任务/聚焦 composer，
   // 若面板还没收会抢焦点）。结束按 run.wasPanelOpen 恢复展开，若运行前本就收起则保持收起。
   run.completion = panelPrepare
     .then(() => executeTask(task, { ...runDeps, profileId: PROFILE.id }))
     .then(async (result) => { if (isCancelled()) throw new Error('任务已停止'); if (run.wasPanelOpen) await automationPanelSetOpen(true); if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); } log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
-    .catch(async (error) => { if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true); run.status = isCancelled() ? 'cancelled' : 'failed'; run.error = run.superseded ? '页面已切换，重新检测新页面' : String(error && error.message || error); run.finishedAt = Date.now(); appendRunLog(run.error); log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
+    .catch(async (error) => { if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true); run.status = isCancelled() ? 'cancelled' : 'failed'; run.error = run.superseded ? '页面已切换 重新检测新页面' : String(error && error.message || error); run.finishedAt = Date.now(); appendRunLog(run.error); log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
       // earlier account snapshot cannot leave the open panel with stale badges.
       if (task.id === 'daily-account-checkin') notifyAccountsUpdated();
+      // 运行结束时才收敛：任务刚创建会话时还要用 session.wait 等回复，边跑边删
+      // 会把正在用的会话删掉。档位为 0 时这就是「跑完即清」。
+      try {
+        const retention = await pruneAutomationSessionsForTask(task.id, '任务结束');
+        if (retention.deleted) {
+          appendRunLog('session:retention-pruned:' + retention.deleted);
+          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'automation-retention').catch(() => {});
+        }
+      } catch (error) {
+        log('[automation-retention] 运行结束清理失败: ' + error.message);
+      }
       try { await runNotifier.cleanup(); } finally { releaseRenderer(); resumeAutomationAfterNavigation(run); }
     });
   return run;
@@ -7416,7 +7940,7 @@ function persistRefreshedAccount(uid, file, root, stored, sourceSignature, sourc
   } catch (_) {
     try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (_) {}
     // 不记录原始加密/文件异常，避免错误文本带出凭据或账号备份内容。
-    log(`[token-refresh] 账号 ${uid} 刷新结果落盘失败，将重试保存`);
+    log(`[token-refresh] 账号 ${uid} 刷新结果落盘失败 将重试保存`);
     return { root, refreshed: true, persisted: false, error: 'write-account-failed' };
   }
   backupAuthRuntimeCache.delete(uid);
@@ -7606,7 +8130,7 @@ async function dailyCheckin(accessToken, account = {}) {
       if ((r.status >= 400 && r.status < 500 && r.status !== 404) || (r.ok && r.status !== 404)) return result;
       lastErr = result.message;
     } catch (e) {
-      lastErr = e.name === 'AbortError' ? '请求超时（' + (CHECKIN_REQUEST_TIMEOUT_MS / 1000) + ' 秒）' : e.message;
+      lastErr = e.name === 'AbortError' ? '请求超时 ' + (CHECKIN_REQUEST_TIMEOUT_MS / 1000) + ' 秒' : e.message;
     } finally {
       clearTimeout(timeout);
     }
@@ -7692,7 +8216,7 @@ async function performAccountCheckin(uid) {
 
 async function readCurrentInjectionTarget(executionContextId) {
   if (!cdp.connected || !cdp.ws || cdp.ws.readyState !== 1) {
-    throw new Error('CDP 未连接，无法校验注入目标');
+    throw new Error('CDP 未连接 无法校验注入目标');
   }
   const context = executionContextId == null ? {} : { contextId: executionContextId };
   let response;
@@ -7703,16 +8227,16 @@ async function readCurrentInjectionTarget(executionContextId) {
       ...context,
     });
   } catch (e) {
-    throw new Error('无法读取当前 frame URL，拒绝注入: ' + e.message);
+    throw new Error('无法读取当前 frame URL 拒绝注入: ' + e.message);
   }
   const current = response && response.result && response.result.value;
   if (!current || current.error || typeof current.url !== 'string' || current.isTop !== true) {
-    throw new Error('当前 frame 不是可信主框架或 URL 不可读，拒绝注入');
+    throw new Error('当前 frame 不是可信主框架或 URL 不可读 拒绝注入');
   }
   // Never authorize from cdp.targetUrl: this read is the injection boundary.
   cdp.targetUrl = current.url;
   if (!isTrustedInjectionUrl(current.url, injectionTrustProfile())) {
-    throw new Error('当前页面不属于可信 WorkBuddy 注入目标，拒绝注入');
+    throw new Error('当前页面不属于可信的注入目标 拒绝注入');
   }
   return current;
 }
@@ -7724,7 +8248,7 @@ async function injectWidget(reason, executionContextId) {
   // The existing page-load path owns injection for this client.
   if (PROFILE.kind === 'codebuddy' && reason === 'reload-context') return {mounted:false};
   if (!cdp.connected) {
-    return Promise.reject(new Error('CDP 未连接，无法注入组件'));
+    return Promise.reject(new Error('CDP 未连接 无法注入组件'));
   }
   // 每次注入都读取实际主 frame/location.href；缓存仅用于诊断，不能作为授权依据。
   try {
@@ -7823,7 +8347,7 @@ async function injectWidget(reason, executionContextId) {
         if (!String(reason).endsWith('-retry') && !String(reason).startsWith('reload-')) {
           setTimeout(() => { if (cdp.connected) injectWidget(String(reason) + '-retry').catch(() => {}); }, 700);
         }
-        if (reason === 'manual') throw new Error('注入后未检测到 WorkDaddy 组件（请检查 WorkBuddy 页面是否正常加载）');
+        if (reason === 'manual') throw new Error('注入后未检测到 WorkDaddy 组件 请检查 WorkBuddy 页面是否正常加载');
       } else {
         log(`[cdp] 注入结果确认(${reason}): root=true widget=true url=${state.url}`);
         if (wallpaperRotation.status().mode === 'random') wallpaperRotation.restore().catch(() => {});
@@ -7855,6 +8379,32 @@ const INJECT_SOURCE_FILES = [
   'assets/workbuddy-buddy-mark.svg',
 ];
 let injectScriptCache = { key: '', source: '' };
+// 面板「图标」卡里的出厂缩略图必须是被注入产品自己的图标：构建把出厂 ico 落成
+// scripts/<fileBase>.ico。只读不写，缺失时退回仓库内置 SVG，绝不把某个产品的
+// 机器头挂到另一个产品的图标卡上。
+// 最后一级是内联默认图标：预览必须永远有图（用户随时可以改成自己的），任何一级
+// 读失败都不能让注入脚本整体构建失败。显式填色，不靠 currentColor——当 <img>
+// 加载时它会退回初始黑。
+const DEFAULT_PROGRAM_ICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">' +
+  '<rect width="64" height="64" rx="14" fill="#1f1f1f"/>' +
+  '<rect x="28" y="11" width="8" height="7" rx="3" fill="#ffffff"/>' +
+  '<rect x="15" y="18" width="34" height="27" rx="9" fill="#ffffff"/>' +
+  '<circle cx="25" cy="31" r="4" fill="#1f1f1f"/><circle cx="39" cy="31" r="4" fill="#1f1f1f"/>' +
+  '<rect x="23" y="50" width="18" height="5" rx="2.5" fill="#ffffff"/></svg>';
+function programIconPreviewDataUrl() {
+  // 候选只有本产品自己的 <fileBase>.ico：跨产品候选会把另一个产品的机器头挂上来。
+  for (const name of [PROFILE.fileBase + '.ico']) {
+    try {
+      const buffer = fs.readFileSync(path.join(__dirname, name));
+      if (buffer.length > 4) return 'data:image/x-icon;base64,' + buffer.toString('base64');
+    } catch (_) { /* 换下一个候选 */ }
+  }
+  try {
+    const svg = fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-app-icon-source.svg'));
+    if (svg.length) return 'data:image/svg+xml;base64,' + svg.toString('base64');
+  } catch (_) { /* 退到内联默认图标 */ }
+  return 'data:image/svg+xml;base64,' + Buffer.from(DEFAULT_PROGRAM_ICON_SVG).toString('base64');
+}
 function injectSourceSignature() {
   return INJECT_SOURCE_FILES.map((relative) => {
     try {
@@ -7910,8 +8460,8 @@ function buildInjectScript() {
   // Only WorkDaddy's source uses this private HTML sink. Never replace the
   // host's innerHTML setter: official DOM keeps its Trusted Types enforcement.
   const trustedTypesBootstrap = PROFILE.kind === 'codebuddy' ? `(function(){
-    // 重复注入只复用首个闭包里的策略实例：createPolicy 同名会抛错，但策略对象本身
-    // 绝不能挂到 window 上（那等于把「任意字符串即合法 HTML」交给页面内任何脚本）。
+    // 重复注入只复用首个闭包里的策略实例 createPolicy 同名会抛错 但策略对象本身
+    // 绝不能挂到 window 上 那等于把任意字符串即合法 HTML交给页面内任何脚本 
     if(typeof window.__wbsHtmlSinkInstaller==='function'){window.__wbsHtmlSinkInstaller();return;}
     var p=null;
     if(typeof trustedTypes!=='undefined') {
@@ -7954,7 +8504,7 @@ function buildInjectScript() {
       ...PROFILE.capabilities,
       appName: PROFILE.appName,
     }))
-    .replace(/__WBS_AVATAR_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-app-icon-source.svg')).toString('base64'))
+    .replace(/__WBS_AVATAR_LOGO__/g, () => programIconPreviewDataUrl())
     .replace(/__WBS_LOGO__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workdaddy-logo.svg')).toString('base64'))
     .replace(/__WBS_BUDDY_MARK__/g, 'data:image/svg+xml;base64,' + fs.readFileSync(path.join(__dirname, 'assets', 'workbuddy-buddy-mark.svg')).toString('base64'))
     .replace(/__WBS_PLATFORM__/g, JSON.stringify(process.platform));
@@ -8057,7 +8607,7 @@ function resolveSessionDbPath() {
     // 路径一变，旧路径的只读连接就不能再复用（否则会拿着上一个库的句柄读新数据）。
     const previousDbPath = PROFILE.sessionDb;
     PROFILE.sessionDb = path.join(detected, 'workbuddy.db');
-    log('[sessions] 会话库位于数据目录的嵌套位置，已切换: ' + PROFILE.sessionDb);
+    log('[sessions] 会话库位于数据目录的嵌套位置 已切换: ' + PROFILE.sessionDb);
     try {
       invalidateReadCache(previousDbPath);
       invalidateReadCache(PROFILE.sessionDb);
@@ -8066,31 +8616,69 @@ function resolveSessionDbPath() {
   return PROFILE.sessionDb;
 }
 const SESSION_DB = createSessionDb({ dbPath: resolveSessionDbPath });
-const officialAutomationSyncEngine = PROFILE.kind === 'workbuddy'
-  ? createOfficialAutomationSync({
-    dataDir: DATA_DIR,
-    db: SESSION_DB,
-    getAccountUids: () => listAccounts(DATA_DIR).map(account => assertSessionAccountIdentity(account.uid)),
-    // 执行范围可能随面板设置随时变化；每次同步重新读，不缓存启动时的值。
-    getScope: () => automationSyncScope(),
-  })
-  : null;
+// 官方定时任务不一定在会话库里：CodeBuddy 把它放在用户数据目录的
+// automations/automations.db，会话库只有会话表。按产品取库，读不到就由引擎报不支持。
+const AUTOMATIONS_DB = createSessionDb({
+  dbPath: () => String(PROFILE.automationsDb || resolveSessionDbPath()),
+  // CodeBuddy 的 automations.db 是第三方客户端自己的库：长期持有只读连接会锁住
+  // 用户文件（Windows 上连临时目录都删不掉）。这里按次开关连接，不进复用缓存。
+  cacheReadConnections: false,
+});
+const officialAutomationSyncEngine = createOfficialAutomationSync({
+  dataDir: DATA_DIR,
+  db: AUTOMATIONS_DB,
+  getAccountUids: () => listAccounts(DATA_DIR).map(account => assertSessionAccountIdentity(account.uid)),
+  // 执行范围可能随面板设置随时变化；每次同步重新读，不缓存启动时的值。
+  getScope: () => automationSyncScope(),
+  // 对齐/补跑都会写宿主的 next_run_at，用户看不到这些写入；统一落到 daemon 日志。
+  log: (message) => log('[official-automations] ' + message),
+});
+// CodeDaddy 每次新开对话都会在临时目录建一条 Pending 记录：标题为空、正文 0 字节，
+// 官方 Agents 页看不到它。面板照单读出就会把每次草稿都列成一个空空间，用户看到的是
+// 一堆「（无标题）空会话」。只有「Pending + 无标题 + 两处正文落点都是 0 字节」才隐藏，
+// 一旦写了字并落盘，下个轮询立刻重新出现。体积读不出来时 fail open，宁可多显示。
+async function hideCodeBuddyDraftSessions(items, parsed) {
+  if (!PROFILE.capabilities || !PROFILE.capabilities.hideEmptyDraftSessions) return items;
+  const drafts = items.filter(item => {
+    const value = parsed.get(item);
+    if (!value || !value.conversationId) return false;
+    if (String(value.title || '').trim() || String(value.customTitle || '').trim()) return false;
+    return String(value.status || '') === 'Pending';
+  });
+  if (!drafts.length) return items;
+  let sizes;
+  try { sizes = await codeBuddyFiles.sessionSizes(drafts.map(item => String(parsed.get(item).conversationId))); }
+  catch (error) {
+    log('[codebuddy-sessions] 空草稿会话体积读取失败 本次不隐藏: ' + (error && error.message));
+    return items;
+  }
+  const hidden = new Set();
+  for (const item of drafts) {
+    if (sizes.get(String(parsed.get(item).conversationId)) === 0) hidden.add(item);
+  }
+  if (!hidden.size) return items;
+  log('[codebuddy-sessions] 跳过 ' + hidden.size + ' 条空草稿会话');
+  return items.filter(item => !hidden.has(item));
+}
 const CODEBUDDY_SESSIONS = PROFILE.kind === 'codebuddy' ? createCodeBuddySessionStore({
   readItems: async () => {
     const items=await codeBuddyNative.sessionItems();
     // 单条记录坏 JSON（原生服务返回半截/乱码）不应让整张会话表读不出来：
     // 跳过并计数，只有整体读取本身失败才上抛。
     let skipped = 0;
+    const parsed = new Map();
     for(const item of items) {
       try {
-        const r=JSON.parse(item.value);if(r.userId && r.cwd)codeBuddyFiles.register({id:r.conversationId,user_id:r.userId,cwd:r.cwd});
+        const r=JSON.parse(item.value);
+        parsed.set(item, r);
+        if(r.userId && r.cwd)codeBuddyFiles.register({id:r.conversationId,user_id:r.userId,cwd:r.cwd});
       } catch (error) {
         skipped++;
         log('[codebuddy-sessions] 跳过无法解析的会话记录: ' + String((item && item.id) || '') + ' (' + (error && error.message) + ')');
       }
     }
     if (skipped) log('[codebuddy-sessions] 本次读取共跳过 ' + skipped + ' 条坏记录');
-    return items;
+    return hideCodeBuddyDraftSessions(items, parsed);
   },
   writeChanges: async changes => {
     await assertSessionSyncIdle(changes.map(change=>change.id));
@@ -8168,6 +8756,58 @@ function invalidateSidebarMapsCache() { sidebarMapsCache = null; }
 // 关联目录都会变，任何按旧索引下发的 spaces 都会是错的（例如当前账号的组被
 // 滤掉）。写入事务成功后必须显式作废，不能等 15 秒 TTL。
 function invalidateSpaceIndexCache() { spaceIndexCache = { at: 0, value: null }; spaceIndexStaleSince = 0; }
+const sessionColumnCache = new Map();
+// 老库缺少新增列时 SELECT 必须跳过它，否则整条列表查询会报错。探测结果缓存；
+// 库被占用时不要缓存失败结果，下一次刷新还要能探测到。
+async function sessionHasColumn(name) {
+  const key = String(name || '');
+  if (!key) return false;
+  if (sessionColumnCache.has(key)) return sessionColumnCache.get(key);
+  try {
+    const columns = await sqliteQuery('PRAGMA table_info(sessions);');
+    const has = columns.some((column) => String((column && column.name) || '') === key);
+    sessionColumnCache.set(key, has);
+    return has;
+  } catch (_) {
+    return false;
+  }
+}
+// 官方首页任务卡在用户点击之前会先建一条占位会话：没有标题、没有正文、带
+// conversationTags.wbHomeTaskPrewarm 标签。官方自己在回收它们（本机 19 条里 14 条
+// 已被软删），剩下的会显示成「（无标题）0 B」，让组头计数虚高、批量全选选中空
+// 记录，所以列表不显示这类空记录。
+// 判据必须四重同时成立：标题与自定义标题都空、体积确认是 0、已过 24 小时宽限期、
+// 带官方预热标签。任何一条不满足都保留。宁可多显示一条空记录，也不能把用户真正
+// 的会话藏起来，所以体积未知（null）与读不出标签一律保留。
+const PREWARM_DRAFT_GRACE_MS = 24 * 60 * 60 * 1000;
+let lastPrewarmDroppedCount = -1;
+// 标签解析单独抽出：同步计划侧拿不到体积，只能用「标签 + 空标题」判断占位会话，
+// 列表侧再加体积与宽限期。
+function hasPrewarmTag(row) {
+  if (!row) return false;
+  let settings = row.session_settings;
+  if (typeof settings === 'string') {
+    try { settings = JSON.parse(settings); } catch (_) { return false; }
+  }
+  const tags = settings && settings.conversationTags;
+  if (!tags || typeof tags !== 'object') return false;
+  return String(tags.wbHomeTaskPrewarm || '') === '1';
+}
+function isPrewarmPlaceholderRow(row) {
+  if (!row) return false;
+  if (String(row.title || '').trim() || String(row.custom_title || '').trim()) return false;
+  return hasPrewarmTag(row);
+}
+function isPrewarmedEmptyDraft(row, bytes, now = Date.now()) {
+  if (!row) return false;
+  if (String(row.title || '').trim() || String(row.custom_title || '').trim()) return false;
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes !== 0) return false;
+  const stamp = Number(row.last_activity_at ?? row.updated_at ?? row.created_at);
+  if (!Number.isSafeInteger(stamp) || stamp <= 0) return false;
+  // 宽限期：刚新开、正在打字、标题还没生成的会话不能被藏掉。
+  if (now - stamp < PREWARM_DRAFT_GRACE_MS) return false;
+  return hasPrewarmTag(row);
+}
 
 function sqliteRun(sql, params = []) {
   const result = (CODEBUDDY_SESSIONS || SESSION_DB).run(sql, sessionDatabaseParams(sql, params));
@@ -8201,10 +8841,12 @@ function sqlParamAt(textSql, params, questionIndex) {
 }
 async function sqliteQuery(sql, params = []) {
   const expectedParams = parameterCount(sql);
-  if (expectedParams !== params.length) throw new Error(`sqlite 参数数量不匹配: SQL 需要 ${expectedParams} 个，实际收到 ${params.length} 个`);
+  if (expectedParams !== params.length) throw new Error(`sqlite 参数数量不匹配: SQL 需要 ${expectedParams} 个 实际收到 ${params.length} 个`);
   const rows = await (CODEBUDDY_SESSIONS || SESSION_DB).all(sql, sessionDatabaseParams(sql, params));
-  rows.forEach(row => { if (row.user_id) assertSessionAccountIdentity(row.user_id); });
-  return rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, key === 'user_id' ? sessionAccountResolver().identity(value == null ? '' : String(value).trim()) : value == null ? '' : String(value).trim()])));
+  // 一次查询共享同一份身份快照，避免每行重复 stat 账号目录与 meta.json。
+  const resolver = sessionAccountResolver();
+  rows.forEach(row => { if (row.user_id) resolver.assertUnambiguous(row.user_id); });
+  return rows.map(row => Object.fromEntries(Object.entries(row).map(([key, value]) => [key, key === 'user_id' ? resolver.identity(value == null ? '' : String(value).trim()) : value == null ? '' : String(value).trim()])));
 }
 
 // 会话体积缓存：内存 + 落盘。可见会话 10 分钟内复用，历史会话最多复用 24 小时，
@@ -8398,8 +9040,8 @@ function repairMissingSessionWorkspaces() {
           nextRetryAt: Date.now() + Math.min(30000 * Math.pow(2, attempts - 1), 300000) });
         if (!previous || previous.code !== code) {
           log(code === 'UNSAFE_PATH'
-            ? '[sessions-cwd-repair] 跳过不安全的会话工作目录（符号链接或非目录路径），稍后重试'
-            : `[sessions-cwd-repair] 会话工作目录恢复失败（${code}），稍后重试`);
+            ? '[sessions-cwd-repair] 跳过不安全的会话工作目录 符号链接或非目录路径 稍后重试'
+            : `[sessions-cwd-repair] 会话工作目录恢复失败 ${code} 稍后重试`);
         }
       }
     }
@@ -8410,9 +9052,9 @@ function repairMissingSessionWorkspaces() {
     for (const root of missingCwdRoots) {
       if (reportedMissingCwdRoots.has(root)) continue;
       reportedMissingCwdRoots.add(root);
-      log(`[sessions-cwd-repair] 跳过所在卷不存在的会话：${root}`);
+      log(`[sessions-cwd-repair] 跳过所在卷不存在的会话 ${root}`);
     }
-    if (repaired.length) log(`[sessions-cwd-repair] 已恢复 ${repaired.length} 个会话工作目录（消息文件未改动）`);
+    if (repaired.length) log(`[sessions-cwd-repair] 已恢复 ${repaired.length} 个会话工作目录 消息文件未改动`);
     return { repaired, skipped };
   })();
   sessionCwdRepairInFlight.finally(() => { sessionCwdRepairInFlight = null; }).catch(() => {});
@@ -8483,7 +9125,7 @@ async function copySessionFiles(wbHome, oldId, newId, lineageIds = []) {
     let temporary;
     try {
       const stat = await fsMod.promises.stat(fromIndex);
-      if (stat.size > 16 * 1024 * 1024) throw new Error('产物索引超过 16MB，未覆盖目标索引');
+      if (stat.size > 16 * 1024 * 1024) throw new Error('产物索引超过 16MB 未覆盖目标索引');
       const original = await fsMod.promises.readFile(fromIndex, 'utf8');
       let index;
       try { index = JSON.parse(original); }
@@ -8507,7 +9149,7 @@ async function copySessionFiles(wbHome, oldId, newId, lineageIds = []) {
       await fsMod.promises.utimes(staged, stat.atime, stat.mtime);
       // 就地修复旧来源时，官方进程若已落盘新产物，保留它的新内容供下次同步。
       if (oldId === newId && await fsMod.promises.readFile(fromIndex, 'utf8') !== original) {
-        throw new Error('产物索引已变化，请重试同步');
+        throw new Error('产物索引已变化 请重试同步');
       }
       await fsMod.promises.rename(staged, toIndex);
       result.copied++;
@@ -8584,8 +9226,13 @@ function archiveRelativePath(wbHome, target) {
   return path.relative(wbHome, target).split(path.sep).join('/');
 }
 
-function collectSessionArchiveFiles(wbHome, sessionId) {
-  if (codeBuddyFiles) return codeBuddyFiles.collect(sessionId);
+function collectSessionArchiveFiles(wbHome, sessionId, options = {}) {
+  const recordsOnly = !!(options && options.withoutAttachments);
+  if (codeBuddyFiles) {
+    // CodeBuddy 正文兼容新版 projects/<工作区>/<id>.jsonl 与旧版 workspace/sessions；
+    // 不含附件时走轻量定位，不调用 snapshot()，也不遍历附件目录。
+    return codeBuddyFiles.collect(sessionId, { recordsOnly });
+  }
   if (!isValidSessionId(sessionId)) throw new Error('无效的会话 ID');
   const files = [];
   const collect = (target) => {
@@ -8602,7 +9249,7 @@ function collectSessionArchiveFiles(wbHome, sessionId) {
       return;
     }
     if (!stat.isFile()) return;
-    if (files.length >= MAX_SESSION_EXPORT_FILES) throw new Error('会话附件文件过多，无法导出');
+    if (files.length >= MAX_SESSION_EXPORT_FILES) throw new Error('会话附件文件过多 无法导出');
     const relative = archiveRelativePath(wbHome, target);
     // Validate every exported path with the same mapper used during import.
     remapSessionArchivePath(relative, sessionId, sessionId);
@@ -8616,11 +9263,13 @@ function collectSessionArchiveFiles(wbHome, sessionId) {
       if (!project.isDirectory() || project.isSymbolicLink()) continue;
       const projectRoot = path.join(projects, project.name);
       collect(path.join(projectRoot, sessionId + '.jsonl'));
-      collect(path.join(projectRoot, sessionId));
+      // 不含附件时连附件目录都不遍历：大工作区能少走几万个文件。
+      if (!recordsOnly) collect(path.join(projectRoot, sessionId));
     }
   } catch (error) {
     if (!error || error.code !== 'ENOENT') throw error;
   }
+  if (recordsOnly) return files;
   collect(path.join(wbHome, 'workspace', 'sessions', sessionId));
   collect(path.join(wbHome, 'tasks', sessionId));
   collect(path.join(wbHome, 'file-history', sessionId));
@@ -8634,7 +9283,7 @@ function ensureArchiveParentNoFollow(wbHome, target) {
   const configuredRoot = path.resolve(wbHome);
   const root = fs.realpathSync(configuredRoot);
   const rootStat = fs.lstatSync(root);
-  if (!rootStat.isDirectory()) throw new Error('WorkBuddy 数据目录不是受管目录');
+  if (!rootStat.isDirectory()) throw new Error('客户端数据目录不是受管目录');
   const relativeTarget = archiveRelativePath(configuredRoot, path.resolve(target));
   const parent = path.dirname(resolveArchiveTarget(root, relativeTarget));
   const relative = path.relative(root, parent);
@@ -8712,7 +9361,92 @@ function sqlPlaceholders(values) {
   return values.map(() => '?').join(',');
 }
 
-async function insertCopiedSession(src, targetUid, newId) {
+// ---------------------------------------------------------------------------
+// 目标账号的工作区登记
+//
+// 会话复制过去只是「几条会话」，官方客户端并不认那是工作区：工作区是 spaces
+// 表里的一行（id / user_id / name / primary_folder_path）。这里在目标账号名下
+// 幂等登记同目录空间，并把副本的 space_id 指过去；CodeDaddy 没有这张表，
+// 按目录分组是它的真实边界。
+// ---------------------------------------------------------------------------
+let spacesColumnsCache; // undefined=未探测；null=没有 spaces 表
+
+async function probeSpacesColumns() {
+  if (spacesColumnsCache !== undefined) return spacesColumnsCache;
+  try {
+    const rows = await sqliteQuery('PRAGMA table_info(spaces);');
+    spacesColumnsCache = Array.isArray(rows) && rows.length ? new Set(rows.map((row) => String(row.name))) : null;
+  } catch (_) {
+    // 数据库被占用时不缓存失败结果，下一次还要能探测到。
+    return null;
+  }
+  return spacesColumnsCache;
+}
+
+async function probeSessionSpaceColumn() {
+  if (sessionSpaceColumnCache !== null) return sessionSpaceColumnCache;
+  try {
+    const rows = await sqliteQuery('PRAGMA table_info(sessions);');
+    sessionSpaceColumnCache = Array.isArray(rows) && rows.some((row) => String(row.name) === 'space_id');
+  } catch (_) {
+    return false;
+  }
+  return sessionSpaceColumnCache;
+}
+
+function workspaceKeyOf(value) {
+  return canonicalWorkspace(value).toLowerCase();
+}
+
+async function ensureAccountSpaceForWorkspace(targetUid, cwd) {
+  if (codeBuddyFiles) return null;
+  const uid = String(targetUid || '').trim();
+  const folder = String(cwd || '').trim();
+  const key = workspaceKeyOf(folder);
+  if (!uid || !key) return null;
+  const columns = await probeSpacesColumns();
+  if (!columns || !columns.has('id') || !columns.has('user_id') || !columns.has('primary_folder_path')) return null;
+  const own = await sqliteQuery('SELECT id, primary_folder_path FROM spaces WHERE user_id = ?;', [uid]).catch(() => []);
+  const hit = (Array.isArray(own) ? own : []).find((row) => workspaceKeyOf(row.primary_folder_path) === key);
+  if (hit) return { id: String(hit.id), created: false };
+  // 名称沿用源账号同目录的空间：换号后看到的还是同一个工作区名，而不是目录名。
+  const all = await sqliteQuery('SELECT id, user_id, name, primary_folder_path, create_folder_path, pinned, sort_order FROM spaces;').catch(() => []);
+  const source = (Array.isArray(all) ? all : []).find((row) => workspaceKeyOf(row.primary_folder_path) === key && String(row.name || '').trim());
+  const id = crypto.randomUUID();
+  const values = {
+    id,
+    user_id: uid,
+    name: source ? String(source.name) : (path.basename(folder.replace(/[\\/]+$/, '')) || '工作区'),
+    primary_folder_path: folder,
+    create_folder_path: source && source.create_folder_path ? String(source.create_folder_path) : null,
+    pinned: 0,
+    sort_order: source ? Number(source.sort_order) || 0 : 0,
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    last_activity_at: Date.now(),
+  };
+  const cols = Object.keys(values).filter((col) => columns.has(col));
+  try {
+    await sqliteRun('INSERT INTO spaces (' + cols.join(',') + ') VALUES (' + sqlPlaceholders(cols) + ');', cols.map((col) => values[col]));
+    return { id, created: true };
+  } catch (error) {
+    // 唯一约束/触发器拒绝：退回按目录分组，不让分组元数据把一次同步拖失败。
+    log('[sessions-copy] 目标账号工作区登记失败 按目录分组: ' + error.message);
+    return null;
+  }
+}
+
+async function assignSessionSpace(id, spaceId) {
+  if (!spaceId) return;
+  if (!(await probeSessionSpaceColumn())) return;
+  try {
+    await sqliteRun('UPDATE sessions SET space_id = ? WHERE id = ?;', [spaceId, id]);
+  } catch (error) {
+    log('[sessions-copy] 会话空间归属写入失败 按目录分组: ' + error.message);
+  }
+}
+
+async function insertCopiedSession(src, targetUid, newId, options = {}) {
   let rollbackNativeIndex = null;
   if (codeBuddyFiles) {
     codeBuddyFiles.register({...src,id:newId,user_id:targetUid});
@@ -8752,6 +9486,18 @@ async function insertCopiedSession(src, targetUid, newId) {
     if(rollbackNativeIndex) await rollbackNativeIndex();
     throw error;
   }
+  // 工作区登记：目标账号名下补一条同目录空间，副本才在官方客户端里出现成工作区。
+  // 失败只回退到按目录分组，不回滚整次复制——分组元数据不该拖垮数据本体。
+  try {
+    const space = await ensureAccountSpaceForWorkspace(targetUid, src.cwd);
+    if (space && space.id) {
+      await assignSessionSpace(newId, space.id);
+      // 本次新建的空间登记要能被调用方回滚：导入整包失败时删掉，不留空工作区。
+      if (space.created && options.createdSpaces) options.createdSpaces.push(space.id);
+    }
+  } catch (error) {
+    log('[sessions-copy] 工作区登记异常 按目录分组 : ' + error.message);
+  }
   // The inserted row intentionally gets a fresh updated_at. Persisting the
   // source revision here would make every later switch look dirty.
   return Object.assign({}, src, {
@@ -8787,12 +9533,10 @@ async function createForkSession(src, selection) {
   const root = PROFILE.dataRoot;
   let sourceEntry;
   if (codeBuddyFiles) {
-    const sourceFiles = collectSessionArchiveFiles(root, src.id).filter((entry) => {
-      const parts = entry.path.split('/');
-      return parts.length === 3 && parts[0] === 'projects' && parts[2] === src.id + '.jsonl';
-    });
-    if (sourceFiles.length !== 1) throw new Error('无法唯一定位源会话记录');
-    sourceEntry = sourceFiles[0];
+    const located = codeBuddyFiles.locateSessionRecordFiles(src.id);
+    const transcripts = located && Array.isArray(located.transcripts) ? located.transcripts : [];
+    if (transcripts.length !== 1) throw new Error('无法唯一定位源会话记录');
+    sourceEntry = transcripts[0];
   } else {
     sourceEntry = findSessionTranscriptFile(root, src.id);
     if (!sourceEntry) throw new Error('无法唯一定位源会话记录');
@@ -8801,7 +9545,7 @@ async function createForkSession(src, selection) {
   const stat = await fs.promises.lstat(source);
   if (!stat.isFile() || stat.size > 64 * 1024 * 1024) throw new Error('源会话记录不可读取');
   const contents = await fs.promises.readFile(source, 'utf8');
-  if (Buffer.byteLength(contents) !== stat.size) throw new Error('源会话记录已变化，请重试');
+  if (Buffer.byteLength(contents) !== stat.size) throw new Error('源会话记录已变化 请重试');
   const plan = planForkAtMessage(contents, selection);
   if (!plan.ok) throw new Error(plan.reason);
 
@@ -8830,7 +9574,7 @@ async function createForkSession(src, selection) {
   return { id, sourceId: src.id, keptMessages: plan.keep, droppedMessages: plan.drop };
 }
 
-async function prepareSessionExport(ids) {
+async function prepareSessionExport(ids, options = {}) {
   const selectedIds = normalizeSessionIdBatch(ids);
   if (!selectedIds.length) throw new Error('未选择会话');
   const rows = await sqliteQuery(
@@ -8841,20 +9585,24 @@ async function prepareSessionExport(ids) {
   const wbHome = PROFILE.dataRoot;
   const sessions = selectedIds.filter((id) => byId.has(id)).map((id) => {
     const record = byId.get(id);
-    return { record, files: collectSessionArchiveFiles(wbHome, id) };
+    return { record, files: collectSessionArchiveFiles(wbHome, id, options) };
   });
   if (!sessions.length) throw new Error('没有可导出的会话');
   return sessions;
 }
 
-async function exportSessions(ids, password) {
-  requiredPassword(password);
-  const sessions = await prepareSessionExport(ids);
+async function exportSessions(ids, password, options = {}) {
+  // 不设密码的备份：密文与认证照旧，只是密钥来自公开口令，导入端自动识别。
+  // 兼容旧版走的是旧客户端也要能解的路径，所以旧版仍必须给密码。
+  const passwordless = options.passwordless === true && options.legacy !== true;
+  if (!passwordless) requiredPassword(password);
+  const legacy = options.legacy === true;
+  const sessions = await prepareSessionExport(ids, options);
   const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'workdaddy-session-export-'));
-  const file = path.join(directory, 'sessions.wds');
+  const file = path.join(directory, legacy ? 'sessions.json' : 'sessions.wds');
   try {
-    await writeSessionTransfer(file, sessions, password);
-    return { file, directory, count: sessions.length };
+    await (legacy ? writeLegacySessionTransfer : writeSessionTransfer)(file, sessions, password, { ...options, passwordless });
+    return { file, directory, count: sessions.length, legacy, passwordless };
   } catch (error) {
     await fs.promises.rm(directory, { recursive: true, force: true });
     throw error;
@@ -8871,35 +9619,147 @@ async function importSessions(content, password, targetUid) {
   return importSessionArchives(openEncryptedExport(content, 'sessions', password, PROFILE.id), targetUid);
 }
 
+async function sessionExistsForOwner(id, uid) {
+  const rows = await sqliteQuery('SELECT id FROM sessions WHERE id = ? AND user_id = ?;', [String(id), String(uid)]);
+  return Array.isArray(rows) && rows.length > 0;
+}
+
+// 归档导入来源映射：oldId -> 随机生成的新 id。导入不能再用 oldId 判断重复，
+// 否则同一个归档每次都会生成新的副本；按目标账号分别记录来源，归档跨账号导入也不互相混淆。
+function sessionImportMapFile() {
+  return path.join(DATA_DIR, 'session-import-map.json');
+}
+function readSessionImportMap() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(sessionImportMapFile(), 'utf8'));
+    if (raw && typeof raw === 'object' && raw.entries && typeof raw.entries === 'object') {
+      const entries = {};
+      for (const [key, value] of Object.entries(raw.entries)) {
+        if (value && typeof value === 'object' && isValidSessionId(String(value.id || ''))) {
+          entries[key] = { id: String(value.id), at: Number(value.at) || 0 };
+        }
+      }
+      return { version: 1, entries };
+    }
+  } catch (_) {}
+  return { version: 1, entries: {} };
+}
+function writeSessionImportMap(map) {
+  const file = sessionImportMapFile();
+  const payload = JSON.stringify(map, null, 2) + '\n';
+  try { fs.mkdirSync(path.dirname(file), { recursive: true }); } catch (_) {}
+  if (typeof replaceFileWithRetry === 'function') replaceFileWithRetry(file, payload, 0o600);
+  else fs.writeFileSync(file, payload, { mode: 0o600 });
+}
+
+// 导入失败时把已经写进去的会话全部撤掉：行、文件、搜索索引、CodeDaddy 注册。
+// 先删行再删文件，避免中途失败留下「行在、文件没了」的可见空会话。
+async function rollbackImportedSessions(created, createdSpaces) {
+  const failures = [];
+  for (const item of (Array.isArray(created) ? created.slice().reverse() : [])) {
+    try {
+      await sqliteRun('DELETE FROM sessions WHERE id = ?;', [item.id]);
+      if (codeBuddyFiles) codeBuddyFiles.remove(item.id);
+      deleteSessionFiles(PROFILE.dataRoot, item.id);
+      invalidateSessionSize(item.id);
+      try { SESSION_SEARCH.removeSession(item.id); } catch (_) {}
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  // 本次导入顺手新建的工作区登记也要撤掉：失败后留下空工作区同样算半包。
+  for (const spaceId of (Array.isArray(createdSpaces) ? createdSpaces.slice().reverse() : [])) {
+    try {
+      const left = await sqliteQuery('SELECT COUNT(*) AS n FROM sessions WHERE space_id = ?;', [spaceId]);
+      if (!left.length || Number(left[0].n) === 0) await sqliteRun('DELETE FROM spaces WHERE id = ?;', [spaceId]);
+    } catch (error) {
+      log('[sessions-import] 回滚工作区登记失败: ' + error.message);
+    }
+  }
+  if (failures.length) {
+    sessionOps.writeRecovery(DATA_DIR, {
+      opId: '',
+      kind: 'import',
+      title: '导入回滚',
+      stage: 'RECOVERY_REQUIRED',
+      at: Date.now(),
+      error: '导入回滚失败 ' + String(failures[0] && failures[0].message || failures[0]),
+      // 没有操作日志时，重试补偿按这份清单清理已创建的会话与工作区。
+      created: (Array.isArray(created) ? created : []).map((item) => ({ id: String(item.id), uid: String(item.uid || '') })),
+      createdSpaces: (Array.isArray(createdSpaces) ? createdSpaces : []).map(String),
+    });
+    throw new Error('导入失败且回滚未完成 请恢复备份或重试补偿 ' + failures[0].message);
+  }
+}
+
 async function importSessionArchives(payload, targetUid, staged = false) {
   const archives = Array.isArray(payload.sessions) ? payload.sessions : [];
   if (!archives.length) throw new Error('导入文件中没有会话数据');
   if (archives.length > 100) throw new Error('单次最多导入 100 个会话');
+  // 动手前预检：官方更新改了表结构、或上次回滚未完成，一个字节都不写。
+  const ready = await sessionDataPreflight({ spaces: true, bytes: 0 });
+  if (!ready.ok) {
+    const error = new Error(ready.failed[0].error);
+    error.statusCode = 409;
+    error.checks = ready.checks;
+    throw error;
+  }
   const overrideUid = typeof targetUid === 'string' && targetUid.trim() ? validImportedSessionUid(targetUid) : '';
   const currentUid = String((currentAccount() || {}).uid || '').trim();
   const imported = [];
-  const errors = [];
-  for (const archive of archives) {
-    const record = archive && archive.record;
-    const oldId = String(record && record.id || '');
-    if (!record || !isValidSessionId(oldId)) { errors.push('无效会话记录'); continue; }
-    let ownerUid;
-    try { ownerUid = overrideUid || validImportedSessionUid(record.user_id || currentUid); }
-    catch (error) { errors.push(error.message); continue; }
-    const newId = crypto.randomUUID();
-    try {
-      if (codeBuddyFiles) codeBuddyFiles.register({...record,id:newId,user_id:ownerUid});
+  const skipped = [];
+  const created = [];
+  // 导入过程中顺手新建的目标账号工作区登记，失败时一并撤掉。
+  const createdSpaces = [];
+  const importMap = readSessionImportMap();
+  let importMapChanged = false;
+  try {
+    for (const archive of archives) {
+      const record = archive && archive.record;
+      const oldId = String(record && record.id || '');
+      if (!record || !isValidSessionId(oldId)) throw new Error('导入文件包含无效的会话记录');
+      // 抛错而不是继续：整包要么全进、要么全不进，不能留下半包。
+      const ownerUid = overrideUid || validImportedSessionUid(record.user_id || currentUid);
+      const mapKey = ownerUid + '\0' + oldId;
+      const previous = importMap.entries[mapKey];
+      // 同一账号里同一来源已经导入过且目标副本仍在：跳过，不算失败。
+      // overrideUid 只改变目标账号，不能绕过重复导入检测。
+      if (previous && await sessionExistsForOwner(previous.id, ownerUid)) {
+        skipped.push({ sourceId: oldId, id: previous.id, uid: ownerUid });
+        continue;
+      }
+      if (!overrideUid && await sessionExistsForOwner(oldId, ownerUid)) {
+        skipped.push({ sourceId: oldId, id: oldId, uid: ownerUid });
+        continue;
+      }
+      const newId = crypto.randomUUID();
+      if (codeBuddyFiles) codeBuddyFiles.register({ ...record, id: newId, user_id: ownerUid });
+      // 先登记再落文件：失败时回滚清单里已经有它，不会留下无人认领的目录。
+      created.push({ id: newId, uid: ownerUid });
       if (staged) await restoreStagedSessionArchiveFiles(PROFILE.dataRoot, archive, newId);
       else await restoreSessionArchiveFiles(PROFILE.dataRoot, archive, newId);
-      await insertCopiedSession(record, ownerUid, newId);
+      await insertCopiedSession(record, ownerUid, newId, { createdSpaces });
       imported.push({ sourceId: oldId, id: newId, uid: ownerUid });
-    } catch (error) {
-      try { deleteSessionFiles(PROFILE.dataRoot, newId); } catch (_) {}
-      errors.push(error.message);
+      importMap.entries[mapKey] = { id: newId, at: Date.now() };
+      importMapChanged = true;
     }
+    if (importMapChanged) {
+      try { writeSessionImportMap(importMap); } catch (error) {
+        log('[sessions-import] 写入导入来源映射失败: ' + String(error && error.message || error).slice(0, 160));
+      }
+    }
+    if (!imported.length && skipped.length) {
+      return { imported: [], failed: 0, skipped, errors: [], withoutAttachments: payload && payload.withoutAttachments === true };
+    }
+    return {
+      imported, failed: 0, skipped,
+      errors: [],
+      withoutAttachments: payload && payload.withoutAttachments === true,
+    };
+  } catch (error) {
+    await rollbackImportedSessions(created, createdSpaces);
+    throw error;
   }
-  if (!imported.length) throw new Error(errors[0] || '没有可导入的会话');
-  return { imported, failed: errors.length, errors: summarizeSessionImportErrors(errors) };
 }
 
 // Session-copy fingerprint cache: files whose size/mtime/ctime are unchanged
@@ -9307,7 +10167,7 @@ function mappingTargetLifecycleRevisionMatches(mapping, targetRow) {
 }
 
 async function copySessionRecord(src, targetUid, options = {}) {
-  if (accountSwitchInProgress && !options.auto) throw new Error('账号正在切换，请稍后同步');
+  if (accountSwitchInProgress && !options.auto) throw new Error('账号正在切换 请稍后同步');
   const sourceUid = String(options.sourceUid || src.user_id || '').trim();
   targetUid = String(targetUid || '').trim();
   if (!sourceUid || !targetUid || sourceUid === targetUid) return { status: 'skipped', sourceId: src.id, targetId: src.id };
@@ -9330,7 +10190,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       'SELECT ' + SESSION_COPY_COLUMNS.join(',') + ' FROM sessions WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 LIMIT 1;', [id, uid]
     ))[0];
     const sourceRow = await readRow(src.id, sourceUid);
-    if (!sourceRow) throw new Error('源会话已变化，请重试');
+    if (!sourceRow) throw new Error('源会话已变化 请重试');
     // Do not multiply huge attachment-heavy sessions across every account.
     // The active conversation and manual copies are allowed to exceed the cap.
     if (options.auto && !options.allowLarge) {
@@ -9339,7 +10199,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         const bytes = sizes.get(String(sourceRow.id));
         if (typeof bytes === 'number' && Number.isFinite(bytes) && bytes > AUTO_COPY_MAX_BYTES) {
           const limitMb = Math.round(AUTO_COPY_MAX_BYTES / 1048576);
-          log(`[sessions-auto-copy] 会话 ${sourceRow.id} 体积 ${(bytes / 1048576).toFixed(1)}MB 超过自动同步上限 ${limitMb}MB，已跳过（可手动同步）`);
+          log(`[sessions-auto-copy] 会话 ${sourceRow.id} 体积 ${(bytes / 1048576).toFixed(1)}MB 超过自动同步上限 ${limitMb}MB 已跳过 可手动同步`);
           return {
             status: 'skipped',
             reason: 'too-large',
@@ -9347,7 +10207,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
             targetId: null,
             sourceBytes: bytes,
             totalBytes: bytes,
-            warning: '会话超过 ' + limitMb + ' MB，自动同步已跳过；可手动同步',
+            warning: '会话超过 ' + limitMb + ' MB 自动同步已跳过 可手动同步',
           };
         }
       } catch (_) { /* size lookup is advisory */ }
@@ -9398,7 +10258,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
             candidates.map((row) => ({ id: String(row.id || ''), user_id: targetUid })),
             { recordDeletion: false }
           );
-          log(`[sessions-auto-copy] 目标账号已标记删除，清理残留副本 ${cleanup.deleted} 个 (lineage ${lineageId})`);
+          log(`[sessions-auto-copy] 目标账号已标记删除 清理残留副本 ${cleanup.deleted} 个 (lineage ${lineageId})`);
         } catch (error) {
           log('[sessions-auto-copy] 清理已删除会话的残留副本失败: ' + error.message);
         }
@@ -9452,7 +10312,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       const sourceBytes = Number(mapping.sourceBytes);
       const totalBytes = Number(mapping.totalBytes);
       const warning = (Number.isFinite(sourceBytes) ? sourceBytes : 0) > 100 * 1024 * 1024
-        ? '会话超过 100 MB，同步可能较慢' : '';
+        ? '会话超过 100 MB 同步可能较慢' : '';
       finishAutoDirty(existingMappingTarget.id);
       return {
         status: 'skipped', sourceId: sourceRow.id, targetId: existingMappingTarget.id,
@@ -9472,7 +10332,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       const guard = async () => {
         await assertSessionSyncIdle([id]);
         if (row && JSON.stringify(await readRow(id, row.user_id)) !== JSON.stringify(row)) {
-          throw new Error('会话记录正在变化，请稍后重试');
+          throw new Error('会话记录正在变化 请稍后重试');
         }
       };
       const repaired = await sessionSync.repairRuntimeIdentity(snapshot, {
@@ -9497,7 +10357,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
     if (branched) {
       // 分叉会在目标账号新增一条物理会话；记录完整 lineage/源/目标，
       // 便于事后区分“正常分叉”与“投影抖动导致的重复副本”。
-      log(`[sessions-auto-copy] 内容分叉，创建新副本 lineage=${lineageId} source=${sourceRow.id} target=${targetId}`);
+      log(`[sessions-auto-copy] 内容分叉 创建新副本 lineage=${lineageId} source=${sourceRow.id} target=${targetId}`);
       aliases.push(targetId);
       if (codeBuddyFiles) codeBuddyFiles.register({...sourceRow,id:targetId,user_id:targetUid});
     }
@@ -9512,14 +10372,14 @@ async function copySessionRecord(src, targetUid, options = {}) {
         const targetChanged = baseline !== null && baseline !== sessionTitlePair(existing);
         // Activation timestamps do not prove which title was edited.
         if (baseline === null || sourceChanged === targetChanged) {
-          return { status: 'conflict', sourceId: src.id, targetId, warning: '两端会话标题不同，已保留各自标题，请统一后重试' };
+          return { status: 'conflict', sourceId: src.id, targetId, warning: '两端会话标题不同 已保留各自标题 请统一后重试' };
         }
         const from = sourceChanged ? sourceRow : existing;
         const to = sourceChanged ? existing : sourceRow;
         await assertSessionSyncIdle([sourceRow.id, existing.id]);
         if (JSON.stringify(await readRow(sourceRow.id, sourceUid)) !== JSON.stringify(sourceRow) ||
             JSON.stringify(await readRow(existing.id, targetUid)) !== JSON.stringify(existing)) {
-          throw new Error('会话记录正在变化，请稍后重试');
+          throw new Error('会话记录正在变化 请稍后重试');
         }
         const updatedAt = Math.max(Number(to.updated_at || 0), Number(from.updated_at || 0));
         const result = await sqliteRun(
@@ -9528,21 +10388,22 @@ async function copySessionRecord(src, targetUid, options = {}) {
           [from.title || '', from.custom_title || '', updatedAt, to.id, to.user_id, to.title || '', to.custom_title || '', Number(to.updated_at || 0),
             from.id, from.user_id, from.title || '', from.custom_title || '', Number(from.updated_at || 0)]
         );
-        if (result && result.changes === 0) throw new Error('会话记录正在变化，请稍后重试');
+        if (result && result.changes === 0) throw new Error('会话记录正在变化 请稍后重试');
         // The sqlite3 CLI backend cannot report changes. Verify its result
         // before acknowledging a title baseline after a conditional update.
         if (!result || result.changes == null) {
           const saved = await readRow(to.id, to.user_id);
           const freshSource = await readRow(from.id, from.user_id);
           if (!saved || sessionTitlePair(saved) !== sessionTitlePair(from) || Number(saved.updated_at || 0) !== updatedAt ||
-              JSON.stringify(freshSource) !== JSON.stringify(from)) throw new Error('会话记录正在变化，请稍后重试');
+              JSON.stringify(freshSource) !== JSON.stringify(from)) throw new Error('会话记录正在变化 请稍后重试');
         }
         Object.assign(to, { title: from.title || '', custom_title: from.custom_title || '', updated_at: updatedAt });
         titleChanged = true;
       }
       await withAutoCopyMetaWrite(() => {
-        if (!getAutoCopySessionMembers(DATA_DIR, lineageId, targetUid).includes(targetId)) addAutoCopySessionMember(DATA_DIR, lineageId, targetUid, targetId);
-        setAutoCopyMapping(DATA_DIR, lineageId, targetUid, {
+        // 成员与映射一次落盘：分两次写会留下「成员已加、映射未写」的持久态，
+        // 崩溃后要等下次计划重算，面板在这期间把这条会话显示成未同步。
+        setAutoCopySessionMemberAndMapping(DATA_DIR, lineageId, targetUid, targetId, {
           targetId, status: 'copied', failedFiles: 0, fingerprintVersion: 3,
           ...mappingWithSourceRevision(mapping, sourceUid, sourceRow),
           ...mappingWithTitleBaseline(mapping, reverseMapping, sourceRow, existing),
@@ -9551,21 +10412,21 @@ async function copySessionRecord(src, targetUid, options = {}) {
           sourceBytes: left.totalBytes, totalBytes: left.totalBytes,
         });
       });
-      const warning = left.totalBytes > 100 * 1024 * 1024 ? '会话超过 100 MB，同步可能较慢' : '';
+      const warning = left.totalBytes > 100 * 1024 * 1024 ? '会话超过 100 MB 同步可能较慢' : '';
       finishAutoDirty(targetId, titleChanged || runtimeRepairBytes > 0);
       return { status: titleChanged || runtimeRepairBytes ? 'copied' : 'skipped', sourceId: src.id, targetId, branched: false, failedFiles: 0, warning, sourceBytes: left.totalBytes, totalBytes: left.totalBytes, copiedBytes: runtimeRepairBytes };
     }
     let right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
     // Size is advisory only; both manual and automatic sync keep all files.
     const warning = Math.max(left.totalBytes, right.totalBytes) > 100 * 1024 * 1024
-      ? '会话超过 100 MB，同步可能较慢' : '';
+      ? '会话超过 100 MB 同步可能较慢' : '';
     // Selection may have yielded while inspecting other legacy copies.
     // Require the chosen complete snapshot to remain the same before writing.
     if (!branched && selection.snapshot.records && sessionSync.compareSnapshots(selection.snapshot, right).kind !== 'equal') {
-      throw new Error('会话记录正在变化，请稍后重试');
+      throw new Error('会话记录正在变化 请稍后重试');
     }
     const comparison = sessionSync.compareSnapshots(left, right);
-    if (comparison.kind === 'conflict') throw new Error('会话记录正在变化，请稍后重试');
+    if (comparison.kind === 'conflict') throw new Error('会话记录正在变化 请稍后重试');
     let changed = runtimeRepairBytes > 0;
     let totalBytes = left.totalBytes;
     let copiedBytes = runtimeRepairBytes;
@@ -9577,7 +10438,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         const freshSource = await readRow(fromRow.id, fromRow.user_id);
         const freshTarget = toRow ? await readRow(toRow.id, toRow.user_id) : null;
         if (JSON.stringify(freshSource) !== JSON.stringify(fromRow) || (toRow && JSON.stringify(freshTarget) !== JSON.stringify(toRow))) {
-          throw new Error('会话记录正在变化，请稍后重试');
+          throw new Error('会话记录正在变化 请稍后重试');
         }
       };
       const commit = async (verifyPublished) => {
@@ -9601,10 +10462,10 @@ async function copySessionRecord(src, targetUid, options = {}) {
           );
           // 目标行可能在快照比较之后被删除/切换账号；0 行更新说明这次同步
           // 不能算成功，否则会把旧 mapping 当成已同步，下一次切换再建副本。
-          if (updateResult && updateResult.changes === 0) throw new Error('目标会话已变化，请稍后重试');
+          if (updateResult && updateResult.changes === 0) throw new Error('目标会话已变化 请稍后重试');
           if (!updateResult || updateResult.changes == null) {
             const saved = await readRow(toRow.id, toRow.user_id);
-            if (!saved) throw new Error('目标会话已变化，请稍后重试');
+            if (!saved) throw new Error('目标会话已变化 请稍后重试');
           }
           await writeSessionContextWindow(toRow.id, sourceContextWindow);
           await copySessionUsage(fromRow.id, toRow.id);
@@ -9637,8 +10498,8 @@ async function copySessionRecord(src, targetUid, options = {}) {
     }
     const mappingTarget = persistedTargetRow || existing || { ...sourceRow, id: targetId, user_id: targetUid };
     await withAutoCopyMetaWrite(() => {
-      if (!getAutoCopySessionMembers(DATA_DIR, lineageId, targetUid).includes(targetId)) addAutoCopySessionMember(DATA_DIR, lineageId, targetUid, targetId);
-      return setAutoCopyMapping(DATA_DIR, lineageId, targetUid, {
+      // 同 existing 回退路径：成员与映射一次落盘，不留「有成员无映射」的持久态。
+      return setAutoCopySessionMemberAndMapping(DATA_DIR, lineageId, targetUid, targetId, {
         targetId, status: 'copied', failedFiles: 0, fingerprintVersion: 3,
         ...mappingWithSourceRevision(mapping, sourceUid, sourceRow),
         ...mappingWithTitleBaseline(mapping, reverseMapping, sourceRow, mappingTarget),
@@ -9683,13 +10544,36 @@ async function buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds 
     .filter((id) => id && id.length <= 200 && id !== '.' && id !== '..' &&
       !/[\\/\x00-\x1f\x7f]/.test(id) && !/^[ .]|[ .]$/.test(id) && !/[<>:"|?*]/.test(id)));
   if (!rules.allSessions && !rules.sessionIds.length && !rules.workspaces.length && !requested.size) return [];
+  // session_settings 只有新版会话库才有；老库缺列时整条查询会报错，必须按实际列拼接。
+  const planSettingsColumn = (await sessionHasColumn('session_settings')) ? ', session_settings' : '';
   const rows = await sqliteQuery(
-    'SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, source_mode, is_background_automation, mode, model, expert_id, expert_locale, expert_runtime_identity, expert_marketplace, permission_mode, use_sandbox_cli, project_id ' +
-    'FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 AND user_id = ? ORDER BY created_at DESC;',
+    'SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, source_mode, is_background_automation, mode, model, expert_id, expert_locale, expert_runtime_identity, expert_marketplace, permission_mode, use_sandbox_cli, project_id' + planSettingsColumn +
+    ' FROM sessions WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 AND user_id = ? ORDER BY created_at DESC;',
     [source]
   );
-  const workspaceSet = new Set(rules.workspaces.map(canonicalWorkspace));
-  const selectedRows = rows.filter((row) => requested.has(String(row.id || '')) || isAutoCopySessionSelected(rules, row));
+  const workspaceSet = new Set(rules.workspaces.map(workspaceKeyOf));
+  // 目标账号名单：自动路径按 会话 lineage > 工作区 > default 解析。
+  // 用户手点同步（requested）直接放行，不受名单限制。
+  const targetRules = rules.targets;
+  // 计划侧不能只凭「预热标签 + 空标题」跳过会话：标题生成前可能已经有正文。
+  // 只对疑似占位会话读一次体积，再用与列表相同的宽限期判据确认，读不出体积时放行。
+  const prewarmIds = rows.filter((row) => {
+    if (requested.has(String(row.id || ''))) return false;
+    const knownLineageId = rules.allLineages && rules.allLineages[String(row.id || '')];
+    return !knownLineageId && isPrewarmPlaceholderRow(row);
+  }).map((row) => String(row.id || ''));
+  const prewarmSizes = prewarmIds.length ? await readSessionSizesCached(prewarmIds, {}) : new Map();
+  const selectedRows = rows.filter((row) => {
+    if (requested.has(String(row.id || ''))) return true;
+    // 官方预热的空会话不新建同步副本：它没有标题也没有正文，复制过去只是给别的
+    // 账号多一份空记录，而官方回收它时还会连带删掉目标副本并写永久排除标记。
+    // 已经有 lineage 的会话不在此列，既有同步关系保持不动，手动同步也不受影响。
+    const knownLineageId = rules.allLineages && rules.allLineages[String(row.id || '')];
+    if (!knownLineageId && isPrewarmedEmptyDraft(row, prewarmSizes.get(String(row.id || '')))) return false;
+    if (!isAutoCopySessionSelected(rules, row)) return false;
+    const lineageId = rules.allLineages && rules.allLineages[String(row.id || '')];
+    return autoCopyTargetAllows(targetRules, target, { lineageId, workspace: row.cwd });
+  });
   const mappings = getAutoCopyMappings(
     DATA_DIR,
     selectedRows.map((row) => {
@@ -9923,7 +10807,7 @@ async function buildAutoCopyPlanInner(sourceUid, targetUid, requestedSessionIds 
   // Full-copy and workspace matches need stable hidden lineages for idempotent
   // repeated switches. Prepare the whole batch with one metadata write.
   const lineageSessionIds = dirtyRows
-    .filter((row) => rules.allSessions || workspaceSet.has(canonicalWorkspace(row.cwd)))
+    .filter((row) => rules.allSessions || workspaceSet.has(workspaceKeyOf(row.cwd)))
     .map((row) => row.id);
   // `getAutoCopyRules` already loaded the lineage index. On the hot path all
   // selected sessions are normally indexed, so avoid reparsing and rewriting
@@ -9997,10 +10881,22 @@ function hasPendingAutoCopyTo(uid) {
   return false;
 }
 
+// 「还有规则要同步吗」不能用 sessionIds.length 判断：用户逐条关掉会话后
+// sessionIds 仍然保留（关的是 userDisabled），长度非 0 会起一个 0 条计划的任务
+// 并弹同步提示。显式关闭的会话必须先排除。
+function hasRunnableAutoCopy(rules) {
+  const r = rules || {};
+  const disabled = new Set((Array.isArray(r.disabledSessionIds) ? r.disabledSessionIds : []).map((id) => String(id)));
+  const sessionIds = (Array.isArray(r.sessionIds) ? r.sessionIds : []).map((id) => String(id));
+  if (Array.isArray(r.workspaces) && r.workspaces.length) return true;
+  // 全量档下未建档的新会话同样会被同步；不能只看已索引会话是否全被关闭就判定无任务。
+  if (r.allSessions === true) return true;
+  return sessionIds.some((id) => !disabled.has(id));
+}
+
 function shouldStartAutoCopyJob(sourceRules, pendingToSource) {
   const rules = sourceRules || {};
-  return !!(rules.allSessions || (Array.isArray(rules.sessionIds) && rules.sessionIds.length) ||
-    (Array.isArray(rules.workspaces) && rules.workspaces.length) || pendingToSource);
+  return !!(hasRunnableAutoCopy(rules) || pendingToSource);
 }
 
 function pruneAutoCopyJobs() {
@@ -10059,19 +10955,19 @@ async function captureSessionPins() {
   try {
     await getSessionPinSync().flush(uid);
     await getSessionPinSync().capture(uid);
-  } catch (_) { log('[sessions-pins] 暂时无法读取置顶，保留原记录'); }
+  } catch (_) { log('[sessions-pins] 暂时无法读取置顶 保留原记录'); }
 }
 async function syncSessionPins(sourceUid, targetUid) {
   if (PROFILE.kind !== 'workbuddy' || accountSwitchInProgress) return;
   try { await getSessionPinSync().sync(sourceUid, targetUid); }
-  catch (_) { log('[sessions-pins] 置顶同步未确认，保留待处理记录'); }
+  catch (_) { log('[sessions-pins] 置顶同步未确认 保留待处理记录'); }
 }
 async function flushSessionPins() {
   if (PROFILE.kind !== 'workbuddy' || accountSwitchInProgress) return;
   const uid = String((currentAccount() || {}).uid || '');
   if (!uid || sessionAccountAmbiguous(uid)) return;
   try { await getSessionPinSync().flush(uid); }
-  catch (_) { log('[sessions-pins] 置顶恢复未确认，稍后重试'); }
+  catch (_) { log('[sessions-pins] 置顶恢复未确认 稍后重试'); }
 }
 
 function resolveAutoCopyTargetId(sourceUid, targetUid, sessionId) {
@@ -10225,10 +11121,9 @@ async function reconcileOfficialSessionDeletions() {
         .map((row) => copyKey(row.user_id, row.id)));
       const deletable = live.filter((row) => !restoredIds.has(copyKey(row.user_id, row.id)));
       if (deletable.length) {
-        const removed = await deleteSessionCopies(
-          deletable.map((row) => String(row.id || '')),
-          deletable.map((row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') })),
-          { recordDeletion: false }
+        // 与面板删除共用同一事务路径（预检 + 隔离区 + 失败补偿），先别直接删文件再删行。
+        const removed = await deleteSessionCopiesTransactional(
+          deletable.map((row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') }))
         );
         deleted = removed.deleted;
         // 搜索索引与体积缓存不经过复制流程，这里补一次，避免已删会话还能被搜到。
@@ -10245,7 +11140,7 @@ async function reconcileOfficialSessionDeletions() {
       for (const lineageId of cascadeLineages) {
         for (const member of lineageMembers(lineages[lineageId])) exclusions.push(member);
       }
-      if (exclusions.length) recordSessionDeletion(DATA_DIR, exclusions, { preserveMembers: true });
+      if (exclusions.length) recordSessionDeletion(DATA_DIR, exclusions, { preserveMembers: true, excludeLineageMembers: true });
     }
     if (excludedMembers.size) {
       const restoreRows = [];
@@ -10274,6 +11169,7 @@ async function reconcileOfficialSessionDeletions() {
           }
         }
         const restoreIds = Array.from(restoreMemberIds).filter(Boolean);
+        let restoreFailed = false;
         if (restoreIds.length && typeof sqliteRun === 'function') {
           try {
             await sqliteRun(
@@ -10282,10 +11178,15 @@ async function reconcileOfficialSessionDeletions() {
               [Date.now(), ...restoreIds]
             );
           } catch (error) {
-            log('[sessions-auto-copy] 恢复同步清除删除标记失败: ' + error.message);
+            restoreFailed = true;
+            log('[sessions-auto-copy] 恢复同步清除删除标记失败 已中止解除排除: ' + error.message);
           }
         }
-        cleared = clearAutoCopyDeletionExclusions(DATA_DIR, restoreRows, { lineageWide: true });
+        // 只有全部软删标记都清掉成功后才解除排除；否则下一次核对仍会按官方删除
+        // 把刚恢复的活副本再次级联删除。
+        if (!restoreFailed) {
+          cleared = clearAutoCopyDeletionExclusions(DATA_DIR, restoreRows, { lineageWide: true });
+        }
       }
     }
   } catch (error) {
@@ -10353,7 +11254,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
   // 共享池只转移归属，不复制任何会话文件；旧面板或定时任务触发的复制
   // 也必须在这里被拦住，避免重新制造物理副本。
   if (sharedSessionPoolEnabled()) {
-    log('[sessions-auto-copy] 共享会话池已开启，跳过复制任务');
+    log('[sessions-auto-copy] 共享会话池已开启 跳过复制任务');
     return null;
   }
   const id = crypto.randomUUID();
@@ -10477,7 +11378,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               if (copyAttempt >= retryLimit || (!activeSession && !isRetryableCopyError(error))) throw error;
               const retryDelay = activeSession ? activeSessionRetryDelays[copyAttempt] : 500;
               copyAttempt++;
-              log(`[sessions-auto-copy] 会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              log(`[sessions-auto-copy] 会话复制失败 ${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
               await yieldAutoCopyToRenderer();
             }
@@ -10510,7 +11411,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
         } catch (e) {
           recoverOpenSessionTarget(src);
           const errorText = String(e.message || e).slice(0, 240);
-          if (['会话消息文件没有消息，未同步', '会话消息文件为空，未同步', '双方会话消息文件均缺失，未同步'].includes(errorText)) {
+          if (['会话消息文件没有消息 未同步', '会话消息文件为空 未同步', '双方会话消息文件均缺失 未同步'].includes(errorText)) {
             // Empty metadata-only sessions are normal transient WorkBuddy
             // rows (for example a newly opened draft). Both sides can also be
             // missing the transcript; that is still an empty draft, not a
@@ -10582,11 +11483,11 @@ async function refreshWorkBuddySessionList(targetUid, reason = 'sessions') {
       new Promise(resolve => { timer = setTimeout(() => resolve(null), 2000); }),
     ]);
     const confirmed = response && response.result && response.result.value === true;
-    log('[' + reason + '] 列表刷新' + (confirmed ? '已完成' : '未确认；已保留本地会话数据'));
+    log('[' + reason + '] 列表刷新' + (confirmed ? '已完成' : '未确认 已保留本地会话数据'));
     return confirmed;
   } catch (_) {
     // A disconnected renderer cannot invalidate already committed files/rows.
-    log('[' + reason + '] 列表刷新暂不可用；已保留本地会话数据');
+    log('[' + reason + '] 列表刷新暂不可用 已保留本地会话数据');
     return false;
   } finally {
     clearTimeout(timer);
@@ -10608,6 +11509,20 @@ function sharedSessionPoolEnabled() {
 // 其余备份/恢复逻辑完全共用。
 function sharedPoolDbFileName() {
   return PROFILE.capabilities.poolDbName;
+}
+
+// 会话表名：备份库、当前库、CodeDaddy 的 catalog 各写一遍必然漂移，收敛到这一处。
+// WorkBuddy 的 workbuddy.db 是 sessions；CodeBuddy 的 codebuddy.db 是 conversations，
+// 两表同形（都有 id 与 user_id），归属相关的只读查询可以直接互换。
+function pickSessionTable(db) {
+  try {
+    const names = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+      .map((row) => String(row && row.name || ''));
+    for (const name of ['sessions', 'conversations']) {
+      if (names.includes(name)) return name;
+    }
+  } catch (_) { /* 打不开时交给调用方按失败处理 */ }
+  return '';
 }
 
 // 备份/恢复读写的主库路径：必须与 sharedPoolDbFileName() 同名同源。
@@ -10697,7 +11612,7 @@ function sharedPoolPublicStatus() {
     supported,
     recoveryRequired: supported && (inspection.recoveryRequired === true || codeBuddyRecoveryRequired),
     recoveryReason: inspection.reason
-      || (codeBuddyRecoveryRequired ? (codeBuddyMigration.reason || '会话迁移结果未确认，等待恢复') : ''),
+      || (codeBuddyRecoveryRequired ? (codeBuddyMigration.reason || '会话迁移结果未确认 等待恢复') : ''),
     journal: supported ? sharedPoolJournalSummary(inspection.journal) : null,
     migration: supported && PROFILE.kind === 'codebuddy'
       ? { recoveryRequired: codeBuddyRecoveryRequired, outcomes: codeBuddyMigration.outcomes || [] }
@@ -10707,7 +11622,7 @@ function sharedPoolPublicStatus() {
       ? readSharedPoolBackupInfo(DATA_DIR, settings.backupDir, sharedPoolDbFileName())
       : { exists: false, dir: '', createdAt: null, files: [], bytes: 0 },
     // 上次恢复中断且无法回滚的原因（进程内状态）：面板据此提示需要用户手动处理。
-    restoreInterrupted: sharedPoolRestoreBlocked,
+    restoreInterrupted: sharedPoolRestoreBlocked || readSharedPoolRestoreError(),
   });
 }
 
@@ -10844,7 +11759,7 @@ async function dedupeSharedPoolSpaces(reason = 'shared-pool-spaces') {
       await sqliteTransaction(statements);
       invalidateSpaceIndexCache();
     } catch (error) {
-      throw new Error('合并工作区失败，该组已整组回滚: ' + error.message);
+      throw new Error('合并工作区失败 该组已整组回滚: ' + error.message);
     }
     sessionsMoved += removeIds.reduce((sum, id) => sum + (counts.get(id) || 0), 0);
     automationsMoved += removeIds.reduce((sum, id) => sum + (automationCounts.get(id) || 0), 0);
@@ -10869,7 +11784,7 @@ function collectSessionMessageIds(dataRoot, ids) {
     // 目录不存在表示还没有消息文件；其他读取失败必须中止去重，不能把“读不到”
     // 当成“没有消息”而选错 canonical、误删唯一有正文的副本。
     if (error && error.code === 'ENOENT') return result;
-    throw new Error('无法读取会话消息目录，已停止去重以保护数据: ' + error.message);
+    throw new Error('无法读取会话消息目录 已停止去重以保护数据: ' + error.message);
   }
   const projectDirs = entries.filter((entry) => entry.isDirectory() && !entry.isSymbolicLink()).map((entry) => entry.name);
   if (!projectDirs.length) return result;
@@ -10884,11 +11799,145 @@ function collectSessionMessageIds(dataRoot, ids) {
         }
       } catch (error) {
         if (error && error.code === 'ENOENT') continue;
-        throw new Error('无法确认会话消息文件状态，已停止去重以保护数据: ' + error.message);
+        throw new Error('无法确认会话消息文件状态 已停止去重以保护数据: ' + error.message);
       }
     }
   }
   return result;
+}
+
+// 归属账本的写入意图先落盘再改 user_id：账本库 credit-usage.db 与会话库是两个
+// 文件，无法共用事务，进程在两批之间被杀时只能靠这份意图补账。
+// 一批一个文件：开启、切号、重试、手动迁移四条路径都会跑迁移，单文件会被后写覆盖。
+function ownershipAccountingDir() {
+  return path.join(DATA_DIR, 'ownership-accounting');
+}
+
+function writePendingOwnershipAccounting(record) {
+  const dir = ownershipAccountingDir();
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, String(record.at) + '-' + crypto.randomUUID() + '.json');
+  const payload = JSON.stringify({
+    targetUid: String(record.targetUid || ''),
+    at: Number(record.at),
+    reason: String(record.reason || ''),
+    rows: (Array.isArray(record.rows) ? record.rows : [])
+      .map((row) => ({ id: String(row && row.id || ''), uid: String(row && row.uid || '') })),
+  });
+  // wx 保证不覆盖同名文件；fsync 保证内容在改 user_id 之前已经落盘。
+  const handle = fs.openSync(file, 'wx');
+  try {
+    fs.writeSync(handle, payload);
+    fs.fsyncSync(handle);
+  } finally {
+    fs.closeSync(handle);
+  }
+  return file;
+}
+
+function clearPendingOwnershipAccounting(file) {
+  if (!file) return;
+  try { fs.unlinkSync(file); }
+  catch (error) { if (error && error.code !== 'ENOENT') log('[ownership] 清理待记账文件失败: ' + String(error.message || error)); }
+}
+
+// user_id 与归属账本分属两个文件，不能共用事务。先落待记账意图，再提交归属；
+// 提交失败说明意图没有对应改动，直接丢弃；提交成功后记账失败必须保留意图并抛出。
+async function commitSessionOwnershipTransfer(rows, targetUid, at, reason, commit) {
+  const transferRows = (Array.isArray(rows) ? rows : [])
+    .map((row) => ({ id: String(row && row.id || ''), uid: String(row && (row.uid || row.user_id) || '') }))
+    .filter((row) => row.id && row.uid && row.uid !== targetUid);
+  const pendingFile = transferRows.length
+    ? writePendingOwnershipAccounting({ targetUid, at, reason, rows: transferRows })
+    : '';
+  try {
+    await commit();
+  } catch (error) {
+    clearPendingOwnershipAccounting(pendingFile);
+    throw error;
+  }
+  await recordSessionOwnershipTransfer(transferRows, targetUid, at, reason, { strict: true });
+  clearPendingOwnershipAccounting(pendingFile);
+}
+
+// 结算崩溃留下的待记账意图。三个条件同时满足才补记，否则丢弃：
+// 1. 意图里的旧 uid 非空且不等于目标账号（否则归属转移本来就不存在）；
+// 2. 账本里没有 from_at >= at 的段（at 之后又发生过转移，补记会插到错误位置）；
+// 3. at 时刻没有被别的段覆盖（那时属于谁已有证据，不能让这份意图改写它）。
+// 「当前 user_id 已是目标账号」只用来判断这一跳确实发生过，不用它推导历史归属。
+async function settlePendingOwnershipAccounting(reason = 'settle') {
+  const dir = ownershipAccountingDir();
+  let names;
+  try { names = fs.readdirSync(dir); }
+  catch (error) {
+    if (error && error.code === 'ENOENT') return { settled: 0, dropped: 0 };
+    log(`[${reason}] 读取待记账目录失败: ${String(error.message || error)}`);
+    return { settled: 0, dropped: 0 };
+  }
+  if (!names.length) return { settled: 0, dropped: 0 };
+  let settled = 0;
+  let dropped = 0;
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(dir, name);
+    let record = null;
+    try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (_) { record = null; }
+    const targetUid = String(record && record.targetUid || '').trim();
+    const at = Number(record && record.at);
+    const rows = (record && Array.isArray(record.rows) ? record.rows : [])
+      .map((row) => ({ id: String(row && row.id || ''), uid: String(row && row.uid || '') }))
+      .filter((row) => row.id && row.uid && row.uid !== targetUid);
+    if (!targetUid || !Number.isSafeInteger(at) || at <= 0 || !rows.length) {
+      clearPendingOwnershipAccounting(file);
+      dropped++;
+      continue;
+    }
+    try {
+      const current = await sqliteQuery(
+        'SELECT id, user_id FROM sessions WHERE id IN (' + sqlPlaceholders(rows.map((row) => row.id)) + ');',
+        rows.map((row) => row.id)
+      );
+      const currentUid = new Map(current.map((row) => [String(row.id), String(row.user_id || '')]));
+      const periods = await CREDIT_USAGE_STORE.listOwnerPeriods(rows.map((row) => row.id));
+      // listOwnerPeriods 返回 Map<会话, 段[]>；按数组取会拿到空，守卫等于没生效。
+      const periodsOf = (id) => {
+        const value = periods && typeof periods.get === 'function' ? periods.get(id) : null;
+        return Array.isArray(value) ? value : [];
+      };
+      const safe = [];
+      let skipped = 0;
+      for (const row of rows) {
+        if (currentUid.get(row.id) !== targetUid) { skipped++; continue; }
+        const list = periodsOf(row.id);
+        if (list.some((period) => period.fromAt >= at)) { skipped++; continue; }
+        if (list.some((period) => period.fromAt < at && (period.toAt === null || period.toAt > at))) { skipped++; continue; }
+        safe.push(row);
+      }
+      if (safe.length) {
+        await recordSessionOwnershipTransfer(safe, targetUid, at, reason + '-pending', { strict: true });
+        settled += safe.length;
+      }
+      dropped += skipped;
+      if (skipped) log(`[${reason}] 待记账意图有 ${skipped} 条证据不足 已丢弃`);
+      clearPendingOwnershipAccounting(file);
+    } catch (error) {
+      // 结算失败保留文件：下次启动或下次迁移再试，不能把待记账当垃圾清掉。
+      log(`[${reason}] 结算待记账失败 保留文件待重试: ${String(error && error.message || error).slice(0, 160)}`);
+    }
+  }
+  if (settled || dropped) log(`[${reason}] 待记账结算 settled=${settled} dropped=${dropped}`);
+  return { settled, dropped };
+}
+
+// 把 codeBuddyFiles.commit 抛出的错误归一成可核对的 outcomes 列表：
+// 只有明确携带 submitted 结果（outcomes / migrationOutcomes）时才能证明哪些批已提交；
+// 其它错误（含恢复状态错误）一律视为结果未知，不能清掉待记账意图。
+function migrationCommitOutcomes(error) {
+  if (!error || typeof error !== 'object') return null;
+  const list = Array.isArray(error.outcomes) ? error.outcomes
+    : (Array.isArray(error.migrationOutcomes) ? error.migrationOutcomes : null);
+  if (!list) return null;
+  return list.map((item) => ({ id: String(item && item.id || ''), status: String(item && item.status || 'unknown') }));
 }
 
 // CodeDaddy 的共享池迁移：会话行在 catalog 的 conversations 表，正文按
@@ -10916,45 +11965,149 @@ async function migrateCodeBuddyPoolOwnership(target, reason = 'shared-pool') {
     if (!/no such table|does not exist/i.test(error.message || '')) throw error;
     // CodeBuddy 还没加载会话总线（客户端未登录/未打开会话页）时内存视图没有行，
     // 此时没有需要迁移的归属，下一次切换账号会再试。
+    log(`[${reason}] ${PROFILE.name} 会话总线未就绪 跳过本次归属迁移`);
     return { sessions: 0, spaces: 0, events: 0, spaceDedupe: null };
   }
+  const uidById = new Map(before.map((row) => [String(row.id), String(row.user_id || '').trim()]));
+  // 没有归属账号的行不能迁移：改了 user_id 却没有旧 uid，账本无法记录这一段，
+  // 历史用量会被当前归属兜底算给新账号。跳过并计数，等客户端自己补上归属。
+  const ownerless = before.filter((row) => row.id && !uidById.get(String(row.id))).length;
+  if (ownerless) log(`[${reason}] ${ownerless} 条会话没有归属账号 已跳过迁移`);
   const ids = before
-    .filter((row) => row.id && String(row.user_id || '') !== target)
+    .filter((row) => row.id && uidById.get(String(row.id)) && uidById.get(String(row.id)) !== target)
     .map((row) => String(row.id));
-  if (!ids.length) return { sessions: 0, spaces: 0, events: 0, spaceDedupe: null };
-  const transferAt = Date.now();
+  // 上次已经改过 user_id 但 lineage/检索归属还停在旧账号（账本失败或进程中断）：
+  // 这些行不再进入 UPDATE 过滤，必须在本次迁移收尾时一起补偿。
+  const alreadyTargetIds = before
+    .filter((row) => row.id && uidById.get(String(row.id)) === target)
+    .map((row) => String(row.id));
+  const syncOwnership = async (syncIds) => {
+    const list = Array.from(new Set(syncIds.filter(Boolean)));
+    if (!list.length) return;
+    try { adoptAutoCopySessions(DATA_DIR, target, list); }
+    catch (error) { log(`[${reason}] 同步 lineage 归属失败 : ${String(error && error.message || error).slice(0, 160)}`); }
+    try {
+      await SESSION_SEARCH.initialize();
+      SESSION_SEARCH.adoptOwner(list, target);
+    } catch (error) {
+      log(`[${reason}] 检索索引归属同步失败 不影响本次迁移 : ${String(error && error.message || error).slice(0, 160)}`);
+    }
+  };
+  if (!ids.length) {
+    await syncOwnership(alreadyTargetIds);
+    return { sessions: 0, spaces: 0, events: 0, spaceDedupe: null };
+  }
   // 分批走 UPDATE：CODEBUDDY_SESSIONS.run 每次都会重建视图并 diff，
   // 一批太大时 diff 与文件搬移都更慢，也更难在失败时定位。
+  // 每批改完立刻记这一段账：整次迁移可能跑几分钟，账本等到最后才写的话，
+  // 中途任何一批失败或进程被杀，已经提交的批就永久缺段。
   let moved = 0;
-  for (let offset = 0; offset < ids.length; offset += 40) {
-    const chunk = ids.slice(offset, offset + 40);
-    const result = await sqliteRun(
-      'UPDATE sessions SET user_id = ? WHERE id IN (' + sqlPlaceholders(chunk) + ');',
-      [target, ...chunk]
-    );
-    const changed = Number(result && result.changes);
-    if (Number.isFinite(changed)) moved += changed; else moved += chunk.length;
+  const movedRows = [];
+  try {
+    for (let offset = 0; offset < ids.length; offset += 40) {
+      const chunk = ids.slice(offset, offset + 40);
+      const chunkRows = chunk
+        .map((id) => ({ id, uid: uidById.get(id) || '' }))
+        .filter((row) => row.uid && row.uid !== target);
+      if (!chunkRows.length) continue;
+      // at 取在每批开始：共用循环外的时刻会把这几分钟里的用量全算给新账号。
+      const transferAt = Date.now();
+      const pendingFile = writePendingOwnershipAccounting({ targetUid: target, at: transferAt, reason, rows: chunkRows });
+      try {
+        await sqliteRun(
+          'UPDATE sessions SET user_id = ? WHERE id IN (' + sqlPlaceholders(chunk) + ');',
+          [target, ...chunk]
+        );
+      } catch (error) {
+        const outcomes = migrationCommitOutcomes(error);
+        if (outcomes) {
+          const statusById = new Map(outcomes.map((item) => [item.id, item.status]));
+          const committedRows = chunkRows.filter((row) => statusById.get(String(row.id)) === 'committed');
+          const uncertain = chunkRows.some((row) => {
+            const status = statusById.get(String(row.id));
+            return status !== 'committed' && status !== 'not_committed';
+          });
+          let ledgerRecorded = true;
+          if (committedRows.length) {
+            // 已经提交的批仍要记账并同步归属；账本失败保留 pending 供后续结算。
+            try {
+              await recordSessionOwnershipTransfer(committedRows, target, transferAt, reason, { strict: true });
+            } catch (_) { ledgerRecorded = false; }
+            moved += committedRows.length;
+            movedRows.push(...committedRows);
+          }
+          if (!uncertain && ledgerRecorded) clearPendingOwnershipAccounting(pendingFile);
+          throw error;
+        }
+        // 没有可核对 outcomes 的失败：既可能未提交也可能提交后抛错。
+        // 普通 commit 失败（非恢复状态错误）由 codeBuddyFiles 整批回滚，按未提交处理；
+        // 恢复状态/未知结果错误必须保留 pending，等下次结算核对。
+        const unknownResult = error && (error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED'
+          || error.code === 'CODEBUDDY_MIGRATION_FAILED' || error.migrationOutcomes);
+        if (!unknownResult) clearPendingOwnershipAccounting(pendingFile);
+        throw error;
+      }
+      // 本批已经提交，记账失败不能吞：保留 pending 供下次结算，并让调用方看到失败。
+      try {
+        await recordSessionOwnershipTransfer(chunkRows, target, transferAt, reason, { strict: true });
+      } catch (error) {
+        moved += chunk.length;
+        movedRows.push(...chunkRows);
+        throw error;
+      }
+      clearPendingOwnershipAccounting(pendingFile);
+      moved += chunk.length;
+      movedRows.push(...chunkRows);
+    }
+  } finally {
+    if (moved) log(`[${reason}] 会话归属迁移 -> ${target.slice(0, 8)} sessions=${moved}`);
+    // lineage 与检索索引必须跟着已提交的批换归属，即使后续批失败或账本失败；
+    // 已提交但上次没同步的行（alreadyTargetIds）在这里一并补偿。
+    await syncOwnership(movedRows.map((row) => row.id).concat(alreadyTargetIds));
   }
-  if (moved) log(`[${reason}] 会话归属迁移 -> ${target.slice(0, 8)} sessions=${moved}`);
-  await recordSessionOwnershipTransfer(before, target, transferAt, reason);
   // CodeDaddy 没有 workbuddy.db 的 spaces / session_model_switch_events 两张表，
   // 工作区去重交给客户端自己的 catalog（workspace_key 由它维护）。
   return { sessions: moved, spaces: 0, events: 0, spaceDedupe: null };
 }
 
+// 归属迁移必须串行：开启共享池、切号、重试队列与手动迁移四条路径都会调它。
+// 两条迁移交错时各自拿着过期的 before 快照去记账，会写出与实际不符的归属段；
+// 分批改 user_id 时还会互相看到对方改了一半的行。
+let ownershipMigrationTail = Promise.resolve();
+function runOwnershipMigrationExclusive(task) {
+  const previous = ownershipMigrationTail;
+  const current = previous.catch(() => {}).then(task);
+  ownershipMigrationTail = current.catch(() => {});
+  return current;
+}
+
 async function migrateSharedPoolOwnership(targetUid, reason = 'shared-pool') {
+  return runOwnershipMigrationExclusive(() => migrateSharedPoolOwnershipExclusive(targetUid, reason));
+}
+
+async function migrateSharedPoolOwnershipExclusive(targetUid, reason = 'shared-pool') {
   const target = assertSessionAccountIdentity(targetUid);
+  // 先把上次崩溃留下的待记账意图结算掉，再开始本次迁移：新旧意图混在一起时
+  // 无法判断哪一段该由谁补记。
+  await settlePendingOwnershipAccounting(reason);
   if (PROFILE.kind === 'codebuddy') return migrateCodeBuddyPoolOwnership(target, reason);
   const before = await sqliteQuery('SELECT id, user_id FROM sessions;');
   const ids = before.map((row) => String(row.id || '')).filter(isValidSessionId);
   const sessionMoves = before.filter((row) => String(row.user_id || '') !== target).length;
   const spaceRows = await sqliteQuery('SELECT COUNT(*) AS n FROM spaces WHERE user_id <> ?;', [target]);
   const spaceMoves = Number(spaceRows[0] && spaceRows[0].n) || 0;
-  const eventRows = await sqliteQuery(
-    'SELECT COUNT(*) AS n FROM session_model_switch_events WHERE user_id <> ? AND session_id IN (SELECT id FROM sessions);',
-    [target]
-  );
-  const eventMoves = Number(eventRows[0] && eventRows[0].n) || 0;
+  let eventMoves = 0;
+  if (await hasSessionModelSwitchEventsTable()) {
+    try {
+      const eventRows = await sqliteQuery(
+        'SELECT COUNT(*) AS n FROM session_model_switch_events WHERE user_id <> ? AND session_id IN (SELECT id FROM sessions);',
+        [target]
+      );
+      eventMoves = Number(eventRows[0] && eventRows[0].n) || 0;
+    } catch (error) {
+      if (!/no such table/i.test(String(error && error.message || ''))) throw error;
+    }
+  }
   const transferAt = Date.now();
   // 三张表的 user_id 必须在同一个事务里改完：逐条 UPDATE 时中途失败会让归属
   // 只迁了一半（例如 sessions 已归新账号、automations 还挂在旧账号上）。
@@ -10971,12 +12124,15 @@ async function migrateSharedPoolOwnership(targetUid, reason = 'shared-pool') {
       params: [target, target],
     });
   }
-  if (statements.length) {
-    await sqliteTransaction(statements);
-    // spaces.user_id 已经改成新账号：旧的按账号过滤的索引必须立刻作废。
-    invalidateSpaceIndexCache();
+  // spaces.user_id 已经改成新账号：旧的按账号过滤的索引必须立刻作废。
+  // 无论提交是否因账本失败抛错、语句是否为空，都要在确认提交后失效一次缓存。
+  try {
+    if (statements.length) {
+      await commitSessionOwnershipTransfer(before, target, transferAt, reason, () => sqliteTransaction(statements));
+    }
+  } finally {
+    try { invalidateSpaceIndexCache(); } catch (_) {}
   }
-  if (sessionMoves) await recordSessionOwnershipTransfer(before, target, transferAt, reason);
   adoptAutoCopySessions(DATA_DIR, target, ids);
   if (ids.length) {
     // 索引库里的账号标签也要跟着迁移，否则搜索结果会显示旧账号。
@@ -11009,11 +12165,11 @@ async function enableCodeBuddySharedPool(options = {}) {
   let pending = null;
   try { pending = codeBuddyFiles ? codeBuddyFiles.inspectMigration() : null; } catch (_) {}
   if (pending && pending.recoveryRequired) {
-    throw new Error('上次会话迁移结果未确认，请先在会话页使用「恢复备份」完成恢复后再开启');
+    throw new Error('上次会话迁移结果未确认 请先在会话页使用恢复备份完成恢复后再开启');
   }
   const account = currentAccount() || {};
   const uid = String(account.uid || '').trim();
-  if (!uid) throw new Error('当前账号不可用，无法开启共享会话池');
+  if (!uid) throw new Error('当前账号不可用 无法开启共享会话池');
   assertSessionAccountIdentity(uid);
   let release = null;
   try {
@@ -11027,7 +12183,8 @@ async function enableCodeBuddySharedPool(options = {}) {
     });
     const deduped = { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: Date.now() };
     // 池模式下每个账号看到的是同一批会话，全量镜像没有意义。
-    setAutoCopyAllSessions(DATA_DIR, false);
+    // mode 同步落成 off，并与池开关一次写盘：只写 allSessions 会留下
+    // mode:'session' + 全量关的不一致态，分两次写崩在中间则两者都不对。
     const settings = writeSharedSessionPool(DATA_DIR, {
       enabled: true,
       enabledAt: Date.now(),
@@ -11035,7 +12192,7 @@ async function enableCodeBuddySharedPool(options = {}) {
       backupDir: backup.dir,
       autoCopyAllDisabled: true,
       deduped,
-    });
+    }, { autoCopy: { mode: 'off', allSessions: false }, resetConnections: true });
     // 归属迁移可重入（每次账号切换都会再跑一次），但「结果未知」不能当作可自动
     // 重试：journal 会保留，面板必须引导用户先恢复备份，避免重复搬移/错误回滚。
     let migrated = null;
@@ -11046,30 +12203,76 @@ async function enableCodeBuddySharedPool(options = {}) {
     } catch (error) {
       recoveryRequired = error && error.code === 'CODEBUDDY_MIGRATION_RECOVERY_REQUIRED';
       warning = recoveryRequired
-        ? '归属迁移结果未确认，请在会话页使用「恢复备份」完成恢复：' + error.message
-        : '归属迁移失败，将在下次账号切换时自动重试：' + error.message;
+        ? '归属迁移结果未确认 请在会话页使用恢复备份完成恢复 ' + error.message
+        : '归属迁移失败 将在下次账号切换时自动重试 ' + error.message;
       log('[shared-pool] ' + warning);
     }
-    log('[shared-pool] 已开启（CodeDaddy）：会话按账号目录迁移，磁盘只保留一份');
+    log('[shared-pool] 已开启 CodeDaddy 会话按账号目录迁移 磁盘只保留一份');
     return { settings, alreadyEnabled: false, deduped, migrated, backupDir: backup.dir, warning, recoveryRequired };
   } finally {
     if (release) { try { release(); } catch (_) {} }
   }
 }
 
+// 池里只有一种连接关系：所有会话和工作区都在全部账号里。逐条名单、工作区名单、
+// 默认名单与「这条不连」的标记在这里一律没有意义，进池时必须一次清干净，图上
+// 才会只剩「全部账号」一个汇点，而不是继承同步会话那套复杂的账号扇出。
+// 幂等：已经在池里再点一次开启、或 daemon 重启后都按同一份规则归一；没有可清理
+// 的东西时不写盘，避免每次启动都改一次 meta.json。
+function normalizeSharedPoolConnections() {
+  const config = readAutoCopyConfig(DATA_DIR);
+  const targets = config.targets || {};
+  const needsReset = targets.default !== null ||
+    Object.keys(targets.workspaces || {}).length > 0 ||
+    Object.keys(targets.sessions || {}).length > 0 ||
+    Object.values(config.sessions || {}).some((lineage) =>
+      lineage && typeof lineage === 'object' && (lineage.enabled !== true || lineage.userDisabled === true));
+  if (!needsReset) return false;
+  writeSharedSessionPool(DATA_DIR, {}, { resetConnections: true });
+  return true;
+}
+
+// 进池的最后一步：连接归一成全部账号，归属收回当前账号。两件事一起做，
+// 「所有会话连到全部账号」和「当前账号能看到全部会话」才不会只落一半。
+async function adoptSharedPoolNow(reason) {
+  const account = currentAccount() || {};
+  const uid = String(account.uid || '').trim();
+  if (!uid) throw new Error('当前账号不可用 无法切换共享会话池');
+  assertSessionAccountIdentity(uid);
+  let releaseSwitch = null;
+  try {
+    if (typeof assertAccountSwitchIdle === 'function') releaseSwitch = await assertAccountSwitchIdle();
+    const normalized = normalizeSharedPoolConnections();
+    const migrated = await migrateSharedPoolOwnership(uid, reason);
+    return { migrated, normalized };
+  } finally {
+    if (releaseSwitch) releaseSwitch();
+  }
+}
+
 async function enableSharedSessionPool(options = {}) {
   if (!(PROFILE.capabilities && PROFILE.capabilities.sharedPool)) throw new Error('当前客户端不支持共享会话池');
   if (PROFILE.kind === 'codebuddy') return enableCodeBuddySharedPool(options);
-  // 上次去重中断后必须先恢复备份，避免在未知的数据库/附件状态下再次删除副本。
-  const journalInspection = inspectJournal(DATA_DIR);
+  // 上次去重中断后不直接拒绝：先原地补回被删的行与隔离文件，补回成功就继续开启。
+  // 一次崩溃把「开启」永久卡在「请先恢复备份」，等于让用户为一次内存溢出付出
+  // 退出客户端、整体回滚的代价，而补回本身只是一条 INSERT。
+  let journalInspection = inspectJournal(DATA_DIR);
   if (journalInspection.recoveryRequired) {
-    throw new Error('上次共享池去重未完成，请先在会话页使用「恢复备份」完成恢复后再开启');
+    const repair = await repairInterruptedSharedPoolDedupe('enable-precheck');
+    if (!repair || !repair.repaired) {
+      throw new Error('上次去重中断的会话还没补回 请先在会话页使用恢复备份完成恢复后再开启');
+    }
+    log('[shared-pool] 开启前已补回上次中断的去重 rows=' + (repair.rows || 0) + ' files=' + (repair.files || 0));
+    journalInspection = inspectJournal(DATA_DIR);
+    if (journalInspection.recoveryRequired) {
+      throw new Error('上次去重中断的会话还没补回 请先在会话页使用恢复备份完成恢复后再开启');
+    }
   }
   const existing = readSharedSessionPool(DATA_DIR);
   if (existing.enabled) return { settings: existing, alreadyEnabled: true, deduped: existing.deduped, migrated: null, backupDir: existing.backupDir };
   const account = currentAccount() || {};
   const uid = String(account.uid || '').trim();
-  if (!uid) throw new Error('当前账号不可用，无法开启共享会话池');
+  if (!uid) throw new Error('当前账号不可用 无法开启共享会话池');
   assertSessionAccountIdentity(uid);
   const keepSessionId = isValidSessionId(String(options.keepSessionId || '').trim())
     ? String(options.keepSessionId).trim() : '';
@@ -11085,38 +12288,106 @@ async function enableSharedSessionPool(options = {}) {
       metaPath: path.join(DATA_DIR, 'meta.json'),
       dbFileName: sharedPoolDbFileName(),
     });
+    // 进池的状态必须先于去重落盘。进池的语义只有一条：全部会话连全部账号、
+    // 归属收回当前账号；去重只是随后的可选清理。以前先删副本再写开关，去重
+    // 一旦崩溃（大会话读指纹会把堆撑爆，进程直接以 0xC0000409 退出），开关
+    // 永远是关的、归属也永远没迁移，用户看到的就是「开启失败、会话还是旧账号」。
+    let settings = writeSharedSessionPool(DATA_DIR, {
+      enabled: true,
+      enabledAt: Date.now(),
+      disabledAt: null,
+      backupDir: backup.dir,
+      autoCopyAllDisabled: true,
+    }, { autoCopy: { mode: 'off', allSessions: false }, resetConnections: true });
+    // 归属迁移紧跟开关：这一步只改 user_id，可重入，失败也不回退开关，
+    // 下次启动的对齐会再跑一次。
+    let migrated = null;
+    let warning = '';
+    try {
+      migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
+    } catch (error) {
+      warning = '归属迁移失败 将在下次启动或切号时自动重试: ' + error.message;
+      log('[shared-pool] ' + warning);
+    }
+    let dedupeWarning = '';
     let deduped = { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: Date.now() };
     try {
       const config = readAutoCopyConfig(DATA_DIR);
-      const sizeById = await readSessionSizesCached(ids);
-      const messageIds = collectSessionMessageIds(PROFILE.dataRoot, ids);
+      // planSharedPoolDedupe 对 candidates.length < 2 的 lineage 直接跳过，单副本会话
+      // 的内容永远不参与判定。只给多副本 lineage 的成员读正文，避免为「证明没有副本」
+      // 扫描全部 jsonl（27 个会话、261MB 正文时，这一步就是开启慢的主因）。
+      // 候选判定与 plan 同源实现，避免两处口径漂移：少读一份 → 指纹缺失 → 假冲突。
+      const { candidateIds, membersById: candidatesById } = sharedPoolFingerprintTargets(config, rows);
+      log(`[shared-pool] 去重候选副本会话 ${candidateIds.length} / 全部 ${ids.length}`);
       // 去重前比较完整会话快照的语义指纹。无法读取或快照不完整的副本不参与
       // 删除；内容一致才允许淘汰，避免把独立续写的分叉会话当成冗余副本。
       const messageFingerprintById = new Map();
+      // 快照会把整份正文（含历史文件）读进内存再逐行解析。单个会话可能上百 MB、
+      // 两千多个文件，四个并发就能把 daemon 的堆打爆：进程直接以 0xC0000409
+      // 消失，journal 停在 DB_COMMITTED，用户看到的是「开启失败、会话没归属」。
+      // 所以先按体积筛：超限的会话不读指纹，plan 会把它判成无法验证并整组保留，
+      // 代价只是少合并一份重复副本，不会有任何删除风险。
+      const FINGERPRINT_MAX_BYTES = 32 * 1024 * 1024;
+      const sizeById = new Map();
+      try {
+        const known = await readSessionSizesCached(candidateIds);
+        for (const [id, bytes] of known) {
+          const key = String(id);
+          if (Number.isFinite(bytes) && bytes >= 0) sizeById.set(key, bytes);
+        }
+      } catch (error) {
+        log('[shared-pool] 读取候选会话体积失败 将跳过本次指纹判定: ' + error.message);
+      }
+      const fingerprintIds = [];
+      let oversized = 0;
+      for (const id of candidateIds) {
+        const bytes = sizeById.get(id);
+        if (Number.isFinite(bytes) && bytes > FINGERPRINT_MAX_BYTES) { oversized++; continue; }
+        fingerprintIds.push(id);
+      }
+      if (oversized) {
+        log('[shared-pool] 跳过 ' + oversized + ' 个超过 ' + Math.round(FINGERPRINT_MAX_BYTES / 1048576)
+          + 'MB 的会话指纹读取 这些会话整组保留不合并');
+      }
       // 逐条 await 时，几千个会话的指纹读取会长时间占满事件循环（切号/状态接口
-      // 全部排队）。改成小并发 + 每批让出一次，结果仍按 ids 原顺序写回 Map，
-      // 保证去重计划与日志顺序稳定。
-      const FINGERPRINT_CONCURRENCY = 4;
-      const fingerprintByIndex = new Array(ids.length).fill(null);
-      for (let start = 0; start < ids.length; start += FINGERPRINT_CONCURRENCY) {
-        const batch = ids.slice(start, start + FINGERPRINT_CONCURRENCY);
+      // 全部排队）。改成小并发 + 每批让出一次。并发压到 2：单份快照的瞬时内存
+      // 是正文的数倍，2 份已经足够摊平磁盘等待。
+      const FINGERPRINT_CONCURRENCY = 2;
+      const syncCache = typeof getSessionSyncCache === 'function' ? getSessionSyncCache() : null;
+      for (let start = 0; start < fingerprintIds.length; start += FINGERPRINT_CONCURRENCY) {
+        const batch = fingerprintIds.slice(start, start + FINGERPRINT_CONCURRENCY);
+        log('[shared-pool] 指纹批次 ' + (start + 1) + '-' + (start + batch.length) + '/' + fingerprintIds.length
+          + ' ' + batch.map((id) => String(id).slice(0, 8)).join(','));
         const results = await Promise.all(batch.map(async (id) => {
           try {
-            const snapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, id, ids);
-            return { id, fingerprint: sessionSnapshotFingerprint(snapshot) };
+            // 别名只给同一 lineage 的成员：别名的作用是让同源副本复用已读文件，
+            // 传全库 id 会让每个会话都去比对几十个可能的文件名。缩小范围后若有
+            // 跨 lineage 的历史别名找不到，snapshot 会不完整 → 指纹为空 →
+            // plan 判 missing-message-fingerprint → 整组保留，属于安全方向。
+            const snapshot = await sessionSync.readSnapshotAsync(
+              PROFILE.dataRoot, id, candidatesById.get(id) || [], syncCache, { cacheWrites: false });
+            return { id, fingerprint: sessionSnapshotFingerprint(snapshot), totalBytes: snapshot.totalBytes };
           } catch (error) {
-            log('[shared-pool] 会话指纹读取失败，保留副本 ' + id + ': ' + error.message);
+            log('[shared-pool] 会话指纹读取失败 保留副本 ' + id + ': ' + error.message);
             return { id, fingerprint: '' };
           }
         }));
-        results.forEach((item, index) => {
-          if (item && item.fingerprint) fingerprintByIndex[start + index] = item;
-        });
+        for (const item of results) {
+          if (!item) continue;
+          if (item.fingerprint) messageFingerprintById.set(item.id, item.fingerprint);
+          const bytes = Number(item.totalBytes);
+          if (Number.isFinite(bytes) && bytes >= 0) sizeById.set(item.id, bytes);
+        }
         await new Promise((resolve) => setImmediate(resolve));
       }
-      fingerprintByIndex.forEach((item, index) => {
-        if (item) messageFingerprintById.set(ids[index], item.fingerprint);
-      });
+      const sizeFallbackIds = candidateIds.filter((id) => !sizeById.has(id));
+      if (sizeFallbackIds.length) {
+        const fallbackSizes = await readSessionSizesCached(sizeFallbackIds);
+        for (const [id, bytes] of fallbackSizes) sizeById.set(id, bytes);
+      }
+      log('[shared-pool] 指纹完成 ' + messageFingerprintById.size + ' 份');
+      const messageIds = collectSessionMessageIds(PROFILE.dataRoot, candidateIds);
+      log('[shared-pool] 消息文件确认 ' + messageIds.size);
       const plan = planSharedPoolDedupe({
         config,
         rows,
@@ -11126,8 +12397,10 @@ async function enableSharedSessionPool(options = {}) {
         currentUid: uid,
         keepSessionId,
       });
+      log('[shared-pool] 去重计划 remove=' + plan.remove.length + ' keep=' + plan.keep.length
+        + ' detach=' + plan.detach.length + ' conflicts=' + ((plan.conflicts && plan.conflicts.length) || 0));
       if (plan.conflicts && plan.conflicts.length) {
-        log('[shared-pool] 检测到 ' + plan.conflicts.length + ' 个内容不一致或无法验证的会话组，已保留全部分叉副本');
+        log('[shared-pool] 检测到 ' + plan.conflicts.length + ' 个内容不一致或无法验证的会话组 已保留全部分叉副本');
       }
       const removeIds = Array.from(new Set(plan.remove.map((item) => item.id)));
       let quarantineDir = '';
@@ -11157,15 +12430,22 @@ async function enableSharedSessionPool(options = {}) {
         const preflight = verifyMessageSnapshots(snapshots, PROFILE.dataRoot);
         if (!preflight.ok) {
           clearJournal(DATA_DIR);
-          throw new Error('去重计划生成后会话消息文件已变化（' + preflight.changed.join(', ') + '），未删除任何数据，请重试');
+          throw new Error('去重计划生成后会话消息文件已变化 ' + preflight.changed.join(', ') + ' 未删除任何数据 请重试');
         }
         // 先删数据库行再搬文件：即使搬移失败，也只会留下不可见的孤儿文件，
         // 不会在列表中出现指向缺失消息的会话行。
         advanceJournal(DATA_DIR, 'APPLYING');
+        const eventsTable = await hasSessionModelSwitchEventsTable();
         for (let offset = 0; offset < removeIds.length; offset += 90) {
           const chunk = removeIds.slice(offset, offset + 90);
-          // 先清附属事件再删会话行；即使官方库未开启外键级联也不会留下孤儿。
-          await sqliteRun('DELETE FROM session_model_switch_events WHERE session_id IN (' + sqlPlaceholders(chunk) + ');', chunk);
+          // 先清附属事件再删会话行；旧库没有事件表时只删会话行。
+          if (eventsTable) {
+            try {
+              await sqliteRun('DELETE FROM session_model_switch_events WHERE session_id IN (' + sqlPlaceholders(chunk) + ');', chunk);
+            } catch (error) {
+              if (!/no such table/i.test(String(error && error.message || ''))) throw error;
+            }
+          }
           await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(chunk) + ');', chunk);
         }
         advanceJournal(DATA_DIR, 'DB_COMMITTED');
@@ -11173,8 +12453,11 @@ async function enableSharedSessionPool(options = {}) {
         for (const id of removeIds) {
           // 搬移每个副本前逐一复验；一旦变化立即中止，不再处理该副本及后续副本。
           if (!verifyMessageSnapshot(snapshotById.get(id), PROFILE.dataRoot)) {
+            // 行已经在 DB_COMMITTED 前删掉了，这里必须标记恢复状态而不是可回滚：
+            // ROLLBACK_REQUIRED 会被当作「一条行都没删」直接清掉 journal，已删的
+            // 会话就再也补不回来了。
             const changeError = new Error('会话消息文件在去重计划后发生变化: ' + id);
-            try { markJournalFailure(DATA_DIR, 'ROLLBACK_REQUIRED', changeError); } catch (_) {}
+            try { markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', changeError); } catch (_) {}
             throw changeError;
           }
           try { quarantineSessionFiles(PROFILE.dataRoot, id, quarantineSessionDir(backup.dir, operationId, id)); }
@@ -11192,10 +12475,11 @@ async function enableSharedSessionPool(options = {}) {
         // 数据库行已删除但文件未全部搬走时，必须停留为恢复状态，不能标记完成。
         if (deleteFailure) {
           try { markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', deleteFailure); } catch (_) {}
-          throw new Error('隔离重复副本文件失败，已标记恢复状态: ' + deleteFailure.message);
+          throw new Error('隔离重复副本文件失败 已标记恢复状态: ' + deleteFailure.message);
         }
       }
       removeAutoCopyLineageMembers(DATA_DIR, plan.detach);
+      log('[shared-pool] lineage 脱离完成 ' + plan.detach.length);
       const freedBytes = plan.remove.reduce((sum, item) => {
         const bytes = Number(sizeById.get(item.id));
         return sum + (Number.isFinite(bytes) && bytes > 0 ? bytes : 0);
@@ -11209,8 +12493,7 @@ async function enableSharedSessionPool(options = {}) {
       };
       log(`[shared-pool] 去重完成 removed=${deduped.removed} groups=${deduped.kept} branches=${deduped.branches} freed=${freedBytes}`);
     } catch (error) {
-      // 去重中断时把未完成 journal 标记为恢复状态；已标记过的失败不覆盖原因，
-      // 例如附件变化已经写入 ROLLBACK_REQUIRED 时不再改成 RECOVERY_REQUIRED。
+      // 去重中断时把未完成 journal 标记为恢复状态；已标记过的失败不覆盖原因。
       try {
         const journal = readJournal(DATA_DIR);
         if (journal && !journal.error &&
@@ -11220,40 +12503,26 @@ async function enableSharedSessionPool(options = {}) {
           markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', error);
         }
       } catch (_) {}
-      error.backupDir = backup.dir;
-      throw error;
-    }
-    // 去重不可逆，状态必须在去重成功后立刻落盘：否则归属迁移抛错时整个开启
-    // 流程失败、面板显示「未开启」，用户再点一次就会基于错误的假设重复执行
-    // 一遍破坏性流程。池模式下复制也没有意义，顺手关掉全量镜像。
-    setAutoCopyAllSessions(DATA_DIR, false);
-    let settings;
-    try {
-      settings = writeSharedSessionPool(DATA_DIR, {
-        enabled: true,
-        enabledAt: Date.now(),
-        disabledAt: null,
-        backupDir: backup.dir,
-        autoCopyAllDisabled: true,
-        deduped,
-      });
-    } catch (error) {
-      // 副本已隔离、数据库行已删除，但开关没写下去：journal 仍停在
-      // DB_COMMITTED，标记失败后面板会要求「恢复备份」，并挡住重复开启。
+      // 行已删、文件已搬走的中断状态在这里直接补回，不等下次启动也不逼用户退出客户端。
       try {
-        if (readJournal(DATA_DIR)) markJournalFailure(DATA_DIR, 'RECOVERY_REQUIRED', error);
+        const repair = await repairInterruptedSharedPoolDedupe('dedupe-interrupted');
+        if (repair && repair.repaired && (repair.rows || repair.files)) {
+          error.repaired = true;
+          error.message = String(error.message || '') + ' 去重删掉的会话已全部补回';
+        }
       } catch (_) {}
-      error.backupDir = backup.dir;
-      throw error;
+      // 去重失败只降级为告警：池已开启、归属已迁移，用户该看到的会话一条不少。
+      // 重复副本原样保留（未删除的组下次开启还有机会合并），不能把「少清理了
+      // 一份副本」报成「开启失败」。
+      dedupeWarning = '重复副本未清理: ' + String((error && error.message) || error);
+      log('[shared-pool] ' + dedupeWarning);
     }
-    // 归属迁移可重入（每次账号切换都会再跑一次），失败只告警、不回退开关。
-    let migrated = null;
-    let warning = '';
+    if (dedupeWarning) warning = warning ? warning + ' ' + dedupeWarning : dedupeWarning;
+    // 去重统计只回写统计本身，开关与连接保持上面那一份值。
     try {
-      migrated = await migrateSharedPoolOwnership(uid, 'shared-pool-enable');
+      settings = writeSharedSessionPool(DATA_DIR, { deduped });
     } catch (error) {
-      warning = '归属迁移失败，将在下次账号切换时自动重试：' + error.message;
-      log('[shared-pool] ' + warning);
+      log('[shared-pool] 去重统计写入失败: ' + error.message);
     }
     // 状态已落盘，去重 journal 才算真正完成；残留的 COMPLETED 也会在下次
     // inspectJournal 时被自动清理，所以这里的失败只记录、不上抛。
@@ -11266,7 +12535,26 @@ async function enableSharedSessionPool(options = {}) {
     } catch (error) {
       log('[shared-pool] 清理去重 journal 失败: ' + error.message);
     }
-    await refreshWorkBuddySessionList(uid, 'shared-pool-enable').catch(() => {});
+    // 客户端列表刷新是一次 CDP 往返，可能慢到几秒，但返回体里的
+    // deduped/migrated/backupDir 与它无关，所以默认 fire-and-forget：先把结果还给
+    // 前端，刷新失败只记日志（客户端下次自己拉列表也会自洽）。
+    // 例外：keepSessionId 非空时前端拿到响应 800ms 后就会 openCopiedSession(
+    // result.openSessionId)，而刚去重完的会话可能还没回到客户端列表里，直接打开
+    // 会得到「开启成功但会话打不开」。这条路径必须 await 刷新（最多 2 秒），代价
+    // 是开启响应慢一点，远小于打不开会话的代价。
+    if (keepSessionId) {
+      try {
+        await refreshWorkBuddySessionList(uid, 'shared-pool-enable');
+      } catch (refreshError) {
+        log('[shared-pool] 客户端会话列表刷新失败 不影响开启结果 会话可能需重开列表 : '
+          + String(refreshError && refreshError.message || refreshError).slice(0, 160));
+      }
+    } else {
+      void refreshWorkBuddySessionList(uid, 'shared-pool-enable').catch((refreshError) => {
+        log('[shared-pool] 客户端会话列表刷新失败 不影响开启结果 : '
+          + String(refreshError && refreshError.message || refreshError).slice(0, 160));
+      });
+    }
     try { reloadIdeWorkbenchWindows('shared-pool-enable'); } catch (_) {}
     return { settings, deduped, migrated, warning, backupDir: backup.dir, openSessionId: keepSessionId };
   } catch (error) {
@@ -11290,7 +12578,31 @@ let sharedPoolOperationInFlight = '';
 // 上次恢复没做完、又无法回滚时的原因（启动期 recoverInterruptedRestore 或恢复接口
 // 返回 ERESTOREINTERRUPTED / ERESTOREINCOMPLETE）。写进日志之外还要进状态接口，
 // 否则用户只会看到「会话怎么还是去重后的样子」。进程内状态，重启后由磁盘标记重算。
+// 失败原因同时落一份小文件：退出客户端再拉起后 daemon 会重开，只留进程内存
+// 的话用户回到面板只看到「请恢复备份」，看不到上次为什么失败，只能反复重试。
+const SHARED_POOL_RESTORE_ERROR_FILE = 'shared-pool-restore-error.json';
 let sharedPoolRestoreBlocked = null;
+function readSharedPoolRestoreError() {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(DATA_DIR, SHARED_POOL_RESTORE_ERROR_FILE), 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const reason = String(parsed.reason || '').trim();
+    if (!reason) return null;
+    return {
+      reason,
+      message: String(parsed.message || ''),
+      at: Number(parsed.at) || 0,
+      blocked: parsed.blocked === true,
+      status: Number.isFinite(parsed.status) ? Number(parsed.status) : 409,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+function clearSharedPoolRestoreError() {
+  sharedPoolRestoreBlocked = null;
+  try { fs.unlinkSync(path.join(DATA_DIR, SHARED_POOL_RESTORE_ERROR_FILE)); } catch (_) {}
+}
 function recordSharedPoolRestoreBlocked(reason, message, extra) {
   const code = String(reason || '').trim();
   if (!code) return;
@@ -11299,20 +12611,31 @@ function recordSharedPoolRestoreBlocked(reason, message, extra) {
     message: String(message || ''),
     at: Date.now(),
   }, extra || {});
+  try {
+    replaceFileWithRetry(
+      path.join(DATA_DIR, SHARED_POOL_RESTORE_ERROR_FILE),
+      JSON.stringify(sharedPoolRestoreBlocked, null, 2) + '\n',
+      0o600
+    );
+  } catch (error) {
+    log('[shared-pool] 记录恢复失败原因失败: ' + error.message);
+  }
 }
 
 const SHARED_POOL_OPERATION_LABELS = {
   enable: '开启共享池',
   disable: '关闭共享池',
   dedupe: '合并重复工作区',
+  normalize: '整理全部账号连接',
   restore: '恢复备份',
+  repair: '原地修复会话',
 };
 
 function sharedPoolBusyError() {
-  if (!sharedPoolOperationInFlight && !sharedPoolRestoreInProgress) return null;
-  const key = sharedPoolOperationInFlight || 'restore';
+  if (!sharedPoolOperationInFlight && !sharedPoolRestoreInProgress && !sharedPoolRowRepairInFlight) return null;
+  const key = sharedPoolOperationInFlight || (sharedPoolRestoreInProgress ? 'restore' : 'repair');
   const running = SHARED_POOL_OPERATION_LABELS[key] || key;
-  return Object.assign(new Error('共享池正在执行「' + running + '」，请稍后再试'), {
+  return Object.assign(new Error('共享池正在执行' + running + ' 请稍后再试'), {
     status: 409,
     code: 'SHARED_POOL_BUSY',
   });
@@ -11369,6 +12692,332 @@ function restoreSharedPoolQuarantine(backupDir) {
   return total;
 }
 
+// ===== 去重中断的原地修复 =====
+// 开启共享池的顺序是「先删重复副本的数据库行（APPLYING/DB_COMMITTED），再搬文件」。
+// 两步之间进程一旦中断，官方客户端里就「少了一批会话」：行已经不在主库，而正文与
+// 备份都还在。用户能看到的只是「会话没了」，还要被迫走「恢复备份」整体回滚。
+// 这里只做行级补回：按 id 从去重前的备份库取回缺失行插回主库，把隔离区文件搬回，
+// 最后清 journal。不覆盖主库文件，所以不需要退出官方客户端。
+function planSharedPoolRowRestore(journal) {
+  const ids = [];
+  // 只补回去重时真正删除的副本；keep 里的会话没被删过，纳入计划会把用户已删的
+  // keep 会话按备份旧行复活，也会让复验误报缺失。
+  const items = Array.isArray(journal && journal.remove) ? journal.remove : [];
+  for (const item of items) {
+    const id = String((item && item.id) || '').trim();
+    if (id) ids.push(id);
+  }
+  return sharedPoolRowRestore.planRowRestore({
+    ids,
+    backupDbPath: journal && journal.backupDir
+      ? path.join(String(journal.backupDir), sharedPoolDbFileName())
+      : '',
+    liveDbPath: sharedPoolSessionDbPath(),
+  });
+}
+
+// 把缺失行插回主库。官方客户端可能正占着库，所以给 busy_timeout 并整批一个事务：
+// 要么全部补回，要么一行不写，不会留下「补了一半」的列表。
+function writeSharedPoolRowRestore(plan) {
+  return sharedPoolRowRestore.applyRowRestore({ plan, liveDbPath: sharedPoolSessionDbPath() });
+}
+
+// 返回 { repaired, rows, files, reason, detail }。任何一步没修好都保留 journal，
+// 用户仍可走「恢复备份」整体回滚，绝不把没补全的状态当成成功清掉。
+// 同一时刻只允许一次补回：启动期、开池失败与面板按钮可能同时触发，重复插入
+// 虽然幂等，但两次搬隔离区会互相抢文件。
+let sharedPoolRowRepairInFlight = null;
+function repairInterruptedSharedPoolDedupe(reason) {
+  if (sharedPoolRowRepairInFlight) return sharedPoolRowRepairInFlight;
+  const run = (async () => {
+    let releaseSwitch = null;
+    try {
+      if (typeof assertAccountSwitchIdle === 'function') releaseSwitch = await assertAccountSwitchIdle();
+      return await repairInterruptedSharedPoolDedupeOnce(reason);
+    } finally {
+      if (releaseSwitch) releaseSwitch();
+    }
+  })().finally(() => {
+    if (sharedPoolRowRepairInFlight === run) sharedPoolRowRepairInFlight = null;
+  });
+  sharedPoolRowRepairInFlight = run;
+  return run;
+}
+async function repairInterruptedSharedPoolDedupeOnce(reason) {
+  if (!(PROFILE.capabilities && PROFILE.capabilities.sharedPool)) return { repaired: false, reason: 'unsupported' };
+  let journal = null;
+  try { journal = readJournal(DATA_DIR); } catch (_) { return { repaired: false, reason: 'journal-unreadable' }; }
+  if (!journal) return { repaired: false, reason: 'no-journal' };
+  const stage = String(journal.stage || '');
+  if (stage === 'COMPLETED') {
+    try { clearJournal(DATA_DIR); } catch (_) {}
+    return { repaired: false, reason: 'completed' };
+  }
+  // ROLLBACK_REQUIRED 不能直接当作「一条行都没删」清掉 journal：旧版本在
+  // DB_COMMITTED 之后标记的失败也落在这个阶段，删掉的行与隔离的文件需要按计划补回。
+  // 统一走下面的原地补回；一条都没删时计划为空、隔离区为空，同样会安全清掉 journal。
+  const plan = planSharedPoolRowRestore(journal);
+  if (plan.error) {
+    log('[shared-pool] 原地修复跳过 读不到备份库 ' + plan.error + ' 需要整体恢复备份');
+    return { repaired: false, reason: 'backup-unreadable', detail: plan.error };
+  }
+  let inserted = 0;
+  const hasEventRows = Array.isArray(plan.eventRows) && plan.eventRows.length > 0;
+  if (plan.rows.length || hasEventRows) {
+    try {
+      const restored = writeSharedPoolRowRestore(plan);
+      if (restored && restored.error) {
+        log('[shared-pool] 原地修复补回会话行失败: ' + restored.error);
+        return { repaired: false, reason: 'row-write-failed', detail: restored.error };
+      }
+      inserted = Number(restored && restored.inserted) || 0;
+    } catch (error) {
+      log('[shared-pool] 原地修复补回会话行失败: ' + error.message);
+      return { repaired: false, reason: 'row-write-failed', detail: error.message };
+    }
+  }
+  // 复验：还有缺失就不能清 journal，否则下次启动再也找不到补回的线索。
+  const verify = planSharedPoolRowRestore(journal);
+  const missingEvents = Array.isArray(verify.eventRows) ? verify.eventRows.length : 0;
+  if (verify.error || verify.missing.length || missingEvents) {
+    log('[shared-pool] 原地修复后仍有 ' + (verify.error ? '读取失败 ' + verify.error : (verify.missing.length || missingEvents) + ' 条会话或事件缺失') + ' 保留恢复状态');
+    return {
+      repaired: false,
+      reason: verify.error ? 'verify-failed' : verify.missing.length ? 'rows-missing' : 'events-missing',
+      detail: verify.error || verify.missing.slice(0, 5).join(',') || ('events:' + missingEvents),
+    };
+  }
+  const quarantine = restoreSharedPoolQuarantine(String(journal.backupDir || ''));
+  if (quarantine.failed) {
+    log('[shared-pool] 原地修复仍有 ' + quarantine.failed + ' 个隔离文件未搬回 保留恢复状态');
+    return { repaired: false, reason: 'quarantine-failed', files: quarantine.restored };
+  }
+  try { clearJournal(DATA_DIR); } catch (error) {
+    return { repaired: false, reason: 'journal-clear-failed', detail: error.message };
+  }
+  // 主库被直接写入：读缓存、空间索引与检索都要失效，否则面板还会按旧结果下发。
+  try { invalidateReadCache(); } catch (_) {}
+  try { invalidateReadCache(sharedPoolSessionDbPath()); } catch (_) {}
+  try { invalidateSidebarMapsCache(); } catch (_) {}
+  try { invalidateSpaceIndexCache(); } catch (_) {}
+  try { SESSION_SEARCH.invalidate('共享池原地修复'); } catch (_) {}
+  try { clearSharedPoolRestoreError(); } catch (_) {}
+  sharedPoolRestoreBlocked = null;
+  log('[shared-pool] 已原地修复中断的去重 rows=' + inserted + ' files=' + quarantine.restored + ' reason=' + (reason || 'manual'));
+  return { repaired: true, rows: inserted, files: quarantine.restored, reason: reason || 'manual' };
+}
+
+// 读恢复后的会话归属。必须直接打开文件：sqliteQuery 走 CODEBUDDY_SESSIONS 的
+// 内存视图（官方客户端/CDP），恢复时客户端已退出，读到的是覆盖前的归属。
+function readRestoredSessionRows() {
+  let sqlite = null;
+  try { sqlite = require('node:sqlite'); } catch (_) { return null; }
+  if (!sqlite || typeof sqlite.DatabaseSync !== 'function') return null;
+  let db = null;
+  try {
+    db = new sqlite.DatabaseSync(sharedPoolSessionDbPath(), { readOnly: true });
+    const table = pickSessionTable(db);
+    if (!table) return null;
+    // 旧版 conversations 可能没有 workspace/cwd 列（只有 display_cwd 或都没有）：
+    // 先探测实际列再用可用表达式，不能因为缺列让恢复后的归属读取整体失败。
+    const columns = new Set();
+    try {
+      for (const info of db.prepare(`PRAGMA table_info(${table});`).all()) columns.add(String(info && info.name || ''));
+    } catch (_) {}
+    const cwdExpr = table === 'conversations'
+      ? (columns.has('display_cwd') ? 'display_cwd' : columns.has('workspace') ? 'workspace' : "''")
+      : (columns.has('cwd') ? 'cwd'
+        : columns.has('display_cwd') ? 'display_cwd'
+          : columns.has('workspace') ? 'workspace' : "''");
+    // 已删除的会话没有正文需求（且旧版本 catalog 可能没有 deleted_at）。
+    let rows;
+    try {
+      rows = db.prepare(`SELECT id, user_id, ${cwdExpr} AS cwd FROM ${table} WHERE deleted_at IS NULL;`).all();
+    } catch (_) {
+      rows = db.prepare(`SELECT id, user_id, ${cwdExpr} AS cwd FROM ${table};`).all();
+    }
+    // 归属库是外部文件，id / userId 直接拼进历史目录路径前必须校验格式与账号身份；
+    // 非法行跳过并留日志，绝不把路径分隔符或越界账号交给后续搬移。
+    const valid = [];
+    let rejected = 0;
+    for (const row of rows) {
+      const id = String(row && row.id || '');
+      const userId = String(row && row.user_id || '');
+      if (!isValidSessionId(id) || !/^[A-Za-z0-9_-]{1,128}$/.test(userId)) { rejected += 1; continue; }
+      try { assertSessionAccountIdentity(userId); } catch (_) { rejected += 1; continue; }
+      valid.push({ id, userId, cwd: String(row && row.cwd || '') });
+    }
+    if (rejected) log('[shared-pool] 恢复会话归属含非法记录 已跳过 count=' + rejected);
+    return valid;
+  } catch (error) {
+    log('[shared-pool] 读取恢复后的会话归属失败: ' + String(error && error.message || error).slice(0, 160));
+    return null;
+  } finally {
+    try { if (db) db.close(); } catch (_) {}
+  }
+}
+
+// CodeDaddy 恢复备份的正文对齐。共享池备份只含 codebuddy.db + meta.json，正文
+// 却在切号时被 codeBuddyFiles.commit 物理搬到了另一个账号目录下。只回滚 catalog
+// 会让会话「恢复成功但打不开」：行属于备份时的账号，正文留在别的账号目录里。
+// 这里复用 codeBuddyFiles 自己的迁移引擎（同一套目录编码 + journal + 回滚）把
+// 正文搬回 catalog 指定的账号目录，搬不动就明确失败，不假装成功。
+async function alignCodeBuddyRestoredBodies() {
+  const code = 'ECODEBUDDY_RESTORE_ALIGN';
+  const blocked = (message) => Object.assign(new Error(message), { status: 409, code });
+  if (!codeBuddyFiles) return { moved: 0, rolledBack: 0, skipped: 0 };
+  const rawRows = readRestoredSessionRows();
+  if (!rawRows) throw blocked('恢复后的会话归属无法读取 已停止 请重试恢复备份');
+  // 逐行复核归属：后续会按 row.id / row.userId 拼历史目录并搬移，非法行直接跳过，
+  // 不允许带着路径分隔符或越界账号进入 mkdir/rename/cp/rm。
+  const rows = [];
+  let invalidRows = 0;
+  for (const row of rawRows) {
+    const id = String(row && row.id || '');
+    const userId = String(row && row.userId || '');
+    if (!isValidSessionId(id) || !/^[A-Za-z0-9_-]{1,128}$/.test(userId)) { invalidRows += 1; continue; }
+    try { assertSessionAccountIdentity(userId); } catch (_) { invalidRows += 1; continue; }
+    rows.push({ id, userId, cwd: String(row.cwd || '') });
+  }
+  if (invalidRows) log('[shared-pool] 恢复正文对齐跳过非法归属记录 count=' + invalidRows);
+  const owners = new Map(rows.map(row => [String(row.id), row]));
+  let rolledBack = 0;
+  // 1) 迁移 journal 还在：按恢复后的 catalog 判定每条记录。catalog 仍是旧账号的
+  //    记录会被回滚，也就是把正文目录搬回备份时的位置；已确认结算的记录先清掉。
+  let pending = null;
+  try { pending = codeBuddyFiles.inspectMigration(); }
+  catch (error) { throw blocked('会话迁移状态无法读取 ' + String(error && error.message || error).slice(0, 160)); }
+  if (pending && pending.journalPath) {
+    if (!pending.recoveryRequired) {
+      try { await codeBuddyFiles.recoverMigrations(() => []); }
+      catch (error) { throw blocked('结算已完成迁移记录失败 ' + String(error && error.message || error).slice(0, 160)); }
+    } else {
+      let recovered;
+      try {
+        // recoverMigrations 下发给核对回调的是 {id, userId, fromUserId}，
+        // 不是 journal 里的 {before, after}：按后者的形状读会 TypeError，
+        // 把「按恢复后的 catalog 判定」变成一条永远失败的阻断。
+        recovered = await codeBuddyFiles.recoverMigrations(records => records.map(record => {
+          const row = owners.get(String(record.id));
+          if (!row) return { id: record.id, status: 'not_committed' };
+          if (row.userId === String(record.userId)) return { id: record.id, status: 'committed' };
+          if (row.userId === String(record.fromUserId)) return { id: record.id, status: 'not_committed' };
+          return { id: record.id, status: 'unknown' };
+        }));
+      } catch (error) {
+        throw blocked('会话正文目录回滚失败 ' + String(error && error.message || error).slice(0, 160));
+      }
+      rolledBack = Number(recovered && recovered.recovered) || 0;
+      const unknown = ((recovered && recovered.outcomes) || []).filter(item => item.status === 'unknown');
+      if (unknown.length) {
+        throw blocked('仍有 ' + unknown.length + ' 条会话正文目录归属未确认 恢复未完成 请稍后重试');
+      }
+    }
+  }
+  // 2) journal 已清掉（迁移曾成功落盘）的会话：正文可能整棵留在旧账号目录。
+  refreshCodeBuddySessionIndex({ force: true });
+  const changes = [];
+  const manualRows = [];
+  const manualMoves = [];
+  const historyRoot = (typeof PROFILE !== 'undefined' && PROFILE && PROFILE.historyRoot)
+    ? path.resolve(String(PROFILE.historyRoot)) : '';
+  const canMoveDirect = historyRoot && typeof fs !== 'undefined' && typeof path !== 'undefined' && typeof crypto !== 'undefined';
+  const isWithinHistoryRoot = (candidate) => {
+    if (!historyRoot) return false;
+    const resolved = path.resolve(String(candidate || ''));
+    const relative = path.relative(historyRoot, resolved);
+    return !!relative && relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative);
+  };
+  let skipped = invalidRows;
+  for (const row of rows) {
+    if (!row.id || !row.userId || !row.cwd) { skipped++; continue; }
+    const dirs = codeBuddySessionDirectories(row.id);
+    // 没有旧历史树目录：正文只在新版 projects/<cwd>/<id>.jsonl，与账号目录无关。
+    if (!dirs.length) continue;
+    // 已有一个目录就在 catalog 指定的账号下：视为已对齐，多份副本不自动合并。
+    if (dirs.some(item => item.owner === row.userId)) { skipped++; continue; }
+    const owner = String(dirs[0] && dirs[0].owner || '');
+    // 历史目录 owner 可能不是合法账号（例如旧版 default/）：交给 commit 当 before.userId
+    // 会在源路径推导/账号校验时失败，改为直接按真实目录安全搬移。
+    const ownerInvalid = typeof sessionAccountAmbiguous === 'function' && owner && sessionAccountAmbiguous(owner);
+    if (ownerInvalid && canMoveDirect) {
+      manualRows.push({ row, dirs });
+      continue;
+    }
+    changes.push({
+      id: row.id,
+      before: { id: row.id, userId: owner, cwd: row.cwd },
+      after: { id: row.id, userId: row.userId, cwd: row.cwd },
+    });
+  }
+  const rollbackManualMoves = () => {
+    for (const move of manualMoves.slice().reverse()) {
+      try {
+        if (fs.existsSync(move.to) && !fs.existsSync(move.from)) {
+          fs.mkdirSync(path.dirname(move.from), { recursive: true, mode: 0o700 });
+          fs.renameSync(move.to, move.from);
+        }
+      } catch (_) {}
+    }
+  };
+  let manualMoved = 0;
+  try {
+    for (const item of manualRows) {
+      const first = item.dirs[0] || {};
+      const sourceDir = path.resolve(String(first.dir || ''));
+      if (!isWithinHistoryRoot(sourceDir)) continue;
+      const rel = path.relative(historyRoot, sourceDir);
+      if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) continue;
+      const parts = rel.split(path.sep).filter(Boolean);
+      if (parts.length < 6 || parts[1] !== 'CodeBuddyIDE') continue;
+      const sourceWorkspace = parts[4];
+      const targetWorkspace = crypto.createHash('md5').update(path.normalize(item.row.cwd)).digest('hex');
+      let touched = false;
+      for (const category of ['history', 'plan-task', 'check-point', 'file-tree']) {
+        const source = path.join(historyRoot, parts[0], 'CodeBuddyIDE', parts[2], category, sourceWorkspace, item.row.id);
+        const target = path.join(historyRoot, item.row.userId, 'CodeBuddyIDE', item.row.userId, category, targetWorkspace, item.row.id);
+        // 构造出源/目标后再做一次 resolves + 相对路径校验，确保都在 historyRoot 内。
+        if (!isWithinHistoryRoot(source) || !isWithinHistoryRoot(target)) continue;
+        if (!fs.existsSync(source)) continue;
+        if (fs.existsSync(target)) { touched = true; continue; }
+        const stat = fs.lstatSync(source);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) continue;
+        fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
+        try {
+          fs.renameSync(source, target);
+        } catch (error) {
+          if (!error || error.code !== 'EXDEV') throw error;
+          fs.cpSync(source, target, { recursive: true });
+          fs.rmSync(source, { recursive: true, force: true });
+        }
+        manualMoves.push({ from: source, to: target });
+        touched = true;
+      }
+      if (touched) manualMoved += 1;
+    }
+    // catalog 已经是恢复后的归属，这里只需要搬目录 + 补回目标账号的工作区索引。
+    if (changes.length) {
+      await codeBuddyFiles.commit(changes, async () => ({ changed: changes.length }), {});
+    }
+  } catch (error) {
+    rollbackManualMoves();
+    throw blocked('会话正文目录搬回失败 ' + String(error && error.message || error).slice(0, 160));
+  }
+  // commit 对「推导出的源目录不存在」的记录会静默跳过（continue），按条数报成功
+  // 等于把「恢复成功但打不开」又放回来。必须重新扫描逐条复核：每条正文都要真的
+  // 落在 catalog 指定的账号目录下，否则明确失败，让用户可以重试。
+  refreshCodeBuddySessionIndex({ force: true });
+  const targetUidById = new Map(rows.map(row => [String(row.id), String(row.userId || '')]));
+  const alignedIds = changes.map(change => change.id).concat(manualRows.map(item => item.row.id));
+  const unaligned = alignedIds.filter(id =>
+    !codeBuddySessionDirectories(id).some(item => item.owner === targetUidById.get(String(id))));
+  if (unaligned.length) {
+    rollbackManualMoves();
+    throw blocked('仍有 ' + unaligned.length + ' 条会话正文目录未能搬回 恢复未完成 请稍后重试');
+  }
+  return { moved: changes.length + manualMoved, rolledBack, skipped };
+}
+
 // 恢复共享池备份：必须保证 WorkBuddy 已退出，避免在客户端持有数据库时覆盖文件。
 // 只还原会话数据库与自动同步配置，保留当前账号列表和账号身份数据；共享池自动关闭。
 async function restoreSharedPoolBackup(backupDir, options = {}) {
@@ -11379,7 +13028,7 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
     // 先取得切换锁再退出客户端：同步任务仍在跑时保持客户端运行并直接报错。
     if (typeof assertAccountSwitchIdle === 'function') release = await assertAccountSwitchIdle();
     if (options.restart === true) {
-      log('[shared-pool] 恢复备份：正在退出 WorkBuddy');
+      log('[shared-pool] 恢复备份 正在退出 ' + PROFILE.name);
       await quitWorkBuddy();
       clientQuit = true;
     }
@@ -11400,10 +13049,20 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
         autoCopyAllDisabled: false,
         deduped: { removed: 0, kept: 0, branches: 0, freedBytes: 0, at: null },
       });
-      log(`[shared-pool] 已恢复备份 ${path.basename(result.dir)}，共享池已自动关闭`);
+      log(`[shared-pool] 已恢复备份 ${path.basename(result.dir)} 共享池已自动关闭`);
       // 主库文件已被整体覆盖：只读连接缓存还在读替换前的数据，必须先失效，
       // 否则恢复后面板仍显示去重之前的会话。
       try { invalidateReadCache(); } catch (error) { log('[shared-pool] 恢复后失效会话读取缓存失败: ' + error.message); }
+      // catalog 已整体回退：检索索引里的账号标签/正文很可能全部过期，先标记失效。
+      // 所有产品都要失效；放在正文对齐之前，后面即使对齐失败也不能按旧账号返回结果。
+      try { SESSION_SEARCH.invalidate('恢复共享池备份'); } catch (_) {}
+      // CodeDaddy 的正文不在备份里：切号时正文目录被物理搬到了另一个账号目录下，
+      // 只回滚 catalog 会让会话「恢复成功但打不开」。必须把目录搬回与 catalog 一致，
+      // 搬不动就明确失败（抛出 409），绝不静默报成功。
+      if (PROFILE.kind === 'codebuddy') {
+        const aligned = await alignCodeBuddyRestoredBodies();
+        log(`[shared-pool] ${PROFILE.appName} 会话正文目录已对齐 moved=${aligned.moved} rolledBack=${aligned.rolledBack} skipped=${aligned.skipped}`);
+      }
       // 数据库覆盖成功后再把去重时搬进隔离区的消息文件搬回：备份本身不含正文，
       // 只还原数据库会让被删副本的会话行指向不存在的 .jsonl。
       // 隔离区就在备份目录内，所以「恢复哪份备份」天然决定「搬回哪一批文件」；
@@ -11415,7 +13074,7 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
       // 有文件没搬回来时保留 journal：面板会继续提示「恢复备份」，用户可以重试，
       // 而不会误以为数据已经完整。
       if (quarantine.failed) {
-        log('[shared-pool] 仍有 ' + quarantine.failed + ' 个隔离区文件未搬回，保留恢复状态以便重试');
+        log('[shared-pool] 仍有 ' + quarantine.failed + ' 个隔离区文件未搬回 保留恢复状态以便重试');
       } else {
         // 数据库与正文都已恢复成功，去重 journal 不再有意义；清理后解除恢复状态。
         try { clearJournal(DATA_DIR); }
@@ -11430,9 +13089,9 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
         try {
           await relaunchWorkBuddy();
           resetClientDebugState();
-          log('[shared-pool] 恢复失败后已重新启动 WorkBuddy');
+          log('[shared-pool] 恢复失败后已重新启动 ' + PROFILE.name);
         } catch (relaunchError) {
-          log('[shared-pool] 恢复失败且无法重新启动 WorkBuddy: ' + relaunchError.message);
+          log('[shared-pool] 恢复失败且无法重新启动 ' + PROFILE.name + ': ' + relaunchError.message);
         }
       }
       throw error;
@@ -11441,14 +13100,21 @@ async function restoreSharedPoolBackup(backupDir, options = {}) {
       try {
         await relaunchWorkBuddy();
         resetClientDebugState();
-        log('[shared-pool] 恢复完成，已重新启动 WorkBuddy');
+        log('[shared-pool] 恢复完成 已重新启动 ' + PROFILE.name);
       } catch (error) {
-        log('[shared-pool] 恢复完成，但重新启动 WorkBuddy 失败: ' + error.message);
+        log('[shared-pool] 恢复完成 但重新启动 ' + PROFILE.name + ' 失败: ' + error.message);
       }
     }
     // 数据库内容已整体回退，异步重建检索索引，避免阻塞客户端重启。
-    sharedPoolRestoreBlocked = null;
-    SESSION_SEARCH.reindex().catch((error) => log('[shared-pool] 恢复后重建检索索引失败: ' + error.message));
+    clearSharedPoolRestoreError();
+    SESSION_SEARCH.reindex()
+      .then((report) => {
+        if (report && report.ok === false) {
+          log('[shared-pool] 恢复后检索索引未重建 ' + (report.state || 'unknown') +
+            ' 将在下次定时校正时重试 期间搜索结果可能为空');
+        }
+      })
+      .catch((error) => log('[shared-pool] 恢复后重建检索索引失败: ' + error.message));
     return Object.assign({ settings: readSharedSessionPool(DATA_DIR) }, result);
   } finally {
     if (release) { try { release(); } catch (_) {} }
@@ -11550,8 +13216,10 @@ function isManagedDirectoryNoFollow(wbHome, directory) {
     throw new Error('managed directory escaped the WorkBuddy data root');
   }
   let current = root;
-  for (const part of ['', ...relative.split(path.sep).filter(Boolean)]) {
-    if (part) current = path.join(current, part);
+  // 数据根本身允许是 Windows junction/符号链接（用户把 .workbuddy 挂到别的盘），
+  // 只对根以下的每一级目录拒绝链接，和 deleteSessionFiles 的约定保持一致。
+  for (const part of relative.split(path.sep).filter(Boolean)) {
+    current = path.join(current, part);
     let stat;
     try { stat = fs.lstatSync(current); }
     catch (error) {
@@ -11577,9 +13245,9 @@ function removeSessionAppCache(wbHome, id) {
   const original = fs.readFileSync(file, 'utf8');
   let data;
   try { data = JSON.parse(original); }
-  catch (_) { throw new Error('会话缓存无法解析，请稍后重试'); }
+  catch (_) { throw new Error('会话缓存无法解析 请稍后重试'); }
   const entries = Array.isArray(data) ? data : data && data.sessions;
-  if (!Array.isArray(entries)) throw new Error('会话缓存格式不受支持，未改写缓存');
+  if (!Array.isArray(entries)) throw new Error('会话缓存格式不受支持 未改写缓存');
   const kept = entries.filter((entry) => !entry || entry.conversationId !== id);
   if (kept.length === entries.length) return false;
   const next = Array.isArray(data) ? kept : Object.assign({}, data, { sessions: kept });
@@ -11589,11 +13257,11 @@ function removeSessionAppCache(wbHome, id) {
     fs.writeFileSync(temp, JSON.stringify(next, null, 2) + '\n', { mode: stat.mode & 0o777, flag: 'wx' });
     // 官方进程若已改写缓存，保留最新文件和 DB 重试锚点，不能覆盖它的新内容。
     if (fs.lstatSync(file).isSymbolicLink() || fs.readFileSync(file, 'utf8') !== original) {
-      throw new Error('会话缓存已变化，请重试删除');
+      throw new Error('会话缓存已变化 请重试删除');
     }
     fs.renameSync(temp, file);
   } finally {
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
   }
   return true;
 }
@@ -11647,7 +13315,7 @@ function deleteSessionFiles(wbHome, id) {
   if (delOne(path.join(wbHome, 'file-history'), id)) removed++;
   // 5) artifact-index/<id>.json
   if (delOne(path.join(wbHome, 'artifact-index'), id + '.json')) removed++;
-  if (removed) log('[sessions-delete] 已删除消息文件 ' + id + '（' + removed + ' 项）');
+  if (removed) log('[sessions-delete] 已删除消息文件 ' + id + ' ' + removed + ' 项');
   return removed;
 }
 
@@ -11774,7 +13442,8 @@ function isAllowedDevtoolsOrigin(origin, upstreamPort) {
 const MAX_READ_BODY_BYTES = 256 * 1024 * 1024;
 const MAX_API_BODY_BYTES = 8 * 1024 * 1024;
 const WALLPAPER_BODY_BYTES = 16 * 1024 * 1024;
-// 按真实路由分别设定上限：会话导入 256MB、主题视频 128MB（与上传处理器同一常量）、
+// 按真实路由分别设定上限：会话导入的旧版 JSON 备份 256MB（新版 .wds 走二进制分片
+// 上传，上限在 session-transfer.js 的 1GB）、主题视频 128MB（与上传处理器同一常量）、
 // 自定义壁纸 16MB（10MB 图片 base64 膨胀的余量），其余 API 一律 8MB。
 // 只按完整路径匹配，避免任意 /api/* 把大上限带进来；不存在的备份路由不再占位。
 const LARGE_BODY_PATHS = new Map([
@@ -11792,13 +13461,22 @@ function invalidJsonBodyError() {
   error.statusCode = 400;
   return error;
 }
-function bodyTooLargeError() {
-  const error = new Error('请求体过大');
+function bodyTooLargeError(req) {
+  const error = new Error(oversizedBodyErrorText(req));
   error.statusCode = 413;
   return error;
 }
+// 旧版 JSON 备份仍走 readBody 的 256MB 上限，超限时要给出可执行的下一步；
+// 新版 .wds 走二进制分片上传，不经过这里。
+function oversizedBodyErrorText(req) {
+  const raw = String((req && req.url) || '');
+  const cut = raw.indexOf('?');
+  const pathname = cut >= 0 ? raw.slice(0, cut) : raw;
+  if (pathname === '/api/sessions/import') return '旧版 JSON 备份不能超过 256MB 请用当前版本重新导出为 .wds 备份';
+  return '请求体过大';
+}
 // 413 必须尽量把 JSON 响应写完再断开：直接 destroy 会让客户端只看到 ECONNRESET，
-// 拿不到「请求体过大」这句可诊断的错误。先写响应，等 finish/close 后再停收流。
+// 拿不到可诊断的错误。先写响应，等 finish/close 后再停收流。
 function rejectOversizedBody(req, res) {
   const response = res || (req && req.__wbsRes);
   const destroy = () => { try { if (req) req.destroy(); } catch (_) {} };
@@ -11818,7 +13496,7 @@ function rejectOversizedBody(req, res) {
     response.once('finish', finish);
     response.once('close', finish);
   }
-  json(response, 413, { ok: false, error: '请求体过大' });
+  json(response, 413, { ok: false, error: oversizedBodyErrorText(req) });
   if (!hasEvents) finish();
 }
 // 上限由 handleApi 按路径写入 req.__wbsBodyLimit；默认 8MB。上限按实际累计字节判断，
@@ -11847,7 +13525,7 @@ function readBody(req) {
       data = '';
       // 立即停止收流：chunked 请求没有 content-length，只能靠累计字节发现超限。
       rejectOversizedBody(req, req.__wbsRes);
-      reject(bodyTooLargeError());
+      reject(bodyTooLargeError(req));
     };
     req.on('data', (c) => {
       if (settled) return;
@@ -12075,7 +13753,7 @@ function setNoDisturbSwitch(name, enabled) {
   applyNoDisturbSwitch(settings, ns, name, enabled);
   ns.state[name] = !!enabled;
   writeWorkbuddySettings(settings);
-  log('[no-disturb] 开关「' + name + '」已' + (enabled ? '开启' : '关闭'));
+  log('[no-disturb] 开关' + name + '已' + (enabled ? '开启' : '关闭'));
   return readNoDisturbState();
 }
 
@@ -12182,7 +13860,7 @@ function setAutoContinue(enabled) {
   if (!settings.wbs[AC_NS].state || typeof settings.wbs[AC_NS].state !== 'object') settings.wbs[AC_NS].state = {};
   settings.wbs[AC_NS].state.enabled = wantOn;
   writeWorkbuddySettings(settings);
-  log('[auto-continue] 会话异常中断已' + (wantOn ? '开启（指令块已写入 app-config.customPrompt）' : '关闭（指令块已移除）'));
+  log('[auto-continue] 会话异常中断已' + (wantOn ? '开启 指令块已写入 app-config.customPrompt' : '关闭 指令块已移除'));
   return readAutoContinueState();
 }
 /** 启动时调用：开关开启但指令块缺失/被外部改写 → 补写最新 v1 块；失败仅记录脱敏错误 */
@@ -12192,7 +13870,7 @@ function refreshAutoContinueIfEnabled() {
     if (!state.enabled) return;
     if (state.promptBlockPresent) return;
     setAutoContinue(true);
-    log('[auto-continue] 启动时已补写自定义指令块（app-config.customPrompt）');
+    log('[auto-continue] 启动时已补写自定义指令块 app-config.customPrompt');
   } catch (e) {
     log('[auto-continue] 启动补写失败: ' + e.message);
   }
@@ -12210,7 +13888,7 @@ async function acDispatchEnter() {
   // composer 不存在时后续输入事件全部空转，必须明确失败。
   const state = r && r.result && r.result.value;
   if (state !== 'ok') throw new Error('no-composer');
-  await cdpSend('Input.insertText', { text: '如果未完成，继续执行；已完成则回复"已完成"' });
+  await cdpSend('Input.insertText', { text: '如果未完成 继续执行 已完成则回复"已完成"' });
   await new Promise((r2) => setTimeout(r2, 260)); // 等待 React/Slate 状态同步（太短会导致 Enter 时内容未落定、首次发送无效）
   await cdpSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
   await cdpSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
@@ -12299,7 +13977,7 @@ function setSessionSwitch(name, enabled) {
   const st = readSessionState();
   st[name] = !!enabled;
   writeSessionState(st);
-  log('[session] 开关「' + name + '」已' + (enabled ? '开启' : '关闭'));
+  log('[session] 开关' + name + '已' + (enabled ? '开启' : '关闭'));
   return readSessionState();
 }
 function addQuickPhrase(text) {
@@ -12334,7 +14012,7 @@ function deleteQuickPhrases(ids) {
 function reorderQuickPhrases(ids) {
   if (!Array.isArray(ids)) throw new Error('快捷短语顺序无效');
   const state = readSessionState();
-  if (ids.length !== state.phrases.length) throw new Error('快捷短语列表已变化，请刷新后重试');
+  if (ids.length !== state.phrases.length) throw new Error('快捷短语列表已变化 请刷新后重试');
   const byId = new Map(state.phrases.map((item) => [String(item.id), item]));
   const seen = new Set();
   const ordered = ids.map((value) => {
@@ -12424,7 +14102,7 @@ async function selectAutomationModelById(model, options) {
   });
   if (response && response.exceptionDetails) {
     const description = response.exceptionDetails.exception && response.exceptionDetails.exception.description || response.exceptionDetails.text || '未知错误';
-    throw new Error('选择会话模型失败：' + String(description).split('\n')[0].slice(0, 240));
+    throw new Error('选择会话模型失败 ' + String(description).split('\n')[0].slice(0, 240));
   }
   if (!response || !response.result || !response.result.value) throw new Error('选择会话模型未返回确认');
   return response.result.value;
@@ -12435,7 +14113,7 @@ async function confirmAutomationModel(model, options) {
     expression: '(' + verifyAutomationModel.toString() + ')(' + JSON.stringify({ model, ...options }) + ')',
     returnByValue: true,
   });
-  if (!response || !response.result || response.result.value !== true) throw new Error('会话模型已变化，停止发送');
+  if (!response || !response.result || response.result.value !== true) throw new Error('会话模型已变化 停止发送');
 }
 
 async function restoreAutomationNewTaskPreference(selection) {
@@ -12465,10 +14143,10 @@ function automationAgentSurfaceExpression(focusComposer) {
         return key?el[key]:null;
       }catch(_){return null}
     }
-    // 新建任务页输入框底部「选择分组」下拉里的工作区候选：DOM 提供坐标与可点性，
-    // React fiber 上 DropdownMenuList.items 提供每项的完整 cwd（tooltip）；顺序用
-    // aria-posinset 对齐，对不上再按 label 兜底。底部「新建分组 / 选择本地文件夹 /
-    // 不使用分组」不是 .cr-workspace-picker-popover__item，不会混进来。
+    // 新建任务页输入框底部选择分组下拉里的工作区候选 DOM 提供坐标与可点性 
+    // React fiber 上 DropdownMenuList.items 提供每项的完整 cwd tooltip 顺序用
+    // aria-posinset 对齐 对不上再按 label 兜底 底部新建分组 选择本地文件夹 /
+    // 不使用分组不是 .cr-workspace-picker-popover__item 不会混进来 
     function pickerItems(){
       var out=[];
       Array.from(document.querySelectorAll('li.cr-workspace-picker-popover__item')).forEach(function(li){
@@ -12500,12 +14178,45 @@ function automationAgentSurfaceExpression(focusComposer) {
       });
       return out;
     }
-    // 新建任务页输入框底部的工作区选择器，即 WorkBuddy 当前绑定的 cwd 显示名。
-    // 显示名可能被宽度截断（加省略号），data-text 一般是未截断的原文，两者都带上。
+    // 旧版 5.13.1 之前 侧栏仍是折叠分组 分组祖先 fiber 上有 props.cwd 分组自带
+    // hover-only新建任务按钮 新版这些字段都不存在 所以这里只作为选择分组下拉
+    // 不可用时的兜底来源 主路径仍然是 pickerTrigger / pickerItems 
+    function fiberPropsCwd(el){
+      try{
+        for(var node=fiberOf(el),depth=0;node&&depth<12;depth++,node=node.return){
+          var props=node.memoizedProps;
+          if(props&&typeof props.cwd==='string'&&props.cwd.trim())return props;
+        }
+      }catch(_){}
+      return null;
+    }
+    function legacyWorkspaces(){
+      var out=[];
+      Array.from(document.querySelectorAll('.collapsible-section')).forEach(function(section){
+        var btn=section.querySelector('button.workspace-new-task-button');
+        if(!btn)return;
+        var props=fiberPropsCwd(section);
+        if(!props)return;
+        var header=section.querySelector('.collapsible-section-header');
+        var btnPoint=centerOf(btn);
+        out.push({
+          cwd:props.cwd,
+          displayName:String(props.displayName||'').trim(),
+          groupKey:String(props.groupKey||''),
+          header:header?centerOf(header):null,
+          button:btnPoint,
+          clickable:visible(btn)&&hitTest(btn,btnPoint)
+        });
+      });
+      return out;
+    }
+    // 新建任务页输入框底部的工作区选择器 即 WorkBuddy 当前绑定的 cwd 显示名 
+    // 显示名可能被宽度截断 加省略号 data-text 一般是未截断的原文 两者都带上 
     var pickerEl=document.querySelector('.cr-workspace-picker');
     var pickerLabel=pickerEl?pickerEl.querySelector('.cr-input-footer-item__label'):null;
     var pickerTrigger=pickerEl&&visible(pickerEl)?centerOf(pickerEl):null;
     var pickerItemsList=pickerItems();
+    var legacyWorkspaceList=legacyWorkspaces();
     var boundWorkspace=null,boundWorkspaceFull=null,boundWorkspaceCwd=null;
     if(pickerEl){
       var labelText=String((pickerLabel&&pickerLabel.textContent)||'').trim();
@@ -12522,10 +14233,10 @@ function automationAgentSurfaceExpression(focusComposer) {
     var ready=!!composer&&(activeNewTask||!!composer.closest('.wb-home-composer'));
     var newTaskReady=!!composer&&activeNewTask;
     var button=null;
-    // 普通项目页也可能有 composer；自动化发送必须以 newTaskReady 为准，不能被 ready 短路。
+    // 普通项目页也可能有 composer 自动化发送必须以 newTaskReady 为准 不能被 ready 短路 
     if(!newTaskReady){
-      // 只认常驻可见入口：侧栏分组里的「新建任务」按钮是 hover-only，页面隐藏/最小化时
-      // 永远不会显形，不再作为候选。
+      // 只认常驻可见入口 侧栏分组里的新建任务按钮是 hover-only 页面隐藏 最小化时
+      // 永远不会显形 不再作为候选 
       var candidates=Array.from(document.querySelectorAll('button.conversation-list-tab-button.conversation-list-tab-button-box,button.conversation-list-tab-button,button[aria-label="新建任务"],button[aria-label="New Task"]'));
       var target=candidates.find(function(el){return visible(el)&&isNewTask(el)});
       if(target){button=centerOf(target)}
@@ -12534,7 +14245,7 @@ function automationAgentSurfaceExpression(focusComposer) {
       composer.focus();
       if(composer.tagName!=='TEXTAREA'){var selection=window.getSelection();var range=document.createRange();range.selectNodeContents(composer);selection.removeAllRanges();selection.addRange(range)}
     }
-    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,pickerTrigger:pickerTrigger,pickerItems:pickerItemsList};
+    return {ready:ready,newTaskReady:newTaskReady,activeNewTask:activeNewTask,hasComposer:!!composer,composerText:composerText(composer),button:button,boundWorkspace:boundWorkspace,boundWorkspaceFull:boundWorkspaceFull,boundWorkspaceCwd:boundWorkspaceCwd,pickerTrigger:pickerTrigger,pickerItems:pickerItemsList,legacyWorkspaces:legacyWorkspaceList};
   })()`;
 }
 
@@ -12612,7 +14323,10 @@ function automationWorkspaceCwdEquals(a, b) {
   if (!left || !right) return false;
   if (left === right) return true;
   const windowsDrive = /^[A-Za-z]:(?:\/|$)/;
-  return windowsDrive.test(left) && windowsDrive.test(right) && left.toLowerCase() === right.toLowerCase();
+  if (windowsDrive.test(left) && windowsDrive.test(right)) return left.toLowerCase() === right.toLowerCase();
+  // Windows UNC 路径（//server/share）同样大小写不敏感。
+  if (left.startsWith('//') && right.startsWith('//')) return left.toLowerCase() === right.toLowerCase();
+  return false;
 }
 
 // 分组选择器候选项（label + tooltip cwd）与目标 cwd / 工作区名的匹配规则。
@@ -12625,6 +14339,17 @@ function automationPickerItemMatches(item, cwd, name) {
   if (wantedCwd && wantedName) return automationWorkspaceCwdEquals(itemCwd, wantedCwd) && itemName === wantedName;
   if (wantedCwd) return automationWorkspaceCwdEquals(itemCwd, wantedCwd);
   return !!wantedName && itemName === wantedName;
+}
+
+// 旧版侧栏兜底用的匹配：cwd 归一化等价、显示名全等；两者都给时必须同时满足。
+function automationLegacyWorkspaceMatches(entry, cwd, name) {
+  if (!entry) return false;
+  const wantedCwd = normalizeAutomationWorkspaceCwd(cwd);
+  const wantedName = String(name || '').trim();
+  if (!wantedCwd && !wantedName) return false;
+  if (wantedCwd && !automationWorkspaceCwdEquals(entry.cwd, wantedCwd)) return false;
+  if (wantedName && String(entry.displayName || '').trim() !== wantedName) return false;
+  return true;
 }
 
 // 工作区显示名可能被侧栏截断（尾随省略号），此时用前缀比对；未被截断的标签必须完全一致，
@@ -12647,6 +14372,44 @@ function automationWorkspaceBoundMatches(surface, expected, expectedCwd = '') {
   if (wantedCwd && boundCwd) return boundCwd === wantedCwd;
   const labels = [surface.boundWorkspace, surface.boundWorkspaceFull];
   return labels.some((label) => automationWorkspaceLabelMatches(label, expected));
+}
+
+// 旧版 WorkBuddy（侧栏仍是折叠分组、fiber 上有 props.cwd）的兜底：主路径的选择分组
+// 下拉不可用时，退回「悬停分组标题 → 点分组自己的新建任务 → 校验绑定」。5.13.x 没有
+// props.cwd，这里会找不到条目并返回 null，由调用方走 deferred（发送后落库复核）。
+async function navigateLegacyWorkspace({ surface, wantCwd, wantName, guard }) {
+  const entries = Array.isArray(surface && surface.legacyWorkspaces) ? surface.legacyWorkspaces : [];
+  if (!entries.length) return null;
+  const entry = entries.find((item) => automationLegacyWorkspaceMatches(item, wantCwd, wantName));
+  if (!entry || !entry.header) {
+    appendRunLog('session:workspace:legacy-miss');
+    return null;
+  }
+  const label = String(entry.displayName || '').trim() || wantName || wantCwd;
+  appendRunLog('session:workspace:legacy-fallback');
+  await cdpMouseMove('automation:workspaceHover', entry.header.x, entry.header.y);
+  const clickDeadline = Date.now() + 5000;
+  while (Date.now() < clickDeadline) {
+    if (guard) await guard();
+    await sleep(150);
+    const fresh = await readAutomationAgentSurface(false).catch(() => null);
+    const freshEntry = fresh && (fresh.legacyWorkspaces || []).find((item) => automationLegacyWorkspaceMatches(item, wantCwd, wantName));
+    if (!freshEntry || !freshEntry.clickable) continue;
+    await cdpMouseClick('automation:workspaceNewTask', freshEntry.button.x, freshEntry.button.y);
+    const bindDeadline = Date.now() + 15000;
+    while (Date.now() < bindDeadline) {
+      if (guard) await guard();
+      await sleep(200);
+      const after = await readAutomationAgentSurface(false).catch(() => null);
+      if (after && after.newTaskReady && automationWorkspaceBoundMatches(after, label)) {
+        return { ok: true, bound: after.boundWorkspace || label, label, cwd: entry.cwd };
+      }
+    }
+    appendRunLog('session:workspace:legacy-bind-timeout');
+    return null;
+  }
+  appendRunLog('session:workspace:legacy-unclickable');
+  return null;
 }
 
 // 把「新建任务」页切到指定工作区（cwd / 工作区名）。
@@ -12685,6 +14448,8 @@ async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
     if (!items.length) {
       if (!surface.pickerTrigger) {
         appendRunLog('session:workspace:picker-unavailable');
+        const legacy = await navigateLegacyWorkspace({ surface, wantCwd, wantName, guard });
+        if (legacy) return legacy;
         return { ok: false, deferred: true, reason: 'picker-unavailable', cwd: wantCwd, name: wantName, label: wantName };
       }
       await cdpMouseClick('automation:openWorkspacePicker', surface.pickerTrigger.x, surface.pickerTrigger.y);
@@ -12697,17 +14462,19 @@ async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
       }
       if (!items.length) {
         appendRunLog('session:workspace:picker-not-open');
+        const legacy = await navigateLegacyWorkspace({ surface, wantCwd, wantName, guard });
+        if (legacy) return legacy;
         return { ok: false, deferred: true, reason: 'picker-not-open', cwd: wantCwd, name: wantName, label: wantName };
       }
     }
     lastLabels = items.map((item) => String(item.label || '').trim()).filter(Boolean).join(', ');
     const matched = items.filter((item) => automationPickerItemMatches(item, wantCwd, wantName));
     if (!matched.length) {
-      throw new Error('未在分组选择器中找到工作区 ' + describe + (lastLabels ? '（可选：' + lastLabels + '）' : ''));
+      throw new Error('未在分组选择器中找到工作区 ' + describe + (lastLabels ? ' 可选 ' + lastLabels : ''));
     }
     if (matched.length > 1) {
       const paths = matched.map((item) => item.cwd || item.label || '').filter(Boolean).join(' ; ');
-      throw new Error('分组选择器中有多个匹配的工作区 ' + describe + '，请改用 cwd 精确指定（' + paths + '）');
+      throw new Error('分组选择器中有多个匹配的工作区 ' + describe + ' 请改用 cwd 精确指定 ' + paths);
     }
     const target = matched[0];
     const expectedLabel = String(target.label || '').trim() || describe;
@@ -12728,9 +14495,9 @@ async function navigateAutomationWorkspace({ cwd, workspace, guard }) {
         return { ok: true, bound: after.boundWorkspace, label: expectedLabel, cwd: targetCwd };
       }
     }
-    throw new Error('已点击分组选择器中的工作区 ' + expectedLabel + '，但新建任务页未绑定到该目录');
+    throw new Error('已点击分组选择器中的工作区 ' + expectedLabel + ' 但新建任务页未绑定到该目录');
   }
-  throw new Error('未能在分组选择器中选择工作区 ' + describe + (lastLabels ? '（可选：' + lastLabels + '）' : ''));
+  throw new Error('未能在分组选择器中选择工作区 ' + describe + (lastLabels ? ' 可选 ' + lastLabels : ''));
 }
 
 // 收起「选择分组」下拉（已选中目标项或选中后弹层未自动关闭时）。
@@ -12753,7 +14520,8 @@ async function verifyAutomationSessionWorkspaceCwd({ conversationId, expectedCwd
   const wanted = normalizeAutomationWorkspaceCwd(expectedCwd);
   if (!id || !wanted) {
     appendRunLog('session:workspace:db-verify-skipped' + (deferredReason ? ':' + String(deferredReason).slice(0, 40) : ''));
-    return { ok: true, skipped: true };
+    // 目标目录未知（例如只给了工作区名且选择器不可用）：无法复核，回执必须标成未校验。
+    return { ok: false, skipped: true };
   }
   const deadline = Date.now() + timeoutMs;
   let lastError = '';
@@ -12764,11 +14532,11 @@ async function verifyAutomationSessionWorkspaceCwd({ conversationId, expectedCwd
       if (rows && rows.length) {
         const actual = String(rows[0].cwd || '').trim();
         if (automationWorkspaceCwdEquals(actual, wanted)) {
-          appendRunLog('session:workspace:db-verify:ok' + (deferredReason ? '（deferred:' + String(deferredReason).slice(0, 40) + '）' : ''));
+          appendRunLog('session:workspace:db-verify:ok' + (deferredReason ? ' deferred:' + String(deferredReason).slice(0, 40) : ''));
           return { ok: true, cwd: actual };
         }
         appendRunLog('session:workspace:db-verify:mismatch');
-        throw new Error('会话已创建，但落库工作目录为 ' + (actual || '(空)') + '，与目标 ' + wanted + ' 不一致');
+        throw new Error('会话已创建 但落库工作目录为 ' + (actual || '(空)') + ' 与目标 ' + wanted + ' 不一致');
       }
     } catch (error) {
       if (String(error && error.message || '').includes('落库工作目录')) throw error;
@@ -12777,7 +14545,9 @@ async function verifyAutomationSessionWorkspaceCwd({ conversationId, expectedCwd
     await sleep(250);
   }
   appendRunLog('session:workspace:db-verify-timeout' + (lastError ? ':' + lastError.slice(0, 80) : ''));
-  return { ok: false, timeout: true, error: lastError };
+  // 复核超时等于「不知道会话落在哪」：不能当成功返回，否则用户会以为任务在目标目录里跑。
+  throw new Error('未能在 ' + Math.round(timeoutMs / 1000) + ' 秒内确认会话落库的工作目录 目标 ' + wanted + ' 请手动核对'
+    + (lastError ? ' ' + lastError.slice(0, 120) : ''));
 }
 
 // 清空 CodeDaddy Agents 输入框：优先走 Slate 的 imperative ref（与发送链路的写入
@@ -12847,13 +14617,13 @@ async function ensureCodeBuddyNewTask(options = {}) {
   }
   if (options.guard) await options.guard();
   if (!surface || !surface.newTaskReady || !surface.hasComposer) throw new Error('未找到 CodeDaddy 的新建任务入口');
-  if (readySince === null) throw new Error('CodeDaddy 新建任务页面未准备完成，拒绝发送到当前会话');
+  if (readySince === null) throw new Error('CodeDaddy 新建任务页面未准备完成 拒绝发送到当前会话');
   // 先保存原草稿再聚焦：聚焦/激进的编辑命令会把未保存文字冲掉。
   const originalDraftText = String(surface.composerText || '');
   if (options.guard) await options.guard();
   surface = await readAutomationAgentSurface(true);
   if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) {
-    throw new Error('页面或草稿已变化，已保留草稿并取消发送');
+    throw new Error('页面或草稿已变化 已保留草稿并取消发送');
   }
   let draftPreserved = false;
   let composerCleared = !originalDraftText;
@@ -12863,14 +14633,14 @@ async function ensureCodeBuddyNewTask(options = {}) {
       draftPreserved = true;
       log('[automation-workspace] CodeDaddy 新建任务草稿已保存到暂存');
     } catch (error) {
-      throw new Error('未能安全保存新建任务草稿，请重试');
+      throw new Error('未能安全保存新建任务草稿 请重试');
     }
     if (options.guard) await options.guard();
     composerCleared = await clearCodeBuddyComposer();
   }
   if (options.guard) await options.guard();
   surface = await readAutomationAgentSurface(false).catch(() => null);
-  if (!surface || !surface.newTaskReady) throw new Error('页面已变化，已取消发送');
+  if (!surface || !surface.newTaskReady) throw new Error('页面已变化 已取消发送');
   return Object.assign({}, surface, { draftPreserved: draftPreserved, composerCleared: composerCleared });
 }
 
@@ -12910,7 +14680,7 @@ async function ensureAutomationNewTask(options = {}) {
     await sleep(200);
   }
   if (options.guard) await options.guard();
-  if (!settled) throw new Error('新建任务页面未准备完成，拒绝发送到当前会话');
+  if (!settled) throw new Error('新建任务页面未准备完成 拒绝发送到当前会话');
   let expectedWorkspaceCwd = '';
   let deferredWorkspace = null;
   if (wantsWorkspace) {
@@ -12934,7 +14704,7 @@ async function ensureAutomationNewTask(options = {}) {
       const expected = workspaceLabel || boundWorkspace || '';
       if (!automationWorkspaceBoundMatches(surface, expected)) {
         const shown = surface && (surface.boundWorkspace || surface.boundWorkspaceFull) || '(无)';
-        throw new Error('新建任务页当前绑定工作区为 ' + shown + '，与目标 ' + expected + ' 不一致，已停止发送');
+        throw new Error('新建任务页当前绑定工作区为 ' + shown + ' 与目标 ' + expected + ' 不一致 已停止发送');
       }
       boundWorkspace = surface.boundWorkspace || surface.boundWorkspaceFull || boundWorkspace;
     }
@@ -12947,10 +14717,10 @@ async function ensureAutomationNewTask(options = {}) {
     returnByValue: true, awaitPromise: true,
   });
   const saved = backup && backup.result && backup.result.value;
-  if (!saved || !saved.saved) throw new Error('未能安全保存新建任务草稿，请重试');
+  if (!saved || !saved.saved) throw new Error('未能安全保存新建任务草稿 请重试');
   if (options.guard) await options.guard();
   surface = await readAutomationAgentSurface(true);
-  if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) throw new Error('页面或草稿已变化，已保留草稿并取消发送');
+  if (!surface || !surface.newTaskReady || surface.composerText !== originalDraftText) throw new Error('页面或草稿已变化 已保留草稿并取消发送');
   // The renderer helper already verified the saved draft. These
   // commands go to the editor directly, avoiding native macOS menu shortcuts.
   if (surface.composerText) {
@@ -12967,7 +14737,7 @@ async function ensureAutomationNewTask(options = {}) {
     } while (Date.now() < clearDeadline);
   }
   if (!surface || surface.composerText) surface = await readAutomationAgentSurface(false);
-  if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空，原草稿已保留在暂存');
+  if (!surface || !surface.newTaskReady || surface.composerText) throw new Error('新建任务输入框尚未清空 原草稿已保留在暂存');
   return boundWorkspace || deferredWorkspace
     ? Object.assign({}, surface, { boundWorkspace, expectedWorkspaceCwd, deferredWorkspace })
     : surface;
@@ -12976,7 +14746,7 @@ async function ensureAutomationNewTask(options = {}) {
 let automationAgentCreating = false;
 async function openNewAutomationAgentTask(prompt, options = {}) {
   if (!cdp.connected) throw new Error('CDP 未连接');
-  if (automationAgentCreating) throw new Error('正在创建 Agent 任务，请稍候');
+  if (automationAgentCreating) throw new Error('正在创建 Agent 任务 请稍候');
   const text = String(prompt || '').trim();
   if (!text || text.length > 50000) throw new Error('Agent 提示词为空或过长');
   automationAgentCreating = true;
@@ -12989,7 +14759,7 @@ async function openNewAutomationAgentTask(prompt, options = {}) {
       const after = await readAutomationAgentSurface(false);
       if (after && (!after.newTaskReady || !after.composerText)) return { sent: true };
     }
-    throw new Error('Agent 提示词未发送，请重试');
+    throw new Error('Agent 提示词未发送 请重试');
   } finally { automationAgentCreating = false; }
 }
 
@@ -12997,8 +14767,12 @@ async function openNewAutomationAgentTask(prompt, options = {}) {
 // 5 分钟兜底 TTL 防止极端情况下事件丢失导致长期使用旧身份。
 const CURRENT_ACCOUNT_CACHE_MS = 5 * 60 * 1000;
 let currentAccountCache = { at: 0, account: null };
+// 登录解析摘要（/api/status 的 auth）另有 2 秒缓存；账号缓存失效时必须一起失效，
+// 否则切号后紧跟着的 /api/status 还会报上一个账号的 uid。
+let resetAuthSummaryCache = () => {};
 function invalidateCurrentAccountCache() {
   currentAccountCache = { at: 0, account: null };
+  resetAuthSummaryCache();
 }
 
 function currentAccount() {
@@ -13079,6 +14853,7 @@ function readDisplayAutomations() {
 // auth 目录（每份登录文件还有 8 个信封字段）。2 秒内的重复请求直接复用。
 let authSummaryCache = { at: 0, value: null };
 const AUTH_SUMMARY_TTL_MS = 2000;
+resetAuthSummaryCache = () => { authSummaryCache = { at: 0, value: null }; };
 function cachedAuthResolutionSummary() {
   if (authSummaryCache.value && Date.now() - authSummaryCache.at < AUTH_SUMMARY_TTL_MS) return authSummaryCache.value;
   authSummaryCache = { at: Date.now(), value: authResolutionSummary() };
@@ -13138,7 +14913,7 @@ function accountContextGuardError(task) {
   if (uid || !task) return null;
   const scope = automationTaskAccountUids(task);
   if (!scope || !scope.length) return null;
-  return '账号未识别，请先登录';
+  return '账号未识别 请先登录';
 }
 
 function automationSyncEnabled() {
@@ -13297,16 +15072,26 @@ function listStashRecords() {
   return { records, nick };
 }
 
-// key 文件名校验：替换非法字符但不截断（key 本身由 safe() 逐段限制长度，可能超过 80 字符）
+// key 文件名校验：只接受与生成规则一致的字符，不做有损替换（否则 a/b 与 a_b 会碰撞到同一文件）。
 function stashFilePath(key) {
-  const fname = String(key || '').replace(/[^A-Za-z0-9_-]/g, '_');
-  if (!fname || fname.length > 220) throw new Error('非法 key: ' + String(key).slice(0, 40));
-  return path.join(stashDir(), fname + '.json');
+  const raw = typeof key === 'string' ? key.trim() : '';
+  if (!raw || raw.length > 220 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+    const error = new Error('非法 key');
+    error.code = 'INVALID_STASH_KEY';
+    error.status = 400;
+    throw error;
+  }
+  return path.join(stashDir(), raw + '.json');
 }
 
 function stashRecordByKey(key) {
   const file = stashFilePath(key);
-  if (!fs.existsSync(file)) throw new Error('暂存记录不存在: ' + key);
+  if (!fs.existsSync(file)) {
+    const error = new Error('暂存记录不存在');
+    error.code = 'STASH_NOT_FOUND';
+    error.status = 404;
+    throw error;
+  }
   return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
@@ -13322,7 +15107,7 @@ async function fetchConvNames() {
         var id = el.getAttribute('data-conversation-id');
         if (!id || map[id]) continue;
         var txt = (el.innerText || el.textContent || '') || '';
-        // 第一行是会话标题，后续行是时间等（如 "11小时前"）
+        // 第一行是会话标题 后续行是时间等 如 "11小时前" 
         var line = (txt.split('\\n')[0] || '').trim().replace(/\s+/g, ' ').slice(0, 60);
         if (!line) continue;
         map[id] = line;
@@ -13488,7 +15273,7 @@ function initBuiltinAssets() {
   try {
     const src = builtinAssetsDir();
     if (!src) {
-      log('[init] 未找到内置资产目录（builtin/），跳过初始化');
+      log('[init] 未找到内置资产目录 builtin/ 跳过初始化');
       return;
     }
     // 1) 内置官方壁纸 → themes/wallpapers/（缺失时补齐、应用升级内容变化时刷新）
@@ -13510,7 +15295,7 @@ function initBuiltinAssets() {
             updated++;
           }
         }
-        if (added || updated) log(`[init] 同步内置壁纸：新增 ${added} 张，更新 ${updated} 张 -> ${WALLPAPERS_DIR}`);
+        if (added || updated) log(`[init] 同步内置壁纸 新增 ${added} 张 更新 ${updated} 张 -> ${WALLPAPERS_DIR}`);
       }
     }
     // 2) WorkDaddy 主题（nebula）→ themes/nebula/（缺失才安装，已有不动）
@@ -13521,7 +15306,7 @@ function initBuiltinAssets() {
       if (!fs.existsSync(themeJson)) {
         fs.mkdirSync(thDst, { recursive: true });
         fs.copyFileSync(path.join(thSrc, 'theme.json'), themeJson);
-        log('[init] 已安装 WorkDaddy 主题（nebula）');
+        log('[init] 已安装 WorkDaddy 主题 nebula');
       }
       const bgSrc = builtinWallpaperSource(src, 'wallpaper-06.webp');
       const bgDst = path.join(thDst, 'background.webp');
@@ -13534,18 +15319,18 @@ function initBuiltinAssets() {
     const maskFile = path.join(DATA_DIR, 'mask.json');
     if (!fs.existsSync(maskFile)) {
       fs.writeFileSync(maskFile, JSON.stringify({ opacity: 0.1 }, null, 2));
-      log('[init] 首次初始化：背景蒙版默认 10% -> mask.json');
+      log('[init] 首次初始化 背景蒙版默认 10% -> mask.json');
     }
     // 4) 背景毛玻璃默认关闭（仅当配置不存在，不覆盖用户设置）
     if (!fs.existsSync(BACKGROUND_BLUR_FILE)) {
       fs.writeFileSync(BACKGROUND_BLUR_FILE, JSON.stringify({ blur: 0 }, null, 2));
-      log('[init] 首次初始化：背景毛玻璃默认 0% -> background-blur.json');
+      log('[init] 首次初始化 背景毛玻璃默认 0% -> background-blur.json');
     }
     // 5) 默认主题 → 浅色主题（仅当 profile 从未设置过主题）
     const curFile = path.join(DATA_DIR, 'current-theme.json');
     if (!fs.existsSync(curFile)) {
       fs.writeFileSync(curFile, JSON.stringify({ id: 'default', at: new Date().toISOString() }, null, 2));
-      log('[init] 首次初始化：默认主题 -> 浅色主题（default）');
+      log('[init] 首次初始化 默认主题 -> 浅色主题 default');
     }
   } catch (e) {
     log('[init] 首次初始化失败: ' + e.message);
@@ -13782,9 +15567,9 @@ function accountSwitchThemeExpression(targetUid) {
     var theme;
     try { theme = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
     if (!theme || typeof theme.resourceKey !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(theme.resourceKey)) return { prepared: false };
-    // 官方跨窗口初始化会把 appearanceTheme 写回当前账号并清掉 pendingSync。
-    // 仅清这个旧的跨窗口缓存，让账号状态与待同步选择成为启动依据；后续手动
-    // 换肤仍会由官方 setPreference 写入新的值，不需要拦截或替换任何函数。
+    // 官方跨窗口初始化会把 appearanceTheme 写回当前账号并清掉 pendingSync 
+    // 仅清这个旧的跨窗口缓存 让账号状态与待同步选择成为启动依据 后续手动
+    // 换肤仍会由官方 setPreference 写入新的值 不需要拦截或替换任何函数 
     if (typeof globalThis.wb?.config?.setPreference === 'function') {
       await globalThis.wb.config.setPreference('appearanceTheme', null);
     }
@@ -13849,8 +15634,8 @@ function nativeAppearanceSyncExpression() {
       try { delete window.__wbsNativeAppearanceSheet; delete window.__wbsNativeAppearanceKey; } catch (_) {}
     }
     function setAttr(el, name, value) {
-      // 同值 setAttribute 也会触发 MutationObserver（WorkBuddy ThemeManager 据此重应用主题），
-      // 幂等写入避免与官方主题机制互相惊动形成无限回写。
+      // 同值 setAttribute 也会触发 MutationObserver WorkBuddy ThemeManager 据此重应用主题 
+      // 幂等写入避免与官方主题机制互相惊动形成无限回写 
       if (el.getAttribute(name) !== value) el.setAttribute(name, value);
     }
     function setMode(mode) {
@@ -13870,9 +15655,9 @@ function nativeAppearanceSyncExpression() {
       var applied = null, cssState = null, native = null;
       try { applied = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied') || 'null'); } catch (_) {}
       try { cssState = JSON.parse(localStorage.getItem('workbuddy.appearance.lastApplied.css') || 'null'); } catch (_) {}
-      // WorkBuddy AI 的原生浅色/深色设置由 ThemeManager 写入 agent-ui-theme；
-      // appearance.lastApplied 只在外观面板/皮肤流程中更新。若优先读取后者，
-      // 关闭 WorkDaddy 接管后官方刚选的浅色/深色会被旧快照每 500ms 改回。
+      // WorkBuddy AI 的原生浅色 深色设置由 ThemeManager 写入 agent-ui-theme 
+      // appearance.lastApplied 只在外观面板 皮肤流程中更新 若优先读取后者 
+      // 关闭 WorkDaddy 接管后官方刚选的浅色 深色会被旧快照每 500ms 改回 
       try { native = JSON.parse(localStorage.getItem('agent-ui-theme') || 'null'); } catch (_) {}
       var resource = String((cssState && cssState.resourceKey) || (applied && applied.resourceKey) || '');
       var css = String((cssState && cssState.css) || '');
@@ -13900,8 +15685,8 @@ function nativeAppearanceSyncExpression() {
     }
     sync();
     try {
-      // 释放接管后可能仍有旧版/并发应用泄漏的 250ms 外观守护在跑；bump token
-      // 让它们下一次 fire 时自杀，避免用陈旧 wantedMode 与原生外观无限拉扯。
+      // 释放接管后可能仍有旧版 并发应用泄漏的 250ms 外观守护在跑 bump token
+      // 让它们下一次 fire 时自杀 避免用陈旧 wantedMode 与原生外观无限拉扯 
       window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1;
       if (window.__wbsNativeAppearanceSync) clearInterval(window.__wbsNativeAppearanceSync);
       window.__wbsNativeAppearanceSync = setInterval(sync, 500);
@@ -14343,7 +16128,7 @@ async function handleThemeVideoUpload(req, res, url) {
   const meta = themeMetaFile(url.searchParams.get('id'));
   if (!meta) return json(res, 400, { ok: false, error: '缺少主题 id' });
   if (['default', 'dark', 'light', 'system'].includes(meta.id)) {
-    return json(res, 400, { ok: false, error: '官方浅色/深色主题不支持壁纸，请先切到毛玻璃主题' });
+    return json(res, 400, { ok: false, error: '官方浅色 深色主题不支持壁纸 请先切到毛玻璃主题' });
   }
   const existing = getTheme(meta.id);
   if (!existing || !existing.colors) return json(res, 400, { ok: false, error: '主题不存在: ' + meta.id });
@@ -14419,7 +16204,7 @@ async function applyThemeByCdp(id, options = {}) {
   // WorkBuddy 的毛玻璃预置会先用 nativeOnly 切官方深色打底，这条内部调用不能被当成
   // 「非原生宿主请求原生切换」拒绝，否则点毛玻璃会直接报错。
   if (nativeOnly && !options.videoPreflight && PROFILE.capabilities.nativeComposer === false) throw new Error(`${PROFILE.name} 不支持原生主题切换`);
-  if (nativeOnly && id !== 'default' && id !== 'dark' && id !== 'system') throw new Error(`${PROFILE.name} 仅支持跟随系统、浅色和深色主题`);
+  if (nativeOnly && id !== 'default' && id !== 'dark' && id !== 'system') throw new Error(`${PROFILE.name} 仅支持跟随系统 浅色和深色主题`);
   if (options.release && readSessionState().themeTakeoverEnabled !== false) return { applied: false, takeover: true };
   if (options.automatic && !nativeOnly && readSessionState().themeTakeoverEnabled === false) return { applied: false, takeover: false };
   if (!options.automatic && (!options.nativeOnly || PROFILE.capabilities.nativeComposer) && !options.release) {
@@ -14459,7 +16244,7 @@ async function applyThemeByCdp(id, options = {}) {
       returnByValue: true, timeout: 2000,
     });
     if (applyGeneration !== themeApplyGeneration || readSessionState().themeTakeoverEnabled === false) return { applied: false, cancelled: true };
-    if (!settled || settled.exceptionDetails || !settled.result || !settled.result.value || !settled.result.value.ready) throw new Error('官方深色主题尚未就绪，请重试毛玻璃主题');
+    if (!settled || settled.exceptionDetails || !settled.result || !settled.result.value || !settled.result.value.ready) throw new Error('官方深色主题尚未就绪 请重试毛玻璃主题');
   }
   let _accUid = null;
   try { const _a = currentAccount(); _accUid = _a ? (_a.rawUid || _a.uid) : null; } catch (_) {}
@@ -14489,7 +16274,7 @@ async function applyThemeByCdp(id, options = {}) {
         const stat = fs.statSync(videoPath);
         themeVideo = { path: videoPath, name: String(theme.video), size: stat.size, mtime: stat.mtimeMs };
       } else {
-        log('[theme] 视频壁纸文件缺失，回落到图片背景: ' + theme.video);
+        log('[theme] 视频壁纸文件缺失 回落到图片背景: ' + theme.video);
       }
     } catch (_) {}
   }
@@ -14581,10 +16366,10 @@ async function applyThemeByCdp(id, options = {}) {
   }
   const expr = `(function(){
     if (window.__wbsWallpaperRuntime) window.__wbsWallpaperRuntime.dispose();
-    // 主题里没有视频就顺手摘掉视频层：daemon 重启后 lastVideoKey 是空的，
-    // 靠这一步兜住"页面里还挂着上一版视频"的情况，不必依赖 daemon 的内存状态。
-    // nebula 的官方深色预置（videoPreflight）不能摘：紧跟着就会重新挂载，
-    // 提前摘掉会让几十 MB 的视频重下一遍。
+    // 主题里没有视频就顺手摘掉视频层 daemon 重启后 lastVideoKey 是空的 
+    // 靠这一步兜住"页面里还挂着上一版视频"的情况 不必依赖 daemon 的内存状态 
+    // nebula 的官方深色预置 videoPreflight 不能摘 紧跟着就会重新挂载 
+    // 提前摘掉会让几十 MB 的视频重下一遍 
     ${themeVideo || options.videoPreflight ? '' : 'if (window.__wbsVideoRuntime) window.__wbsVideoRuntime.dispose();'}
     var h = document.documentElement, b = document.body;
     if (!h || !b) return { pending: true };
@@ -14596,9 +16381,9 @@ async function applyThemeByCdp(id, options = {}) {
     } catch (_) {}
     if (window.__wbsThemeGuard) window.__wbsThemeGuard.disconnect();
     delete window.__wbsThemeGuard;
-    // 清理上一次应用遗留的 250ms 外观守护：历史上这里只覆盖 window 上的句柄，
-    // 并发/重复应用会泄漏旧 interval（10s 自停读的是共享 window 句柄，只有最后一个能被清），
-    // 泄漏的守护用陈旧 wantedMode 持续回写 DOM/localStorage，是关闭接管后主题无限来回切换的根因。
+    // 清理上一次应用遗留的 250ms 外观守护 历史上这里只覆盖 window 上的句柄 
+    // 并发 重复应用会泄漏旧 interval 10s 自停读的是共享 window 句柄 只有最后一个能被清 
+    // 泄漏的守护用陈旧 wantedMode 持续回写 DOM/localStorage 是关闭接管后主题无限来回切换的根因 
     try { if (window.__wbsThemeAppearanceGuard) clearInterval(window.__wbsThemeAppearanceGuard); } catch (_) {}
     try { if (window.__wbsThemeAppearanceGuardStop) clearTimeout(window.__wbsThemeAppearanceGuardStop); } catch (_) {}
     try {
@@ -14606,18 +16391,18 @@ async function applyThemeByCdp(id, options = {}) {
       window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1;
     } catch (_) {}
     var WBS_UID = ${JSON.stringify(uid || null)};
-    // WorkDaddy 自定义主题已应用标记：theme-patches 里部分规则用 html[data-wbs-theme] 限定
-    // 只在 WorkDaddy 内置自定义主题下生效（官方默认主题不激活）。
+    // WorkDaddy 自定义主题已应用标记 theme-patches 里部分规则用 html[data-wbs-theme] 限定
+    // 只在 WorkDaddy 内置自定义主题下生效 官方默认主题不激活 
     try { h.setAttribute('data-wbs-theme', ${id === 'default' || id === 'dark' ? "'0'" : "'1'"}); } catch (e) {}
     try { h.setAttribute('data-wbs-theme-id', ${JSON.stringify(id)}); } catch (e) {}
-    // 联动 WorkBuddy 原生主题（源码 theme.ts ThemeManager + legacy-appearance-mode-storage）：
-    // 1) 写 localStorage 'agent-ui-theme'（ThemeManager.saveTheme 同款结构），reload/重启后 WorkBuddy 自己恢复该主题；
-    // 2) 写 'workbuddy.appearance.lastApplied'（getInitialTheme 优先读它，避免残留旧外观覆盖我们的配置）；
-    // 3) 同步 'workbuddy.appearance.mode::*'（顶部「浅色/深色」开关存储，账号维度）与
-    //    'workbuddy.appearance.state::*'（外观面板 currentTheme），否则启动时 AppearanceMenuItem/useAppearance
-    //    会按账号原偏好（如 dark）恢复并覆盖我们的设置 —— 这是面板切主题被"弹回"的根因；
-    // 4) 设置 body[data-vscode-theme-kind]，触发 ThemeManager 的 MutationObserver（syncThemeClassesFromAttribute），
-    //    让 WorkBuddy 内部 useTheme hook / 组件 theme prop 实时跟随，等价调用原生 setTheme()。
+    // 联动 WorkBuddy 原生主题 源码 theme.ts ThemeManager + legacy-appearance-mode-storage 
+    // 1) 写 localStorage 'agent-ui-theme' ThemeManager.saveTheme 同款结构 reload/重启后 WorkBuddy 自己恢复该主题 
+    // 2) 写 'workbuddy.appearance.lastApplied' getInitialTheme 优先读它 避免残留旧外观覆盖我们的配置 
+    // 3) 同步 'workbuddy.appearance.mode::*' 顶部浅色 深色开关存储 账号维度 与
+    //    'workbuddy.appearance.state::*' 外观面板 currentTheme 否则启动时 AppearanceMenuItem/useAppearance
+    //    会按账号原偏好 如 dark 恢复并覆盖我们的设置 —— 这是面板切主题被"弹回"的根因 
+    // 4) 设置 body[data-vscode-theme-kind] 触发 ThemeManager 的 MutationObserver syncThemeClassesFromAttribute 
+    //    让 WorkBuddy 内部 useTheme hook / 组件 theme prop 实时跟随 等价调用原生 setTheme() 
     function wbsBuiltinAppearance(mode) {
       return {
         kind: 'theme',
@@ -14655,8 +16440,8 @@ async function applyThemeByCdp(id, options = {}) {
       } catch (_) {}
     }
     function wbsClearNativeCustomCss() {
-      // ThemeManager 遇到 data-skin 会直接跳过主题同步；即使皮肤 CSS 已清空，
-      // 也必须先解除这个标记，再发出 theme-kind 通知，才能更新官方组件状态。
+      // ThemeManager 遇到 data-skin 会直接跳过主题同步 即使皮肤 CSS 已清空 
+      // 也必须先解除这个标记 再发出 theme-kind 通知 才能更新官方组件状态 
       var skinId = h.getAttribute('data-skin');
       h.removeAttribute('data-skin');
       try {
@@ -14685,8 +16470,8 @@ async function applyThemeByCdp(id, options = {}) {
           );
           if (text !== css && !looksLikeCustomSkin) kept.push(sheet);
           else if (typeof sheet.replaceSync === 'function') {
-            // 官方 SkinManager 持有这张 sheet；保留挂载，避免后续官方换肤写入
-            // 一张已被我们移除的 sheet，表现为“怎么切都没有效果”。
+            // 官方 SkinManager 持有这张 sheet 保留挂载 避免后续官方换肤写入
+            // 一张已被我们移除的 sheet 表现为怎么切都没有效果 
             sheet.replaceSync(''); kept.push(sheet);
           }
         }
@@ -14697,7 +16482,7 @@ async function applyThemeByCdp(id, options = {}) {
       var state = {};
       try { state = JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (_) {}
       state.currentTheme = mode;
-      // 切换账号前留下的官方待同步状态必须保留到云端初始化完成。
+      // 切换账号前留下的官方待同步状态必须保留到云端初始化完成 
       if (state.pendingSync && state.pendingSync.theme) state.pendingSync.theme = mode;
       localStorage.setItem(key, JSON.stringify(state));
     }
@@ -14718,7 +16503,7 @@ async function applyThemeByCdp(id, options = {}) {
             try { localStorage.setItem(k, JSON.stringify(builtin)); accountLastAppliedFound = true; } catch (e4) {}
           }
         }
-        // 当前账号兜底键（个人版默认 accountType=personal、eid=personal），保证新账号也跟随
+        // 当前账号兜底键 个人版默认 accountType=personal eid=personal 保证新账号也跟随
         if (WBS_UID) {
           localStorage.setItem('workbuddy.appearance.mode::personal::personal::' + WBS_UID, mode);
           try { wbsWriteAppearanceState('workbuddy.appearance.state::personal::' + WBS_UID, mode); } catch (e5) {}
@@ -14729,7 +16514,7 @@ async function applyThemeByCdp(id, options = {}) {
       } catch (e7) {}
     }
     function wbsPrepareNativeAppearance(mode) {
-      // 先清理官方特殊皮肤，再切换官方底色；毛玻璃直接用深色打底。
+      // 先清理官方特殊皮肤 再切换官方底色 毛玻璃直接用深色打底 
       wbsSnapshotNativeAppearance();
       wbsClearNativeCustomCss();
       wbsSyncNativeTheme(mode);
@@ -14749,7 +16534,7 @@ async function applyThemeByCdp(id, options = {}) {
       b.setAttribute('data-vscode-theme-name', name);
       h.setAttribute('data-theme', mode);
     }
-    // wbsSyncNativeThemeIdempotent：250ms 守护/keeper 的周期调用路径，属性同值时不写。
+    // wbsSyncNativeThemeIdempotent 250ms 守护/keeper 的周期调用路径 属性同值时不写 
     function wbsSyncNativeThemeQuiet(mode) {
       var isLight = mode === 'light';
       var kind = isLight ? 'vscode-light' : 'vscode-dark';
@@ -14763,7 +16548,7 @@ async function applyThemeByCdp(id, options = {}) {
     if (${takeoverEnabled || options.release || nativeOnly ? 'true' : 'false'}) wbsPrepareNativeAppearance(${JSON.stringify(id === 'nebula' || nativeOnly ? 'dark' : 'light')});
     if (${options.release || nativeOnly ? 'true' : 'false'}) {
       wbsClearNativeCustomCss();
-        // 清掉特殊皮肤缓存；外观快照留给 releaseThemeByCdp 立即恢复。
+        // 清掉特殊皮肤缓存 外观快照留给 releaseThemeByCdp 立即恢复 
         try {
           localStorage.removeItem('workbuddy.appearance.lastApplied.css');
         } catch (_) {}
@@ -14771,25 +16556,25 @@ async function applyThemeByCdp(id, options = {}) {
     var s = document.getElementById('wbs-theme-style');
     if (${id === 'default' || id === 'dark' ? 'true' : 'false'}) {
       if (s) s.remove();
-      // 原生浅色/深色只同步官方外观，不注入 WorkDaddy 色板和壁纸。
+      // 原生浅色 深色只同步官方外观 不注入 WorkDaddy 色板和壁纸 
       h.classList.toggle('cb-dark', ${isDark ? 'true' : 'false'});
       b.classList.toggle('vscode-dark', ${isDark ? 'true' : 'false'});
       wbsSyncNativeTheme(${JSON.stringify(isDark ? 'dark' : 'light')});
     } else {
       if (${isDark ? 'true' : 'false'}) {
-        // 深色主题：切官方深色模式（局部硬编码变量随之变深）
+        // 深色主题 切官方深色模式 局部硬编码变量随之变深 
         h.setAttribute('data-theme', 'dark');
         h.classList.add('cb-dark');
         b.setAttribute('data-vscode-theme-name', 'IDE Night');
         b.classList.add('vscode-dark');
         wbsSyncNativeTheme('dark');
       } else {
-        // 浅色主题：保持官方浅色主题名（选择器 body[data-vscode-theme-name] 需匹配）
+        // 浅色主题 保持官方浅色主题名 选择器 body[data-vscode-theme-name] 需匹配 
         h.removeAttribute('data-theme'); h.classList.remove('cb-dark');
         b.setAttribute('data-vscode-theme-name', 'IDE Light'); b.classList.remove('vscode-dark');
         wbsSyncNativeTheme('light');
       }
-      // 注入自定义色板（body 层覆盖，同优先级后插入胜出）+ 变量别名层（官方漏定义 token 重定向）
+      // 注入自定义色板 body 层覆盖 同优先级后插入胜出 + 变量别名层 官方漏定义 token 重定向 
       var css = 'body[data-vscode-theme-name]{' + ${JSON.stringify(allCssStr)} + '}' +
         ${JSON.stringify(localCssStr)} +
         ${JSON.stringify(themeVarsCss(isDark, id))} +
@@ -14799,8 +16584,8 @@ async function applyThemeByCdp(id, options = {}) {
       if (st.textContent !== css) st.textContent = css;
       if (!s) (document.head || document.documentElement).appendChild(st);
     }
-    // 账号外观在 React 加载后可能再次写入深浅色；只守住已选主题的根属性，
-    // 不扫描会话 DOM。手动切主题时上方会断开旧 observer，避免多份守护互相争抢。
+    // 账号外观在 React 加载后可能再次写入深浅色 只守住已选主题的根属性 
+    // 不扫描会话 DOM 手动切主题时上方会断开旧 observer 避免多份守护互相争抢 
     var wantedMode = ${JSON.stringify(id === 'default' || !isDark ? 'light' : 'dark')};
     var wantedDark = wantedMode === 'dark';
     var wantedKind = wantedDark ? 'vscode-dark' : 'vscode-light';
@@ -14875,8 +16660,8 @@ async function applyThemeByCdp(id, options = {}) {
         keepSelectedTheme();
       }
       wbsHoldNativeAppearance();
-      // token + 闭包句柄双保险：任何并发/重复应用都不会泄漏旧 interval；
-      // 万一泄漏（如被新版 token 顶替），旧 interval 下一次 fire 即自杀。
+      // token + 闭包句柄双保险 任何并发 重复应用都不会泄漏旧 interval 
+      // 万一泄漏 如被新版 token 顶替 旧 interval 下一次 fire 即自杀 
       var wbsGuardToken = (window.__wbsThemeAppearanceGuardToken = (window.__wbsThemeAppearanceGuardToken || 0) + 1);
       var wbsGuardInterval = setInterval(function () {
         if (window.__wbsThemeAppearanceGuardToken !== wbsGuardToken) { try { clearInterval(wbsGuardInterval); } catch (_) {} return; }
@@ -15023,7 +16808,7 @@ async function clearComposerByCdp() {
  * 3) 找到发送按钮（操作栏最右圆形可点击元素，与 inject.js findSendButton 相同算法）并真实鼠标点击
  */
 async function sendStashToComposer(record) {
-  if (!cdp.connected) throw new Error('CDP 未连接，无法发送');
+  if (!cdp.connected) throw new Error('CDP 未连接 无法发送');
   // A successful click may destroy the old renderer realm before CDP can
   // return its result. Retry/ignore this only after the send click (or while
   // confirming that click), where retrying the action could duplicate a message.
@@ -15035,7 +16820,7 @@ async function sendStashToComposer(record) {
   const idle = await waitAiIdle(60000, record.isCancelled ? 100 : 500, record.isCancelled);
   if (record.guard) await record.guard();
   const guardedSend = async (method, params) => { if (record.guard) await record.guard(); return cdpSend(method, params); };
-  if (!idle) throw new Error('对话持续回复中（等待 60 秒仍未空闲），已取消发送，请稍后再试');
+  if (!idle) throw new Error('对话持续回复中 等待 60 秒仍未空闲 已取消发送 请稍后再试');
   const content = record.content || {};
   const allItems = (content.items || []).filter((it) => it && typeof it === 'object');
   const imageItems = allItems.filter((it) => it.type === 'image' && (it.imageBase64 || (typeof it.data === 'string' && it.data)));
@@ -15141,7 +16926,7 @@ async function sendStashToComposer(record) {
   const clr = await guardedSend('Runtime.evaluate', { expression: clearExpr, returnByValue: true });
   const clrV = clr.result && clr.result.value;
   if (!clrV || !clrV.ok) throw new Error((clrV && clrV.error) || '无法聚焦输入框');
-  if (record.requireEmpty && clrV.hasContent) throw new Error('会话输入框非空，未覆盖草稿、未发送');
+  if (record.requireEmpty && clrV.hasContent) throw new Error('会话输入框非空 未覆盖草稿 未发送');
   // CodeBuddy's Slate editor must be changed through its imperative ref. CDP
   // Input events can update the rendered DOM while leaving the Slate model
   // empty, which greys out Send and makes Backspace appear ineffective.
@@ -15298,8 +17083,8 @@ async function sendStashToComposer(record) {
 
   const sendExpr = `(function(){
     try {
-      // WorkBuddy 新版输入框有稳定的官方发送按钮；优先使用它，避免把增强/语音
-      // 等同样是圆形的 toolbar 控件误判为发送。
+      // WorkBuddy 新版输入框有稳定的官方发送按钮 优先使用它 避免把增强 语音
+      // 等同样是圆形的 toolbar 控件误判为发送 
       var sendLabel = '\\u53d1\\u9001';
       function visible(button) {
         var r = button.getBoundingClientRect(), s = getComputedStyle(button);
@@ -15314,12 +17099,12 @@ async function sendStashToComposer(record) {
         var nativeStyle = getComputedStyle(nativeSend);
         if (nativeSend.disabled || nativeSend.getAttribute('aria-disabled') === 'true' ||
             /(?:^|\\s)_disabled_/.test(nativeSend.className) || nativeStyle.pointerEvents === 'none') {
-          return { ok: false, retryable: true, error: '发送按钮禁用（输入内容未被识别）' };
+          return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
         }
         nativeSend.scrollIntoView({ block: 'center', inline: 'center' });
         var nativeRect = nativeSend.getBoundingClientRect();
-        // Agents 页面的发送控件要求真实指针事件（click() 只更新内部状态）；
-        // 其余 CodeBuddy 原生按钮继续走 onClick。
+        // Agents 页面的发送控件要求真实指针事件 click() 只更新内部状态 
+        // 其余 CodeBuddy 原生按钮继续走 onClick 
         var selector = nativeSend.closest && nativeSend.closest('[data-cb-composer-main]')
           ? 'codebuddy-agents-send-button'
           : 'codebuddy-official-send-button';
@@ -15342,7 +17127,7 @@ async function sendStashToComposer(record) {
         if (or.width >= 16 && or.height >= 16 && or.bottom > 0 && os.display !== 'none' && os.visibility !== 'hidden') {
           // A disabled official button is still the correct target. Account/model
           // startup may enable it later; never fall through to another control.
-          if (od || os.pointerEvents === 'none') return { ok: false, retryable: true, error: '发送按钮禁用（输入内容未被识别）' };
+          if (od || os.pointerEvents === 'none') return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
           official.scrollIntoView({ block: 'center', inline: 'center' });
           or = official.getBoundingClientRect();
           return { ok: true, x: or.x + or.width / 2, y: or.y + or.height / 2, selector: 'official-send-button' };
@@ -15385,7 +17170,7 @@ async function sendStashToComposer(record) {
       if (!matches.length) return { ok: false, error: '未找到发送按钮' };
       var btn = matches[matches.length - 1];
       var dis = btn.disabled === true || (btn.hasAttribute && btn.hasAttribute('disabled'));
-      if (dis) return { ok: false, retryable: true, error: '发送按钮禁用（输入内容未被识别）' };
+      if (dis) return { ok: false, retryable: true, error: '发送按钮禁用 输入内容未被识别 ' };
       btn.scrollIntoView({ block: 'center', inline: 'center' });
       var b = btn.getBoundingClientRect();
       return { ok: true, x: b.x + b.width / 2, y: b.y + b.height / 2 };
@@ -15402,7 +17187,7 @@ async function sendStashToComposer(record) {
     if (!sv || sv.ok || !sv.retryable || Date.now() >= sendDeadline) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(200, sendDeadline - Date.now())));
   }
-  if (Date.now() >= sendDeadline) throw new Error('等待发送按钮可点击超时（5 秒），未发送');
+  if (Date.now() >= sendDeadline) throw new Error('等待发送按钮可点击超时 5 秒 未发送');
   if (!sv || !sv.ok) throw new Error((sv && sv.error) || '未找到发送按钮');
   if (record.guard) await record.guard();
   if (record.beforeSubmit) await record.beforeSubmit();
@@ -15418,7 +17203,7 @@ async function sendStashToComposer(record) {
       if (button.disabled || button.getAttribute('aria-disabled') === 'true' ||
           /(?:^|\\s)_disabled_/.test(button.className) || style.pointerEvents === 'none' ||
           style.display === 'none' || style.visibility === 'hidden' || !rect.width || !rect.height) {
-        return { ok: false, error: 'CodeBuddy 发送按钮不可用，未发送' };
+        return { ok: false, error: 'CodeBuddy 发送按钮不可用 未发送' };
       }
       button.click();
       return { ok: true };
@@ -15464,7 +17249,7 @@ async function sendStashToComposer(record) {
     }
   }
   if (!submitState || !submitState.ok || submitState.hasContent) {
-    throw new Error('输入框仍有内容，未确认发送；不会自动重发');
+    throw new Error('输入框仍有内容 未确认发送 不会自动重发');
   }
   const result = { sent: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };
   log('[quick-phrase-diagnostics] composer:finish ' + JSON.stringify({ ok: true, result: { sent: result.sent, textLen: result.textLen, itemCount: result.itemCount } }));
@@ -15629,7 +17414,7 @@ async function resolveEnterpriseId(uid, accessToken) {
     const o = await r.json();
     const list = o && o.data && Array.isArray(o.data.accounts) ? o.data.accounts : [];
     const enterpriseId = list[0] && list[0].enterpriseId ? String(list[0].enterpriseId).trim() : '';
-    if (enterpriseId) log(`[credits] 从 /console/accounts 补到企业 ID ${enterpriseId.slice(0, 8)}…`);
+    if (enterpriseId) log(`[credits] 从 /console/accounts 补到企业 ID ${enterpriseId.slice(0, 8)}`);
     return enterpriseId;
   } catch (e) {
     log(`[credits] 补拉企业 ID 失败: ${e.message}`);
@@ -15652,7 +17437,7 @@ async function robustFetchResource(accessToken, body, label) {
       const r = await fetchResource(accessToken, body, label);
       // 偶发返回空 Accounts（count=0）也会把该组余额算成 0，同样再多试一次（bound 在 3 次内）
       if (r.count === 0 && attempt < 3) {
-        log(`[credits] ${label} 返回空结果，第 ${attempt} 次重试`);
+        log(`[credits] ${label} 返回空结果 第 ${attempt} 次重试`);
         await retryDelay(300 * attempt);
         continue;
       }
@@ -15662,7 +17447,7 @@ async function robustFetchResource(accessToken, body, label) {
       // 401 = token 已失效：不重试，直接向上带 expired 标记
       if (e && e.expired) throw e;
       if (attempt < 3) {
-        log(`[credits] ${label} 失败(第 ${attempt} 次): ${e.message}，重试`);
+        log(`[credits] ${label} 失败(第 ${attempt} 次): ${e.message} 重试`);
         await retryDelay(300 * attempt);
       }
     }
@@ -15685,7 +17470,7 @@ async function fetchCredits(accessToken, account) {
     const resolvedId = enterpriseId ||
       (typeof info.uid === 'string' && info.uid ? await resolveEnterpriseId(info.uid, accessToken) : '');
     if (!resolvedId) {
-      log('[credits] 企业账号缺少 enterpriseId，无法查询企业配额');
+      log('[credits] 企业账号缺少 enterpriseId 无法查询企业配额');
       return {
         credits: null, count: 0, totalDosage: 0,
         meterCredits: null, packageCredits: 0,
@@ -15735,28 +17520,1026 @@ async function fetchCredits(accessToken, account) {
   };
 }
 
-async function refreshCreditRotationAccounts(currentUid, currentResult) {
-  if (!currentResult || !Array.isArray(currentResult.segments) || currentResult.meterError || currentResult.packageError) {
-    throw new Error('当前账号积分段不可用');
+/* ================= 模型额度与计费进度 ================= */
+// 官方模型选择器只对免费额度行下发百分比，其余模型按积分计费。同一份官方数据
+// 分散在两个接口：模型目录给出免费额度行（productFeaturesConfig.ModelRateLimitCap.lines）
+// 与每个模型的积分倍率（credits），rate-limit/progress 只给「已用百分比 + 重置秒」。
+// WorkBuddy 的模型目录没有 freeQuota 字段，守护进程用当前账号的 token 代查一次，
+// 把「免费额度 + 全部模型倍率 + 本地今日消耗 + 限流状态」拼成一张表；面板只认这
+// 一种数据结构，不按产品分支，也不替官方编百分比。
+const MODEL_QUOTA_CATALOG_TTL_MS = 10 * 60 * 1000;
+const MODEL_QUOTA_PROGRESS_TTL_MS = 30 * 1000;
+const MODEL_QUOTA_RETRY_TTL_MS = 60 * 1000;
+const MODEL_QUOTA_PROGRESS_PATH = '/v2/chat/rate-limit/progress';
+const MODEL_QUOTA_PROGRESS_BATCH_SIZE = 20;
+// 低于等于这个剩余百分比按「快用完」显示，与官方扩展的 LOW_PERCENT 一致。
+const MODEL_QUOTA_LOW_PERCENT = 20;
+const MODEL_QUOTA_TIMEOUT_MS = 8000;
+// 模型目录按账号缓存：个人版与企业版拿到的额度行和倍率不同，不能跨账号复用。
+let modelQuotaCatalogCache = { at: 0, retryAt: 0, key: '', lines: [], models: [] };
+let modelQuotaCatalogPending = null;
+const modelQuotaProgressCache = new Map();
+const modelQuotaProgressPending = new Map();
+
+function modelQuotaHeaders(token, json) {
+  const headers = {
+    accept: 'application/json',
+    authorization: `Bearer ${token}`,
+    'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36',
+  };
+  if (json) headers['content-type'] = 'application/json';
+  return headers;
+}
+
+/** 模型目录里的免费额度行：只保留有 freeId 的条目，缺字段不猜。 */
+function normalizeModelQuotaLines(payload) {
+  const config = payload && typeof payload === 'object' ? payload.productFeaturesConfig : null;
+  const cap = config && (config.ModelRateLimitCap || config.modelRateLimitCap);
+  const source = cap && Array.isArray(cap.lines) ? cap.lines : [];
+  const lines = [];
+  for (const item of source) {
+    if (!item || typeof item !== 'object') continue;
+    const freeId = String(item.freeId || '').trim();
+    if (!freeId) continue;
+    lines.push({
+      freeId,
+      paidId: String(item.paidId || '').trim(),
+      displayName: String(item.displayName || '').trim(),
+    });
   }
-  const accounts = listAccounts(DATA_DIR);
-  if (!accounts.some((account) => String(account.uid) === currentUid)) throw new Error('当前账号不在备份列表中');
-  const refreshed = [];
-  for (let index = 0; index < accounts.length; index += 3) {
-    const batch = accounts.slice(index, index + 3);
-    const results = await Promise.all(batch.map(async (account) => {
-      const uid = String(account.uid);
-      if (uid === currentUid) return { uid, nickname: account.nickname || '', creditSegments: currentResult.segments };
-      const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
-      const token = wdCompatAuthToken(raw && raw.auth);
-      if (!token) throw new Error('账号凭证不可用');
-      const result = await fetchCredits(token, raw.account || {});
-      if (!Array.isArray(result.segments) || result.meterError || result.packageError) throw new Error('积分段不可用');
-      return { uid, nickname: account.nickname || '', creditSegments: result.segments };
-    }));
-    refreshed.push(...results);
+  return lines;
+}
+
+/** 模型目录里的积分倍率文案是 x0.69 credits / x0.00，只取数字，缺字段不给默认值。 */
+function modelQuotaCreditRate(value) {
+  const text = String(value === undefined || value === null ? '' : value).trim();
+  const match = /^x\s*([0-9]+(?:\.[0-9]+)?)/i.exec(text);
+  if (!match) return null;
+  const rate = Number(match[1]);
+  return Number.isFinite(rate) && rate >= 0 ? Math.round(rate * 100) / 100 : null;
+}
+
+/** 模型说明只当纯文本展示：去掉链接整段（含「去使用」这类链接文字）、标签与裸链接。 */
+function modelInfoCleanText(value) {
+  let text = String(value === undefined || value === null ? '' : value);
+  if (!text) return '';
+  // 普通链接整段移除，链接标签（去使用/立即使用等）不能留在说明里。
+  text = text.replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, ' ');
+  // Markdown 链接与裸链接同样不进界面；动作类链接文字整段删掉。
+  text = text.replace(/\[([^\]]*)\]\([^)]*\)/g, (match, label) => (/去使用|立即使用|查看详情|了解更多|use now|try now/i.test(label) ? ' ' : label));
+  text = text.replace(/https?:\/\/[^\s<>"']+/gi, ' ');
+  text = text.replace(/<br\s*\/?>/gi, '\n').replace(/<\/(?:p|div|li)>/gi, '\n').replace(/<[^>]*>/g, '');
+  text = text.replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'");
+  // 官方动作文案「去使用」是链接标签，不是说明正文。
+  text = text.replace(/去使用/g, ' ');
+  return text.split(/\r?\n/).map((line) => line.replace(/[ \t\u3000]+/g, ' ').trim()).filter(Boolean).join('\n');
+}
+
+function modelPromotionActive(promo, now) {
+  if (!promo || typeof promo !== 'object' || promo.enabled === false) return false;
+  const schedule = promo.schedule && typeof promo.schedule === 'object' ? promo.schedule : null;
+  if (!schedule) return true;
+  const from = schedule.validFrom ? Date.parse(schedule.validFrom) : NaN;
+  const until = schedule.validUntil ? Date.parse(schedule.validUntil) : NaN;
+  if (Number.isFinite(from) && now < from) return false;
+  if (Number.isFinite(until) && now >= until) return false;
+  return true;
+}
+
+function modelPromotionTexts(promo) {
+  const hover = promo && typeof promo.hover === 'string' ? { text: promo.hover }
+    : (promo && promo.hover && typeof promo.hover === 'object' ? promo.hover : {});
+  const pick = (...values) => {
+    for (const value of values) {
+      const text = modelInfoCleanText(value);
+      if (text) return text;
+    }
+    return '';
+  };
+  return {
+    zh: pick(hover.textZh, hover.text, hover.descriptionZh, promo && promo.textZh, promo && promo.descriptionZh),
+    en: pick(hover.textEn, hover.text, hover.descriptionEn, promo && promo.textEn, promo && promo.descriptionEn),
+  };
+}
+
+/** 官方活动悬浮说明按模型归组：过期/停用的活动不算，动作链接只留在官方界面。 */
+function modelPromotionTextsByModel(payload, now = Date.now()) {
+  const list = payload && Array.isArray(payload.modelPromotions) ? payload.modelPromotions : [];
+  const byModel = new Map();
+  const keyOf = (value) => String(value || '').trim().toLowerCase();
+  const add = (mapKey, texts) => {
+    if (!mapKey) return;
+    const bucket = byModel.get(mapKey) || [];
+    const exists = bucket.some((item) => item.zh === texts.zh && item.en === texts.en);
+    if (!exists) bucket.push(texts);
+    byModel.set(mapKey, bucket);
+  };
+  for (const promo of list) {
+    if (!modelPromotionActive(promo, now)) continue;
+    const texts = modelPromotionTexts(promo);
+    if (!texts.zh && !texts.en) continue;
+    const ids = [];
+    if (Array.isArray(promo.modelIds)) for (const id of promo.modelIds) ids.push(id);
+    if (Array.isArray(promo.models)) for (const id of promo.models) ids.push(id);
+    if (promo.modelId) ids.push(promo.modelId);
+    for (const id of ids) {
+      const raw = keyOf(id);
+      add(raw, texts);
+      add(raw.replace(/[^a-z0-9]+/g, ''), texts);
+    }
   }
-  return refreshed;
+  return byModel;
+}
+
+/** 官方模型目录 tags 里的活动徽标（badge:限时免费:#FF0000）：按标签去重保留色值。 */
+function normalizeModelQuotaBadges(tags) {
+  const source = Array.isArray(tags) ? tags : [];
+  const badges = [];
+  for (const raw of source) {
+    const text = String(raw || '').trim();
+    const match = /^badge:([^:]+)(?::(.+))?$/.exec(text);
+    if (!match) continue;
+    const label = modelInfoCleanText(match[1]);
+    if (!label) continue;
+    if (badges.some((item) => item.label === label)) continue;
+    badges.push({ label, color: String(match[2] || '').trim() });
+  }
+  return badges;
+}
+
+/** 模型目录里的全部模型：id、显示名、积分倍率、别名、活动徽标与官方悬浮说明；缺 id 的条目无法归属，直接丢弃。 */
+function normalizeModelQuotaModels(payload, now = Date.now()) {
+  const list = payload && Array.isArray(payload.models) ? payload.models : [];
+  const promotions = modelPromotionTextsByModel(payload, now);
+  const models = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || '').trim();
+    if (!id) continue;
+    const aliases = (Array.isArray(item.aliases) ? item.aliases : [])
+      .map((alias) => String(alias || '').trim()).filter(Boolean).slice(0, 8);
+    const keys = [id].concat(aliases).map((value) => String(value || '').trim().toLowerCase());
+    const modelPromotions = [];
+    const seenPromo = new Set();
+    for (const key of keys) {
+      for (const texts of (promotions.get(key) || []).concat(promotions.get(key.replace(/[^a-z0-9]+/g, '')) || [])) {
+        const sig = texts.zh + '|' + texts.en;
+        if (seenPromo.has(sig)) continue;
+        seenPromo.add(sig);
+        modelPromotions.push(texts);
+      }
+    }
+    models.push({
+      id,
+      name: String(item.name || item.id || '').trim() || id,
+      creditRate: modelQuotaCreditRate(item.credits),
+      aliases,
+      badges: normalizeModelQuotaBadges(item.tags),
+      descriptionZh: modelInfoCleanText(item.descriptionZh || item.description_zh || ''),
+      descriptionEn: modelInfoCleanText(item.descriptionEn || item.description_en || ''),
+      promotions: modelPromotions,
+    });
+  }
+  return models;
+}
+
+/** 账单与模型目录对同一个模型的写法可能差在连字符，归一后只比字母数字。 */
+function modelQuotaMatchKey(value) {
+  return String(value === undefined || value === null ? '' : value).toLowerCase().replace(/[^a-z0-9]+/g, '');
+}
+
+// 额度估算跨账号共享：任意账号撞到限额算出的最新估值，其他账号没有自己估值时
+// 都可以直接参考；不再比对套餐名，账号自身额度始终优先。
+// 官方错误码：6004 是「今日用量已达上限」，也就是模型这一轮额度用完；6000 只是
+// 「请求太频繁」，属于短时限流，不能拿它反推额度。渲染端把两者都上报，额度只认 6004。
+const MODEL_QUOTA_EXHAUST_REASON = 6004;
+const MODEL_QUOTA_ESTIMATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MODEL_QUOTA_PERIOD_MS = 24 * 60 * 60 * 1000;
+// token 额度口径版本 2：只计非缓存命中的输入 + 输出 + 缓存写入。
+// 输入字段包含缓存命中部分，缓存读取按折扣计费（甚至免费），直接累加会比实际计费
+// 虚高几十倍（60 积分显示 71.6M token）。旧行版本号 < 2 时按原窗口重算覆盖。
+const MODEL_QUOTA_TOKEN_METRIC = 2;
+
+/** 6004 事件所在窗口的积分总和就是这轮额度；窗口起点按官方解封时刻倒推一天。 */
+function modelQuotaEstimateWindow(observedAt, resetAt) {
+  const observed = Number(observedAt);
+  const reset = Number(resetAt);
+  if (!Number.isSafeInteger(observed) || observed <= 0) return null;
+  const start = Number.isSafeInteger(reset) && reset > observed
+    ? reset - MODEL_QUOTA_ESTIMATE_WINDOW_MS
+    : observed - MODEL_QUOTA_ESTIMATE_WINDOW_MS;
+  return { start, end: observed };
+}
+
+/** 额度按 24 小时一轮：resetAt 是这次限额解除的时刻，往后每 24 小时刷新一次。 */
+function modelQuotaEstimatePeriod(resetAt, now) {
+  const anchor = Number(resetAt);
+  const at = Number(now);
+  if (!Number.isSafeInteger(anchor) || anchor <= 0 || !Number.isSafeInteger(at) || at <= 0) return null;
+  if (at < anchor) return { start: anchor - MODEL_QUOTA_PERIOD_MS, end: anchor, waiting: true };
+  const cycles = Math.floor((at - anchor) / MODEL_QUOTA_PERIOD_MS);
+  const start = anchor + cycles * MODEL_QUOTA_PERIOD_MS;
+  return { start, end: start + MODEL_QUOTA_PERIOD_MS, waiting: false };
+}
+
+function modelQuotaEstimatePercent(quota, used) {
+  const total = Number(quota);
+  const spent = Number(used);
+  if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(spent)) return null;
+  const remain = Math.max(0, total - Math.max(0, spent));
+  return Math.max(0, Math.min(100, Math.floor(remain / total * 100)));
+}
+
+/** 一个模型在账单里可能出现的全部写法：目录 id 与别名都算同一个模型。 */
+function modelQuotaKeysFor(catalogModels, name) {
+  const key = modelQuotaMatchKey(name);
+  if (!key) return [];
+  const model = (catalogModels || []).find((item) => item && item.id && (
+    modelQuotaMatchKey(item.id) === key ||
+    (item.aliases || []).some((alias) => modelQuotaMatchKey(alias) === key)
+  ));
+  const keys = model
+    ? [modelQuotaMatchKey(model.id)].concat((model.aliases || []).map(modelQuotaMatchKey))
+    : [key];
+  if (keys.indexOf(key) === -1) keys.push(key);
+  return keys.filter(Boolean);
+}
+
+/** 归一模型名后把指定 key 集合的积分求和，别名账单合并到同一个模型。 */
+function modelQuotaSumKeys(totals, keys) {
+  let used = 0;
+  for (const name of Object.keys(totals || {})) {
+    if (keys.indexOf(modelQuotaMatchKey(name)) === -1) continue;
+    used += Number(totals[name].used) || 0;
+  }
+  return Math.round(used * 100) / 100;
+}
+
+/**
+ * 单条 6004 限额记录的额度反推并落库。撞到上限那一刻就调用，不必等切过去打开额度
+ * 面板；展示侧读回同一份估值，其他账号也能共享到。catalog 缺省时用模型 id 的归一
+ * key，账单按别名记账的少量漏算会在拿到目录后按同一窗口重算抬高。
+ * 数据不足或写入失败返回 null，绝不影响限流记录本身。
+ */
+async function saveModelQuotaEstimateForLimit({ uid, modelId, observedAt, resetAt, catalog, now = Date.now(), totalsFor, tokenTotalsFor, stored }) {
+  const key = modelQuotaMatchKey(modelId);
+  if (!uid || !key) return null;
+  const window = modelQuotaEstimateWindow(observedAt, resetAt);
+  if (!window) return null;
+  if (stored) {
+    const prev = stored.get(key);
+    if (prev && Number(prev.windowEnd) > window.end) return null;
+  }
+  const keys = catalog ? modelQuotaKeysFor(catalog.models, modelId) : [key];
+  if (keys.indexOf(key) === -1) keys.push(key);
+  const totals = totalsFor
+    ? await totalsFor(window)
+    : await CREDIT_USAGE_STORE.listModelCreditTotals(uid, window.start, window.end).catch(() => ({}));
+  const quota = modelQuotaSumKeys(totals, keys);
+  // 免费模型（如 Hy4 flash 免费额度）的账单 credit 记 0，但撞到 6004 说明它确实有
+  // 额度上限。这里照常落一行估值：积分记 0、token 按同一窗口反推，悬浮浮层据此显示
+  // 「剩余约 0 积分 + token 估算」，不再因为积分为 0 把整行吞掉导致浮层不出现。
+  // 等模型转为计费后，账单迟到修订会在同一窗口把 quotaCredit 抬高（见调用方的重算）。
+  // 窗口无效在 modelQuotaEstimateWindow 已挡掉，这里不再以 quota<=0 提前返回。
+  // token 额度与积分额度同一窗口一起反推：积分来自账单，token 来自本地 token 记录
+  // （含子智能体）。官方接口只给积分不给 token，所以只能本地统计后在落库时固化下来，
+  // 展示层直接按剩余比例换算，不再依赖当日 token/积分比值。
+  let tokenTotals = {};
+  if (tokenTotalsFor) {
+    tokenTotals = await tokenTotalsFor(window).catch(() => ({}));
+  } else if (typeof modelQuotaWindowTokenTotals === 'function') {
+    tokenTotals = await modelQuotaWindowTokenTotals(uid, window);
+  }
+  const quotaTokens = modelQuotaSumKeys(tokenTotals || {}, keys);
+  const estimate = {
+    modelId: String(modelId),
+    quotaCredit: quota,
+    quotaTokens,
+    windowStart: window.start,
+    windowEnd: window.end,
+    resetAt: Number(resetAt) > 0 ? Number(resetAt) : 0,
+    updatedAt: now,
+  };
+  // 免费模型也可能遇到积分与 token 都反推不出数据的 0/0 情况：存储层会拒绝
+  // 估算额度无效，这种估值既不能落库也不能当作本轮有效估值下发。
+  if (!(Number(estimate.quotaCredit) > 0 || Number(estimate.quotaTokens) > 0)) {
+    log(`[quota] 跳过无效额度估值: model=${estimate.modelId} quota=${estimate.quotaCredit} tokens=${estimate.quotaTokens}`);
+    return null;
+  }
+  try {
+    await CREDIT_USAGE_STORE.saveModelQuotaEstimate({
+      uid,
+      modelId: estimate.modelId,
+      quotaCredit: estimate.quotaCredit,
+      quotaTokens: estimate.quotaTokens,
+      tokensMetric: MODEL_QUOTA_TOKEN_METRIC,
+      windowStart: estimate.windowStart,
+      windowEnd: estimate.windowEnd,
+      resetAt: estimate.resetAt || null,
+      updatedAt: now,
+    });
+  } catch (error) {
+    log(`[quota] 保存额度估值失败: model=${estimate.modelId} ${String(error && error.message || error).slice(0, 160)}`);
+    return null;
+  }
+  log(`[quota] 反推额度: model=${estimate.modelId} quota=${estimate.quotaCredit} tokens=${estimate.quotaTokens} reset=${estimate.resetAt}`);
+  return estimate;
+}
+
+/** 进度接口的百分比是「已用」，换算成面板使用的「剩余」百分比；reset_at 是秒。 */
+function normalizeModelQuotaRecord(record) {
+  if (!record || typeof record !== 'object') return null;
+  const model = String(record.model || '').trim();
+  if (!model) return null;
+  const percent = Number(record.percent);
+  if (!Number.isFinite(percent) || percent < 0) return null;
+  const usedPercent = Math.min(100, Math.max(0, Math.floor(percent)));
+  const remainPercent = 100 - usedPercent;
+  const rawReset = record.reset_at === undefined ? record.resetAt : record.reset_at;
+  const resetSeconds = Number(rawReset);
+  const shared = Array.isArray(record.shared_models) ? record.shared_models
+    : Array.isArray(record.sharedModels) ? record.sharedModels : [];
+  return {
+    models: [model, ...shared.map((value) => String(value || '').trim()).filter(Boolean)],
+    remainPercent,
+    resetAt: Number.isFinite(resetSeconds) && resetSeconds > 0 ? Math.round(resetSeconds * 1000) : 0,
+    status: usedPercent >= 100 ? 'exhausted' : (remainPercent <= MODEL_QUOTA_LOW_PERCENT ? 'low' : 'normal'),
+  };
+}
+
+function pickModelQuotaRecord(records, freeId) {
+  const key = String(freeId || '').toLowerCase();
+  if (!key) return null;
+  for (const record of records || []) {
+    for (const name of record.models || []) {
+      if (String(name || '').toLowerCase() === key) return record;
+    }
+  }
+  return null;
+}
+
+async function fetchModelQuotaCatalog(token) {
+  const res = await fetch(`${PROFILE.apiHost}/v2/enterprises/personal/models`, {
+    headers: modelQuotaHeaders(token, false),
+    signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`模型目录接口 HTTP ${res.status}`);
+  const payload = await res.json();
+  if (!payload || (payload.code !== undefined && payload.code !== 0)) {
+    throw new Error((payload && payload.msg) || '模型目录接口返回异常');
+  }
+  const data = payload.data || payload;
+  return { lines: normalizeModelQuotaLines(data), models: normalizeModelQuotaModels(data) };
+}
+
+async function loadModelQuotaCatalog(uid, token) {
+  const now = Date.now();
+  const cache = modelQuotaCatalogCache;
+  const keep = { lines: cache.key === uid ? cache.lines || [] : [], models: cache.key === uid ? cache.models || [] : [] };
+  if (cache.key === uid && cache.at && now - cache.at < MODEL_QUOTA_CATALOG_TTL_MS) return { lines: cache.lines || [], models: cache.models || [] };
+  if (cache.key === uid && cache.retryAt && now < cache.retryAt) return keep;
+  if (modelQuotaCatalogPending && modelQuotaCatalogPending.key === uid) return modelQuotaCatalogPending.task.catch(() => keep);
+  const task = fetchModelQuotaCatalog(token).then((catalog) => {
+    modelQuotaCatalogCache = { at: Date.now(), retryAt: 0, key: uid, lines: catalog.lines, models: catalog.models };
+    return catalog;
+  }).catch((error) => {
+    log(`[quota] 模型目录读取失败: ${error.message}`);
+    modelQuotaCatalogCache = {
+      at: cache.key === uid ? cache.at : 0,
+      retryAt: Date.now() + MODEL_QUOTA_RETRY_TTL_MS,
+      key: uid,
+      lines: keep.lines,
+      models: keep.models,
+    };
+    throw error;
+  }).finally(() => {
+    if (modelQuotaCatalogPending && modelQuotaCatalogPending.key === uid) modelQuotaCatalogPending = null;
+  });
+  modelQuotaCatalogPending = { key: uid, task };
+  return task;
+}
+
+async function fetchModelQuotaProgress(token, freeIds) {
+  const records = [];
+  for (let i = 0; i < freeIds.length; i += MODEL_QUOTA_PROGRESS_BATCH_SIZE) {
+    const batch = freeIds.slice(i, i + MODEL_QUOTA_PROGRESS_BATCH_SIZE);
+    const res = await fetch(`${PROFILE.apiHost}${MODEL_QUOTA_PROGRESS_PATH}`, {
+      method: 'POST',
+      headers: modelQuotaHeaders(token, true),
+      body: JSON.stringify({ models: batch }),
+      signal: AbortSignal.timeout(MODEL_QUOTA_TIMEOUT_MS),
+    });
+    if (!res.ok) throw new Error(`额度进度接口 HTTP ${res.status}`);
+    const payload = await res.json();
+    if (!payload || (payload.code !== undefined && payload.code !== 0)) {
+      throw new Error((payload && payload.msg) || '额度进度接口返回异常');
+    }
+    const list = payload.data && Array.isArray(payload.data.models) ? payload.data.models : [];
+    for (const item of list) {
+      const normalized = normalizeModelQuotaRecord(item);
+      if (normalized) records.push(normalized);
+    }
+  }
+  return records;
+}
+
+async function loadModelQuotaProgress(uid, token, freeIds) {
+  const now = Date.now();
+  const cached = modelQuotaProgressCache.get(uid);
+  if (cached && cached.at && now - cached.at < MODEL_QUOTA_PROGRESS_TTL_MS) return cached.records;
+  if (cached && cached.retryAt && now < cached.retryAt) return cached.records;
+  const pending = modelQuotaProgressPending.get(uid);
+  if (pending) return pending.catch(() => []);
+  const task = fetchModelQuotaProgress(token, freeIds).then((records) => {
+    modelQuotaProgressCache.set(uid, { at: Date.now(), retryAt: 0, records });
+    return records;
+  }).catch((error) => {
+    log(`[quota] 额度进度读取失败: ${error.message}`);
+    modelQuotaProgressCache.set(uid, {
+      at: (cached && cached.at) || 0,
+      retryAt: Date.now() + MODEL_QUOTA_RETRY_TTL_MS,
+      records: (cached && cached.records) || [],
+    });
+    throw error;
+  }).finally(() => { modelQuotaProgressPending.delete(uid); });
+  modelQuotaProgressPending.set(uid, task);
+  return task;
+}
+
+/**
+ * 当前账号可展示的额度表。免费行有官方剩余百分比与重置时间，其余模型只有积分倍率。
+ * 三种值按官方百分比、本账号反推额度、同套餐借用额度依次兜底：官方在就用官方，
+ * 官方失效（进度接口没给有效百分比）时免费行也用本账号反推值接管；反推额度来自
+ * 命中 6004 用量上限前 24 小时的积分消耗，按 24 小时一轮推算剩余，悬浮条再换算
+ * 成 token。借用只在自身没有估值时补位，周期锚点始终用本账号自己的解封时间或
+ * 滚动 24 小时。今日消耗与反推窗口都来自本地账单库，按归一模型名对齐，对不上不给数。
+ */
+// 模型额度悬浮条的 token/积分换算比：用账号当日该模型的实际累加，而不是当前会话记账。
+// 会话记账只有开着的那一段对话，新建对话为空、缓存命中率一变比值就乱跳；账号当日
+// 累加与积分账单同一账号同一自然日，稳定且新建对话也有值。只读缓存扫描，取不到就
+// 返回空表，展示层据此退回只给积分，绝不编换算率。
+const MODEL_QUOTA_DAY_TOKENS_TTL_MS = 30 * 1000;
+let modelQuotaDayTokensCache = { at: 0, uid: '', day: '', byKey: new Map(), pending: null };
+async function modelQuotaDayTokenTotals(uid, day) {
+  const now = Date.now();
+  const cacheKey = String(uid) + '|' + String(day);
+  if (modelQuotaDayTokensCache.uid === uid && modelQuotaDayTokensCache.day === day &&
+      now - modelQuotaDayTokensCache.at < MODEL_QUOTA_DAY_TOKENS_TTL_MS) {
+    return modelQuotaDayTokensCache.byKey;
+  }
+  const pending = modelQuotaDayTokensCache.pending;
+  if (pending && pending.key === cacheKey) return pending.task;
+  const task = (async () => {
+    const byKey = new Map();
+    try {
+      const accounts = listAccounts(DATA_DIR);
+      const historyOptions = codeBuddyFiles ? codeBuddyFiles.tokenOptions({
+        excludeOwners: codeBuddyForeignOwnerIds(),
+      }) : null;
+      const owners = historyOptions ? Promise.resolve(historyOptions.sessionAccounts)
+        : sqliteQuery('SELECT id, user_id FROM sessions WHERE deleted_at IS NULL;')
+          .then((rows) => Object.fromEntries(rows.map((row) => [String(row.id || ''), String(row.user_id || '')]).filter((item) => item[0] && item[1])));
+      const [sessionAccounts, ownerPeriods, requestOwners] = await Promise.all([
+        owners, tokenOwnerPeriods(), tokenRequestOwners(),
+      ]);
+      const stats = await scanTokenStatsCached(PROFILE.dataRoot, {
+        ...(historyOptions || {}),
+        ...(codeBuddyFiles ? { cacheFile: path.join(DATA_DIR, 'token-stats-cache.json') } : {}),
+        days: 1,
+        account: uid,
+        accountOptions: accounts,
+        sessionAccounts,
+        ownerPeriods,
+        requestOwners,
+        lineageOwners: tokenLineageOwners(),
+      });
+      for (const item of (stats && stats.models) || []) {
+        const key = modelQuotaMatchKey(item && item.model);
+        if (!key) continue;
+        byKey.set(key, (byKey.get(key) || 0) + (Number(item.total) || 0));
+      }
+    } catch (error) {
+      log('[quota] 当日 token 累加读取失败: ' + String(error && error.message || error).slice(0, 160));
+    }
+    // 只有仍属于本次 key 时才写回缓存，避免并发换账号/换天时把旧结果盖到新账号上。
+    const current = modelQuotaDayTokensCache;
+    if (current.pending && current.pending.key === cacheKey) {
+      modelQuotaDayTokensCache = { at: Date.now(), uid, day, byKey, pending: null };
+    }
+    return byKey;
+  })();
+  modelQuotaDayTokensCache = { ...modelQuotaDayTokensCache, pending: { key: cacheKey, task } };
+  task.then(() => {
+    if (modelQuotaDayTokensCache.pending && modelQuotaDayTokensCache.pending.task === task) {
+      modelQuotaDayTokensCache = { ...modelQuotaDayTokensCache, pending: null };
+    }
+  }, () => {
+    if (modelQuotaDayTokensCache.pending && modelQuotaDayTokensCache.pending.task === task) {
+      modelQuotaDayTokensCache = { ...modelQuotaDayTokensCache, pending: null };
+    }
+  });
+  return task;
+}
+
+// 额度口径的 token 消耗：输入字段含缓存命中部分，缓存读取按折扣计费（甚至不计费），
+// 直接算 input+output 会虚高几十倍；只把未命中缓存的输入、输出与缓存写入计入额度。
+function modelQuotaBillableTokens(item) {
+  if (!item) return 0;
+  const input = Math.max(0, Number(item.input) || 0);
+  const cached = Math.min(input, Math.max(0, Number(item.cacheRead) || 0));
+  const output = Math.max(0, Number(item.output) || 0);
+  const cacheWrite = Math.max(0, Number(item.cacheWrite) || 0);
+  return Math.max(0, input - cached) + output + cacheWrite;
+}
+
+// 任意 24 小时窗口的 token 消耗：额度反推把积分与 token 同一窗口一起记，
+// 子智能体的记录也计入，归属仍按会话/请求归属表解析。
+async function modelQuotaWindowTokenTotals(uid, window) {
+  const result = {};
+  if (typeof scanTokenWindow !== 'function') return result;
+  try {
+    const accounts = listAccounts(DATA_DIR);
+    const historyOptions = codeBuddyFiles ? codeBuddyFiles.tokenOptions({
+      excludeOwners: codeBuddyForeignOwnerIds(),
+    }) : null;
+    const owners = historyOptions ? Promise.resolve(historyOptions.sessionAccounts)
+      : sqliteQuery('SELECT id, user_id FROM sessions WHERE deleted_at IS NULL;')
+        .then((rows) => Object.fromEntries(rows.map((row) => [String(row.id || ''), String(row.user_id || '')]).filter((item) => item[0] && item[1])));
+    const [sessionAccounts, ownerPeriods, requestOwners] = await Promise.all([
+      owners, tokenOwnerPeriods(), tokenRequestOwners(),
+    ]);
+    const stats = await scanTokenWindow(PROFILE.dataRoot, {
+      ...(historyOptions || {}),
+      account: uid,
+      from: window.start,
+      to: window.end,
+      accountOptions: accounts,
+      sessionAccounts,
+      ownerPeriods,
+      requestOwners,
+      lineageOwners: tokenLineageOwners(),
+    });
+    for (const item of (stats && stats.models) || []) {
+      const key = modelQuotaMatchKey(item && item.model);
+      if (!key) continue;
+      const prev = result[key] || { used: 0, count: 0 };
+      prev.used += modelQuotaBillableTokens(item);
+      prev.count += Number(item.calls) || 0;
+      result[key] = prev;
+    }
+  } catch (error) {
+    log('[quota] 周期 token 累加读取失败: ' + String(error && error.message || error).slice(0, 160));
+  }
+  return result;
+}
+
+// 本账号该模型当前的 24 小时周期锚点：生产端只持久化一次、只允许前移——
+// 首次启用或借用额度时如果直接拿 now 当起点，会把账号今天已经消耗的积分
+// 全部漏掉（用了 100 多积分仍显示满额）。发现当前 24 小时里有更早的有效
+// 消耗就把锚点前移覆盖那段用量；之后固定按 24 小时一轮，不再滚动后移。
+async function modelQuotaCycleAnchor(uid, keys, existingAnchor, now) {
+  const prev = Number(existingAnchor);
+  let anchor = Number.isSafeInteger(prev) && prev > 0 ? prev : 0;
+  if (!CREDIT_USAGE_STORE.listModelCreditSamples) return anchor || now;
+  let earliest = 0;
+  try {
+    const samples = await CREDIT_USAGE_STORE.listModelCreditSamples(uid, now - MODEL_QUOTA_PERIOD_MS, now + 1);
+    for (const row of samples || []) {
+      if (!row || keys.indexOf(modelQuotaMatchKey(row.model)) === -1) continue;
+      const at = Number(row.requestTime);
+      if (Number.isSafeInteger(at) && at > 0 && (!earliest || at < earliest)) earliest = at;
+    }
+  } catch (_) {}
+  if (!anchor) return earliest || now;
+  if (earliest > 0 && earliest < anchor) return earliest;
+  return anchor;
+}
+
+// 旧版本只落了积分额度（quota_tokens 列补出来时为 0）：按同一反推窗口补算
+// 一次 token 额度并写成同一行，之后共享给其他账号时也能展示剩余 token。
+// 扫描失败或窗口内暂时没有 token 记录时按冷却时间重试，不能永久放弃。
+const modelQuotaTokenBackfills = new Map();
+const MODEL_QUOTA_TOKEN_BACKFILL_RETRY_MS = 5 * 60 * 1000;
+async function backfillModelQuotaTokens(estimate, keys, now, tokenTotalsFor) {
+  if (!estimate) return estimate;
+  const ownerUid = String(estimate.uid || '');
+  const start = Number(estimate.windowStart);
+  const end = Number(estimate.windowEnd);
+  if (!ownerUid || !(start > 0) || !(end > start)) return estimate;
+  if (Number(estimate.quotaTokens) > 0 && Number(estimate.tokensMetric) === MODEL_QUOTA_TOKEN_METRIC) return estimate;
+  const id = ownerUid + '|' + estimate.modelId + '|' + start + '|' + end;
+  const attemptedAt = Number(modelQuotaTokenBackfills.get(id)) || 0;
+  if (attemptedAt > 0 && now - attemptedAt < MODEL_QUOTA_TOKEN_BACKFILL_RETRY_MS) return estimate;
+  modelQuotaTokenBackfills.set(id, now);
+  try {
+    const tokenTotals = tokenTotalsFor
+      ? await tokenTotalsFor(ownerUid, { start, end })
+      : await modelQuotaWindowTokenTotals(ownerUid, { start, end });
+    const quotaTokens = modelQuotaSumKeys(tokenTotals || {}, keys);
+    if (!(quotaTokens > 0)) return estimate;
+    estimate.quotaTokens = quotaTokens;
+    estimate.tokensMetric = MODEL_QUOTA_TOKEN_METRIC;
+    try {
+      await CREDIT_USAGE_STORE.saveModelQuotaEstimate({
+        uid: ownerUid,
+        modelId: estimate.modelId,
+        quotaCredit: estimate.quotaCredit,
+        quotaTokens,
+        tokensMetric: MODEL_QUOTA_TOKEN_METRIC,
+        windowStart: start,
+        windowEnd: end,
+        resetAt: Number(estimate.resetAt) > 0 ? Number(estimate.resetAt) : null,
+        updatedAt: now,
+      });
+      modelQuotaTokenBackfills.delete(id);
+    } catch (error) {
+      log('[quota] 回写 token 额度失败: ' + String(error && error.message || error).slice(0, 160));
+    }
+  } catch (_) {}
+  return estimate;
+}
+
+// 账单积分会晚到修订：官方先给一笔暂估，结算后会调高同一 requestId 的 credit。
+// 增量同步若停在锚点请求上，旧请求的修订永远补不进来，反推出的额度和已用积分都偏小。
+// 按账号节流重拉最近两天的完整账单并按 requestId upsert，修订值实时覆盖本地账单。
+const accountBillingRefreshAt = new Map();
+const accountBillingRefreshPending = new Map();
+const ACCOUNT_BILLING_REFRESH_MS = 15 * 1000;
+async function refreshAccountBilling(uid, options = {}) {
+  const accountUid = String(uid || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(accountUid)) return false;
+  if (typeof fetchUsageSinceAnchor !== 'function') return false;
+  const now = Date.now();
+  const last = Number(accountBillingRefreshAt.get(accountUid)) || 0;
+  if (now - last < ACCOUNT_BILLING_REFRESH_MS) return false;
+  const pending = accountBillingRefreshPending.get(accountUid);
+  if (pending) return pending.catch(() => false);
+  let token = String(options.token || '').trim();
+  if (!token) {
+    try {
+      const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(accountUid), 'utf8')));
+      token = wdCompatAuthToken(raw && raw.auth);
+    } catch (_) { token = ''; }
+  }
+  if (!token) return false;
+  const fromMs = Number(options.from) > 0 ? Math.min(Number(options.from), now) : now - 2 * MODEL_QUOTA_PERIOD_MS;
+  const startTime = new Date(fromMs);
+  startTime.setHours(0, 0, 0, 0);
+  const endTime = new Date(now);
+  accountBillingRefreshAt.set(accountUid, now);
+  const task = (async () => {
+    const result = await fetchUsageSinceAnchor({
+      accessToken: token,
+      apiHost: PROFILE.apiHost || 'https://www.workbuddy.cn',
+      startTime,
+      endTime,
+    });
+    if (CREDIT_USAGE_STORE.saveCreditRecords) {
+      await CREDIT_USAGE_STORE.saveCreditRecords(accountUid, result.records || []);
+    }
+    return true;
+  })().finally(() => {
+    if (accountBillingRefreshPending.get(accountUid) === task) accountBillingRefreshPending.delete(accountUid);
+  });
+  accountBillingRefreshPending.set(accountUid, task);
+  return task;
+}
+
+async function resolveModelQuotaForCurrentAccount() {
+  const account = currentAccount();
+  const uid = String((account && account.uid) || '');
+  if (!uid) return { uid: '', models: [], account: null, error: '没有可用账号' };
+  let token = '';
+  try {
+    const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(accountBackupFile(uid), 'utf8'))); // [wd-compat]
+    token = wdCompatAuthToken(raw && raw.auth);
+  } catch (_) {
+    return { uid, models: [], account: null, error: '账号凭据不可读' };
+  }
+  if (!token) return { uid, models: [], account: null, error: '账号凭据不可用' };
+  const now = Date.now();
+  // 先同步当前账号最近账单：官方积分会晚到修订，本地账单不刷新会把已用积分算小、
+  // 反推总额也算小，出现「用了 200 分还剩 60 分」。
+  if (typeof syncCurrentCreditUsage === 'function') {
+    try { await syncCurrentCreditUsage(uid, token); } catch (_) {}
+  } else if (typeof refreshAccountBilling === 'function') {
+    try { await refreshAccountBilling(uid, { from: now - 2 * MODEL_QUOTA_PERIOD_MS, token }); } catch (_) {}
+  }
+  const catalog = await loadModelQuotaCatalog(uid, token).catch(() => ({ lines: [], models: [] }));
+  const freeIds = catalog.lines.map((line) => line.freeId);
+  const records = freeIds.length ? await loadModelQuotaProgress(uid, token, freeIds).catch(() => []) : [];
+  const day = todayStr();
+  const limits = await CREDIT_USAGE_STORE.listModelRateLimits([uid])
+    .then((all) => (all && all[uid]) || [])
+    .catch(() => []);
+  const usage = await CREDIT_USAGE_STORE.listModelUsage(uid, day).catch(() => ({}));
+  const usedByKey = new Map();
+  for (const name of Object.keys(usage)) {
+    const key = modelQuotaMatchKey(name);
+    const item = usage[name];
+    if (!key || !item) continue;
+    const prev = usedByKey.get(key) || { used: 0, count: 0 };
+    usedByKey.set(key, { used: prev.used + item.used, count: prev.count + item.count });
+  }
+  // 悬浮条的 token 换算要用账号当日累加，和积分账单同一账号同一天，新建对话也有值。
+  // 只读缓存扫描，取不到就是空表，展示层退回只给积分。
+  const dayTokensByKey = await modelQuotaDayTokenTotals(uid, day);
+  // 估算额度按模型归一 key 保存：上次反推的值在限流记录被清理后仍然可用。
+  const stored = await CREDIT_USAGE_STORE.listModelQuotaEstimates(uid).catch(() => ({}));
+  // 本账号每个模型自己的 24 小时周期锚点（没撞过限额、借用额度时也用）；
+  // 旧版存储可能没有这张表，缺方法时按空表处理。
+  const cycles = CREDIT_USAGE_STORE.listModelQuotaCycles
+    ? await CREDIT_USAGE_STORE.listModelQuotaCycles(uid).catch(() => ({}))
+    : {};
+  const estimateByKey = new Map();
+  for (const modelId of Object.keys(stored)) {
+    const keys = modelQuotaKeysFor(catalog.models, modelId);
+    const value = Object.assign({ uid, modelId }, stored[modelId]);
+    for (const key of keys) estimateByKey.set(key, value);
+  }
+  // 跨账号共享额度估值：任意账号撞到限额的最新一份估值，其他账号没有自己的估值时
+  // 直接参考，不再限制同套餐；账号自身估值始终优先。周期倒计时仍各自走本账号的锚点。
+  let sharedEstimatesPromise = null;
+  const sharedEstimates = () => {
+    if (!sharedEstimatesPromise) {
+      sharedEstimatesPromise = (async () => {
+        const shared = new Map();
+        const allEstimates = await CREDIT_USAGE_STORE.listAllModelQuotaEstimates().catch(() => ({}));
+        for (const otherUid of Object.keys(allEstimates || {})) {
+          if (otherUid === uid) continue;
+          const modelsForAccount = allEstimates[otherUid] || {};
+          for (const modelId of Object.keys(modelsForAccount)) {
+            const value = Object.assign({ uid: otherUid, modelId }, modelsForAccount[modelId]);
+            for (const key of modelQuotaKeysFor(catalog.models, modelId)) {
+              const prev = shared.get(key);
+              if (!prev || Number(value.windowEnd) > Number(prev.windowEnd)) shared.set(key, value);
+            }
+          }
+        }
+        return shared;
+      })();
+    }
+    return sharedEstimatesPromise;
+  };
+  // 同一轮反推窗口只查一次账单；账单补齐后同一窗口的总和只会变大，不会回头改小。
+  const windowTotals = new Map();
+  const totalsForUid = async (ownerUid, window) => {
+    const id = ownerUid + '|' + window.start + ':' + window.end;
+    if (!windowTotals.has(id)) {
+      windowTotals.set(id, await CREDIT_USAGE_STORE.listModelCreditTotals(ownerUid, window.start, window.end)
+        .catch(() => ({})));
+    }
+    return windowTotals.get(id);
+  };
+  const totalsFor = (window) => totalsForUid(uid, window);
+  // token 总额与账单同为按窗口扫描，同一轮里多个 6004 模型共享同一窗口时只扫描一次。
+  const windowTokenTotals = new Map();
+  const tokenTotalsForUid = async (ownerUid, window) => {
+    const id = ownerUid + '|' + window.start + '|' + window.end;
+    if (!windowTokenTotals.has(id)) {
+      try {
+        windowTokenTotals.set(id, await modelQuotaWindowTokenTotals(ownerUid, window));
+      } catch (_) {
+        windowTokenTotals.set(id, {});
+      }
+    }
+    return windowTokenTotals.get(id);
+  };
+  const tokenTotalsFor = (window) => tokenTotalsForUid(uid, window);
+  // 6004 用量限制 = 这份额度真的用完了，用触发前 24 小时的消耗当额度估值。
+  // 上报时已当场反推过一次，这里再算只为补账单迟到与模型目录别名漏算。
+  for (const limit of limits) {
+    if (!limit || Number(limit.reasonCode) !== MODEL_QUOTA_EXHAUST_REASON) continue;
+    const window = modelQuotaEstimateWindow(limit.observedAt, limit.resetAt);
+    if (!window) continue;
+    const key = modelQuotaMatchKey(limit.modelId);
+    if (!key) continue;
+    const keys = modelQuotaKeysFor(catalog.models, limit.modelId);
+    const prev = estimateByKey.get(key);
+    if (prev && Number(prev.windowEnd) > window.end) continue;
+    // 账单会迟到修订：同一窗口也必须按最新账单重算，saveModelQuotaEstimate 负责同窗只涨不跌。
+    const estimate = await saveModelQuotaEstimateForLimit({
+      uid,
+      modelId: limit.modelId,
+      observedAt: limit.observedAt,
+      resetAt: limit.resetAt,
+      catalog,
+      now,
+      totalsFor,
+      tokenTotalsFor,
+      stored: estimateByKey,
+    });
+    if (!estimate) continue;
+    for (const name of keys) estimateByKey.set(name, estimate);
+  }
+  const models = [];
+  for (const model of catalog.models) {
+    const key = modelQuotaMatchKey(model.id);
+    // 账单可能按目录别名记账（hy4flash-dev），别名同样算到这个模型头上。
+    const keys = [key].concat((model.aliases || []).map(modelQuotaMatchKey).filter(Boolean));
+    const line = catalog.lines.find((item) => modelQuotaMatchKey(item.freeId) === key) || null;
+    const record = line ? pickModelQuotaRecord(records, line.freeId) : null;
+    let limit = null;
+    for (const item of limits) {
+      if (!item || keys.indexOf(modelQuotaMatchKey(item.modelId)) === -1) continue;
+      if (!limit) { limit = item; continue; }
+      const itemExhausted = Number(item.reasonCode) === MODEL_QUOTA_EXHAUST_REASON;
+      const limitExhausted = Number(limit.reasonCode) === MODEL_QUOTA_EXHAUST_REASON;
+      // 同一模型同时有 6000（请求受限）与 6004（额度耗尽）时展示 6004，避免耗尽灯与
+      // 额度估算被持续更久的 6000 记录盖掉；同码才比较解封时间。
+      if (itemExhausted !== limitExhausted) {
+        if (itemExhausted) limit = item;
+        continue;
+      }
+      if ((Number(item.resetAt) || 0) > (Number(limit.resetAt) || 0)) limit = item;
+    }
+    let used = null;
+    for (const name of keys) {
+      const item = usedByKey.get(name);
+      if (!item) continue;
+      used = used || { used: 0, count: 0 };
+      used.used += item.used;
+      used.count += item.count;
+    }
+    // 反推额度：每个账号每个模型走自己的 24 小时倒计时。锚点优先级：
+    //   1) 本账号自己的估值（解封时间 resetAt；缺失时按反推窗口结束 + 24h）；
+    //   2) 本账号该模型自己的 6004 解封时间；
+    //   3) 本账号该模型持久化的周期锚点（首次看到时落库），每账号每模型独立。
+    // 借用别的账号估值时只换额度大小（积分与 token 额度），倒计时仍用本账号锚点，
+    // 各账号倒计时互不通用；不再退回滚动 24 小时窗口。
+    // 免费行也参与：官方百分比只在有效时接管展示，官方失效（无有效 record）时
+    // 同样能用自身估值或借用值算剩余，悬浮条也能换算 token 与积分。
+    const ownEstimate = estimateByKey.get(key) || null;
+    let estimate = ownEstimate;
+    if (!estimate) {
+      estimate = (await sharedEstimates()).get(key) || null;
+    }
+    if (estimate) {
+      // 借用的估值属于别的账号：先刷新那个账号最近账单，再按它的反推窗口重算积分额度；
+      // 官方结算后修订会把同窗消耗抬高，额度估值只能跟着抬高。
+      const ownerUid = String(estimate.uid || uid);
+      if (ownerUid !== uid && typeof refreshAccountBilling === 'function') {
+        try {
+          await refreshAccountBilling(ownerUid, {
+            from: Number(estimate.windowStart) > 0 ? Number(estimate.windowStart) : now - MODEL_QUOTA_PERIOD_MS,
+          });
+        } catch (_) {}
+      }
+      const windowStart = Number(estimate.windowStart);
+      const windowEnd = Number(estimate.windowEnd);
+      const ownerKeys = modelQuotaKeysFor(catalog.models, estimate.modelId);
+      if (ownerKeys.indexOf(modelQuotaMatchKey(estimate.modelId)) === -1) ownerKeys.push(modelQuotaMatchKey(estimate.modelId));
+      if (estimate.modelId && windowStart > 0 && windowEnd > windowStart) {
+        const latestCredit = modelQuotaSumKeys(
+          await totalsForUid(ownerUid, { start: windowStart, end: windowEnd }),
+          ownerKeys
+        );
+        if (latestCredit > Number(estimate.quotaCredit) + 0.005) {
+          estimate.quotaCredit = latestCredit;
+          if (CREDIT_USAGE_STORE.saveModelQuotaEstimate) {
+            try {
+              await CREDIT_USAGE_STORE.saveModelQuotaEstimate({
+                uid: ownerUid,
+                modelId: estimate.modelId,
+                quotaCredit: estimate.quotaCredit,
+                quotaTokens: Number(estimate.quotaTokens) || 0,
+                tokensMetric: Number(estimate.tokensMetric) || 0,
+                windowStart,
+                windowEnd,
+                resetAt: Number(estimate.resetAt) > 0 ? Number(estimate.resetAt) : null,
+                updatedAt: now,
+              });
+            } catch (error) {
+              log(`[quota] 更新借用额度估值失败: model=${estimate.modelId} ${String(error && error.message || error).slice(0, 160)}`);
+            }
+          }
+        }
+      }
+    }
+    if (estimate) estimate = await backfillModelQuotaTokens(estimate, keys, now, tokenTotalsForUid);
+    // 0/0 估值不进入本轮有效估值：没有积分也没有 token 额度时对展示没有意义。
+    if (estimate && !(Number(estimate.quotaCredit) > 0 || Number(estimate.quotaTokens) > 0)) estimate = null;
+    let estimatePercent = null;
+    let estimateUsed = 0;
+    let estimateUsedTokens = null;
+    let estimateResetAt = 0;
+    if (estimate) {
+      let anchor = 0;
+      if (ownEstimate) {
+        anchor = Number(ownEstimate.resetAt) > 0
+          ? Number(ownEstimate.resetAt)
+          : Number(ownEstimate.windowEnd) + MODEL_QUOTA_PERIOD_MS;
+      } else if (limit && Number(limit.reasonCode) === MODEL_QUOTA_EXHAUST_REASON && Number(limit.resetAt) > 0) {
+        // 只有 6004 额度耗尽限流才能当额度周期锚点；6000 只是请求受限，
+        // 拿它的 resetAt 会污染本账号的周期倒计时与估算百分比。
+        anchor = Number(limit.resetAt);
+      } else {
+        const cycle = cycles[model.id];
+        const prevAnchor = cycle && Number(cycle.anchorAt) > 0 ? Number(cycle.anchorAt) : 0;
+        anchor = await modelQuotaCycleAnchor(uid, keys, prevAnchor, now);
+        if (!(anchor > 0)) anchor = now;
+        if (anchor !== prevAnchor) {
+          cycles[model.id] = { anchorAt: anchor };
+          if (CREDIT_USAGE_STORE.saveModelQuotaCycle) {
+            await CREDIT_USAGE_STORE.saveModelQuotaCycle({ uid, modelId: model.id, anchorAt: anchor }).catch(() => {});
+          }
+        }
+      }
+      if (!(anchor > 0)) {
+        // 极端兜底：估值缺少锚点时也按本账号当前周期起算并落库。
+        anchor = now;
+        if (!cycles[model.id]) {
+          cycles[model.id] = { anchorAt: anchor };
+          if (CREDIT_USAGE_STORE.saveModelQuotaCycle) {
+            await CREDIT_USAGE_STORE.saveModelQuotaCycle({ uid, modelId: model.id, anchorAt: anchor }).catch(() => {});
+          }
+        }
+      }
+      const period = modelQuotaEstimatePeriod(anchor, now);
+      if (period && period.waiting) {
+        estimatePercent = 0;
+        estimateUsed = estimate.quotaCredit;
+        estimateResetAt = period.end;
+      } else if (period) {
+        const periodWindow = { start: period.start, end: Math.min(period.end, now) };
+        estimateUsed = modelQuotaSumKeys(await totalsFor(periodWindow), keys);
+        estimatePercent = modelQuotaEstimatePercent(estimate.quotaCredit, estimateUsed);
+        // 免费模型账单积分恒为 0，积分口径算不出百分比；有 token 额度时按本账号
+        // 同周期 token 消耗折算剩余比例，并下发已用 token，不冒充积分口径。
+        if (estimatePercent === null && Number(estimate.quotaTokens) > 0) {
+          estimateUsedTokens = modelQuotaSumKeys(await tokenTotalsForUid(uid, periodWindow), keys);
+          estimatePercent = modelQuotaEstimatePercent(estimate.quotaTokens, estimateUsedTokens);
+        }
+        estimateResetAt = period.end;
+      } else {
+        estimatePercent = 0;
+        estimateUsed = estimate.quotaCredit;
+        estimateResetAt = anchor + MODEL_QUOTA_PERIOD_MS;
+      }
+    }
+    models.push({
+      id: model.id,
+      name: model.name,
+      freeId: line ? line.freeId : '',
+      paidId: line ? line.paidId : '',
+      creditRate: model.creditRate,
+      descriptionZh: model.descriptionZh || '',
+      descriptionEn: model.descriptionEn || '',
+      badges: Array.isArray(model.badges) ? model.badges : [],
+      promotions: Array.isArray(model.promotions) ? model.promotions : [],
+      remainPercent: record ? record.remainPercent : null,
+      resetAt: record ? record.resetAt : 0,
+      status: record ? record.status : '',
+      todayCredits: used ? Math.round(used.used * 100) / 100 : 0,
+      todayCalls: used ? used.count : 0,
+      // 账号当日该模型 token 累加：保留给旧口径与调试，悬浮换算已改用估算 token 额度。
+      dayTokens: Math.round(dayTokensByKey.get(key) || 0),
+      limitResetAt: limit && Number(limit.resetAt) > 0 ? Number(limit.resetAt) : 0,
+      limitReason: limit && Number(limit.reasonCode) ? Number(limit.reasonCode) : 0,
+      // 官方行也透传估算绝对值：官方只给百分比，悬浮条的 token 与积分换算要用
+      // 自身估值。百分比本身官方优先，只有官方失效时展示层才回退到估算值。
+      estimateQuota: estimate ? estimate.quotaCredit : null,
+      estimateQuotaTokens: estimate && Number(estimate.quotaTokens) > 0 ? Number(estimate.quotaTokens) : null,
+      estimateUsed: estimate ? estimateUsed : null,
+      estimateUsedTokens: estimate && estimateUsedTokens !== null ? estimateUsedTokens : null,
+      estimatePercent: estimate ? estimatePercent : null,
+      estimateResetAt: estimate ? estimateResetAt : 0,
+      estimateShared: !!(estimate && !ownEstimate),
+    });
+  }
+  // 先能用的，再限流中的，再估得出剩余的，最后按倍率从低到高：关键行不滚动就能看到。
+  const rank = (row) => (row.freeId ? 0 : (row.limitResetAt ? 1 : (row.estimatePercent !== null ? 2 : 3)));
+  models.sort((a, b) => {
+    const diff = rank(a) - rank(b);
+    if (diff) return diff;
+    if (rank(a) === 1) return (a.limitResetAt || 0) - (b.limitResetAt || 0);
+    if (rank(a) === 2) {
+      const pa = a.estimatePercent === null ? Infinity : a.estimatePercent;
+      const pb = b.estimatePercent === null ? Infinity : b.estimatePercent;
+      if (pa !== pb) return pa - pb;
+    }
+    if (rank(a) === 3) {
+      const ra = a.creditRate === null ? Infinity : a.creditRate;
+      const rb = b.creditRate === null ? Infinity : b.creditRate;
+      if (ra !== rb) return ra - rb;
+    }
+    return a.name.localeCompare(b.name);
+  });
+  const cachedCredit = accountCreditCache.get(uid) || {};
+  const daily = await listDailyUsage([account], day).then((all) => (all && all[uid]) || null).catch(() => null);
+  return {
+    uid,
+    models,
+    account: {
+      credits: typeof cachedCredit.credits === 'number' ? cachedCredit.credits : null,
+      unlimited: cachedCredit.creditUnlimited === true,
+      creditsStale: cachedCredit.creditsStale === true,
+      todayCredits: daily ? daily.used : null,
+      todayCalls: daily ? daily.count : null,
+    },
+    error: '',
+  };
 }
 
 async function listDailyUsage(accounts, date = todayStr()) {
@@ -15768,16 +18551,21 @@ async function listDailyUsage(accounts, date = todayStr()) {
 // 归属改写之后必须把「改写前属于谁」落进归属时间段表：token 用量按记录时间戳
 // 查当时的账号，缺了这段历史就只能算到迁移目标头上。
 // 只在数据库写入成功之后调用，失败也不回滚迁移本身（缺段等于沿用旧口径）。
-async function recordSessionOwnershipTransfer(rows, targetUid, at, reason) {
+async function recordSessionOwnershipTransfer(rows, targetUid, at, reason, options = {}) {
   const list = (Array.isArray(rows) ? rows : [])
     .map((row) => ({ id: String(row && row.id || ''), uid: String(row && (row.uid || row.user_id) || '') }))
     .filter((row) => row.id && row.uid && row.uid !== targetUid);
-  if (!list.length) return;
+  if (!list.length) return { ok: true, closed: 0, opened: 0 };
   try {
     const result = await CREDIT_USAGE_STORE.recordOwnershipTransfer({ rows: list, targetUid, at });
     if (result && result.closed) log(`[${reason}] 会话归属时间段已记录 sessions=${result.closed}`);
+    return { ok: true, closed: Number(result && result.closed) || 0, opened: Number(result && result.opened) || 0 };
   } catch (error) {
+    // strict 用在「会话 user_id 已经提交」之后：这时吞掉记账失败会留下一批没有
+    // 归属段的会话，历史用量会被当前归属兜底算给新账号。必须让调用方知道。
+    if (options.strict) throw error;
     log(`[${reason}] 会话归属时间段记录失败: ${String(error && error.message || error).slice(0, 160)}`);
+    return { ok: false, error };
   }
 }
 
@@ -15809,9 +18597,14 @@ async function bootstrapOwnerPeriodsFromBackup() {
     let db = null;
     try {
       db = new sqlite.DatabaseSync(path.join(info.dir, dbFileName), { readOnly: true });
-      backupRows = db.prepare('SELECT id, user_id FROM sessions;').all();
+      // 备份库的表名随产品不同：WorkBuddy 的 workbuddy.db 是 sessions，
+      // CodeBuddy 的 codebuddy.db 是 conversations（两表同形，都有 id 与 user_id）。
+      // 写死 sessions 会让 CodeDaddy 每次启动都报 no such table 并静默跳过恢复。
+      const table = pickSessionTable(db);
+      if (!table) return { sessions: 0, points: 0 };
+      backupRows = db.prepare(`SELECT id, user_id FROM ${table};`).all();
     } catch (error) {
-      log('[owner-periods] 读取共享池备份失败，跳过历史归属恢复: ' + String(error && error.message || error).slice(0, 160));
+      log('[owner-periods] 读取共享池备份失败 跳过历史归属恢复: ' + String(error && error.message || error).slice(0, 160));
       return { sessions: 0, points: 0 };
     } finally {
       try { if (db) db.close(); } catch (_) {}
@@ -15907,16 +18700,15 @@ async function syncCurrentCreditUsage(uid, accessToken) {
     if (state && Number.isFinite(state.lastSuccessAt) && nowMs - state.lastSuccessAt < CREDIT_USAGE_REFRESH_MS) {
       return CREDIT_USAGE_STORE.dailyUsageForUid(uid, todayStr(now));
     }
-    const lastSuccessAt = state && Number.isFinite(state.lastSuccessAt) && state.lastSuccessAt <= nowMs
-      ? new Date(state.lastSuccessAt)
-      : now;
-    const startTime = startOfLocalDay(lastSuccessAt);
+    // 官方积分先给暂估、结算后按同一 requestId 调高。增量锚点会停在最新请求上，
+    // 之前请求的修订永远拉不到；额度反推需要最近 24 小时窗口跨到的昨天与今天，
+    // 因此每个刷新周期重拉最近两天的完整账单，按 requestId upsert 覆盖修订值。
+    const startTime = startOfLocalDay(new Date(nowMs - 24 * 60 * 60 * 1000));
     const result = await fetchUsageSinceAnchor({
       accessToken,
       apiHost: PROFILE.apiHost || 'https://www.workbuddy.cn',
       startTime,
       endTime: now,
-      anchorRequestId: state && state.anchorRequestId,
     });
     await CREDIT_USAGE_STORE.saveSuccessfulSync({
       uid,
@@ -16003,9 +18795,267 @@ function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
   };
 }
 
-// 会话删除的唯一实现：面板删除与「官方删除同步核对」共用同一条路径，避免两个
-// 入口对「删哪些、先删什么」出现分歧。顺序固定：文件（可重试）→ 同步排除记录
-// （阻止下一次全量同步复活）→ DB 行（失败时留下的行就是重试锚点）。
+// 会话删除的唯一实现：面板删除与「官方删除同步核对」共用事务删除路径
+// deleteSessionCopiesTransactional。顺序固定：预检 → 操作日志 → 隔离区文件 →
+// 同步排除记录（阻止下一次全量同步复活）→ DB 行；失败按逆序补偿，不留空壳行。
+// ---------------------------------------------------------------------------
+// 会话写操作的事务层：预检 → 操作日志 → 隔离区 → 逆序补偿
+//
+// 删除要同时改数据库行、搬消息文件、写删除排除记录；任何一步失败都会留下
+// 「行删了文件还在」或「文件搬走了行还在」。这里先把受影响的行与 meta 记进
+// 操作日志、文件搬进隔离区，再删行；失败按逆序搬回，成功才真正清理。
+// ---------------------------------------------------------------------------
+
+const SESSION_OPS_WRITE_TABLES = new Set(['sessions', 'spaces', 'space_folders', 'session_model_switch_events']);
+
+function rawSessionStore() {
+  return CODEBUDDY_SESSIONS || SESSION_DB;
+}
+
+// 行快照必须保留 NULL 与真实类型：sqliteQuery 会把所有值转成字符串，
+// 用它快照再写回会把 deleted_at 的 NULL 变成空串，等于把软删标记改成「已删于 0」。
+function queryRawRows(sql, params = []) {
+  return Promise.resolve().then(() => rawSessionStore().all(sql, sessionDatabaseParams(sql, params)));
+}
+
+function insertRowStatement(table, row) {
+  const name = String(table || '');
+  if (!SESSION_OPS_WRITE_TABLES.has(name)) throw new Error('不允许恢复的数据表: ' + name);
+  if (!row || typeof row !== 'object') throw new Error('行快照无效');
+  const columns = Object.keys(row).filter((key) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key));
+  if (!columns.length) throw new Error('行快照没有字段');
+  return {
+    sql: 'INSERT OR REPLACE INTO ' + name + ' (' + columns.join(',') + ') VALUES (' + sqlPlaceholders(columns) + ');',
+    params: columns.map((key) => (row[key] === undefined ? null : row[key])),
+  };
+}
+
+async function restoreSessionRows(table, rows) {
+  const statements = (Array.isArray(rows) ? rows : []).map((row) => insertRowStatement(table, row));
+  if (!statements.length) return;
+  await sqliteTransaction(statements);
+}
+
+async function sessionDataPreflight(options = {}) {
+  const checks = [];
+  if (options.lock !== false) checks.push(() => sessionOps.checkNoRecoveryLock(DATA_DIR));
+  checks.push(() => sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'sessions', ['id', 'user_id', 'cwd']));
+  // 模型切换事件表是后期新增能力：旧库没有这张表时相关迁移/清理都跳过，不算结构不兼容。
+  checks.push(async () => {
+    if (!(await hasSessionModelSwitchEventsTable())) return;
+    await sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'session_model_switch_events', ['session_id', 'user_id']);
+  });
+  // CodeDaddy 没有 spaces / space_folders 两张表，属已知差异，按能力裁剪；
+  // 其它表结构缺失一律视为客户端版本变化，拒绝执行。
+  if (options.spaces === true && !codeBuddyFiles) {
+    checks.push(() => sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'spaces', ['id', 'user_id', 'primary_folder_path']));
+  }
+  if (options.dir) checks.push(() => sessionOps.checkWritableDir(options.dir));
+  if (options.bytes) checks.push(() => sessionOps.checkFreeBytes(options.dir || PROFILE.dataRoot, Number(options.bytes) * 1.2));
+  return sessionOps.preflight(checks);
+}
+
+async function hasSessionModelSwitchEventsTable() {
+  if (typeof sqliteQuery !== 'function') return false;
+  try {
+    const rows = await sqliteQuery("SELECT name FROM sqlite_master WHERE type='table' AND name='session_model_switch_events' LIMIT 1;");
+    return Array.isArray(rows) && rows.length > 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+// 删除范围 = 当前账号 + 当前仍连接的账号。
+// 断联（显式 userDisabled，或该 lineage 的目标名单里已没有这个账号）的副本保留：
+// 用户断开连接的意思就是「那一份归那个账号自己」，删除时不能顺手带走。
+async function resolveDeleteScope(requestedIds) {
+  const config = readAutoCopyConfig(DATA_DIR);
+  const currentUid = String((currentAccount() || {}).uid || '');
+  const members = collectLineageMembersForDelete(DATA_DIR, requestedIds);
+  const lineageById = new Map();
+  members.forEach((member) => {
+    if (member && member.id) lineageById.set(String(member.id), String(member.lineageId || ''));
+  });
+  const candidateIds = Array.from(lineageById.keys()).filter(isValidSessionId);
+  if (!candidateIds.length) return { rows: [], kept: [], accounts: [], bytes: 0 };
+  const rows = await sqliteQuery(
+    'SELECT id, user_id, cwd FROM sessions WHERE id IN (' + sqlPlaceholders(candidateIds) + ') AND COALESCE(is_background_automation, 0) = 0;',
+    candidateIds
+  );
+  const selected = [];
+  const kept = [];
+  for (const row of rows) {
+    const uid = String(row.user_id || '');
+    const lineageId = lineageById.get(String(row.id)) || '';
+    const lineage = lineageId ? config.sessions[lineageId] : null;
+    if (!uid || uid === currentUid) { selected.push(row); continue; }
+    // 没有 lineage 的跨账号成员不是「同步副本」；显式断开的也不属于当前连接。
+    if (!lineage || lineage.userDisabled === true) { kept.push(Object.assign({}, row, { lineageId })); continue; }
+    const allowed = resolveAutoCopyTargets(config, { lineageId, workspace: row.cwd });
+    if (allowed === null || allowed.includes(uid)) selected.push(row);
+    else kept.push(Object.assign({}, row, { lineageId }));
+  }
+  const nickByUid = new Map(listAccounts(DATA_DIR).map((account) => [String(account.uid), account.nickname || account.uid]));
+  const accounts = [];
+  const seen = new Set();
+  for (const row of selected) {
+    const uid = String(row.user_id || '');
+    if (!uid || seen.has(uid)) continue;
+    seen.add(uid);
+    accounts.push({ uid, nickname: nickByUid.get(uid) || uid });
+  }
+  let bytes = 0;
+  try {
+    const sizes = await readSessionSizesCached(selected.map((row) => String(row.id)));
+    for (const value of sizes.values()) if (Number.isFinite(value) && value > 0) bytes += value;
+  } catch (_) { bytes = 0; }
+  return { rows: selected, kept, accounts, bytes };
+}
+
+function sessionOpsRollbackHandlers() {
+  return {
+    deleteRows: restoreSessionRows,
+    removeCreated: async (table, id) => {
+      const name = String(table || '');
+      if (!SESSION_OPS_WRITE_TABLES.has(name)) throw new Error('不允许清理的数据表: ' + name);
+      await sqliteRun('DELETE FROM ' + name + ' WHERE id = ?;', [String(id)]);
+    },
+    removeSessionFiles: async (id) => {
+      const sessionId = String(id || '');
+      if (!sessionId) return;
+      if (codeBuddyFiles) codeBuddyFiles.remove(sessionId);
+      else deleteSessionFiles(PROFILE.dataRoot, sessionId);
+      invalidateSessionSize(sessionId);
+      try { SESSION_SEARCH.removeSession(sessionId); } catch (_) {}
+    },
+    restoreFiles: (id, dir) => {
+      const restored = restoreQuarantinedFiles(dir, PROFILE.dataRoot);
+      if (restored.failed) throw new Error('隔离区搬回失败 ' + restored.failed + ' 个文件');
+    },
+    restoreMeta: async (file, content, existed) => {
+      const target = String(file || '');
+      if (!target) throw new Error('缺少待恢复的配置路径');
+      if (existed) {
+        replaceFileWithRetry(target, Buffer.from(String(content || ''), 'base64'), 0o600);
+      } else {
+        try { await fs.promises.rm(target, { force: true }); } catch (_) {}
+      }
+    },
+  };
+}
+
+// 会话操作恢复锁的唯一解除入口：有操作日志就按日志逆序补偿；
+// 导入回滚失败留下的锁按锁里记录的已创建会话清理；都没有时只在确认没有活跃日志后清除。
+async function retrySessionOperationRecovery(reason) {
+  const lock = sessionOps.readRecovery(DATA_DIR);
+  if (!lock) return { ok: true, recovered: false };
+  if (lock.opId) {
+    const result = await sessionOps.recoverOperation(DATA_DIR, sessionOpsRollbackHandlers(), lock.opId);
+    if (!result.ok) {
+      return { ok: false, recovered: false, error: '回滚仍未完成 ' + ((result.failures && result.failures[0] && result.failures[0].error) || lock.error || '') };
+    }
+    log('[session-ops] 已重试补偿 ' + (result.recovered ? result.opId : lock.kind || '') + ' reason=' + (reason || 'manual'));
+    return { ok: true, recovered: true, opId: result.opId || '' };
+  }
+  if (Array.isArray(lock.created)) {
+    const failures = [];
+    for (const item of lock.created.slice().reverse()) {
+      try {
+        await sqliteRun('DELETE FROM sessions WHERE id = ?;', [String(item.id)]);
+        if (codeBuddyFiles) codeBuddyFiles.remove(item.id);
+        deleteSessionFiles(PROFILE.dataRoot, item.id);
+        invalidateSessionSize(item.id);
+        try { SESSION_SEARCH.removeSession(item.id); } catch (_) {}
+      } catch (error) { failures.push(error); }
+    }
+    for (const spaceId of (Array.isArray(lock.createdSpaces) ? lock.createdSpaces.slice().reverse() : [])) {
+      try {
+        const left = await sqliteQuery('SELECT COUNT(*) AS n FROM sessions WHERE space_id = ?;', [spaceId]);
+        if (!left.length || Number(left[0].n) === 0) await sqliteRun('DELETE FROM spaces WHERE id = ?;', [spaceId]);
+      } catch (error) { failures.push(error); }
+    }
+    if (failures.length) return { ok: false, recovered: false, error: '导入补偿仍未完成 ' + failures[0].message };
+    sessionOps.clearRecovery(DATA_DIR);
+    log('[session-ops] 已重试导入回滚 reason=' + (reason || 'manual'));
+    return { ok: true, recovered: true, kind: 'import' };
+  }
+  const active = sessionOps.listJournals(DATA_DIR)
+    .filter((journal) => [sessionOps.STAGES.APPLYING, sessionOps.STAGES.ROLLING_BACK, sessionOps.STAGES.RECOVERY_REQUIRED].includes(journal.stage));
+  if (active.length) {
+    const result = await sessionOps.recoverOperation(DATA_DIR, sessionOpsRollbackHandlers());
+    if (!result.ok) {
+      return { ok: false, recovered: false, error: '回滚仍未完成 ' + ((result.failures && result.failures[0] && result.failures[0].error) || '') };
+    }
+    return { ok: true, recovered: true, opId: result.opId || '' };
+  }
+  sessionOps.clearRecovery(DATA_DIR);
+  log('[session-ops] 已清除无活跃日志的恢复锁 reason=' + (reason || 'manual'));
+  return { ok: true, recovered: false, cleared: true };
+}
+
+async function deleteSessionCopiesTransactional(rows) {
+  const list = Array.isArray(rows) ? rows : [];
+  const ids = Array.from(new Set(list.map((row) => String(row && row.id || '')).filter(isValidSessionId)));
+  if (!ids.length) return { deleted: 0, filesRemoved: 0, rulesRemoved: 0 };
+  // CodeDaddy 的正文与官方存储绑定，deleteSessions 自带 journal/undo，这里只裁范围。
+  // 排除必须写到 lineage 全部成员账号，否则断联副本后续会被全量同步复活/回写。
+  if (codeBuddyFiles) return deleteSessionCopies(ids, list, { excludeLineageMembers: true });
+  const placeholders = sqlPlaceholders(ids);
+  const metaFile = path.join(DATA_DIR, 'meta.json');
+  let metaBefore = null;
+  try { metaBefore = fs.readFileSync(metaFile); } catch (_) { metaBefore = null; }
+  const eventsTable = await hasSessionModelSwitchEventsTable();
+  const op = sessionOps.createOperation({
+    dataDir: DATA_DIR,
+    kind: 'delete',
+    title: '删除 ' + ids.length + ' 个会话',
+    // 删除成功后保留最近一次隔离区 24 小时：误删还能靠它搬回，超过就随下一次操作清理。
+    retainMs: 24 * 60 * 60 * 1000,
+  });
+  const handlers = sessionOpsRollbackHandlers();
+  try {
+    op.recordMeta(metaFile, metaBefore || Buffer.alloc(0), !!metaBefore);
+    // 先记录事件行再记录会话行：回滚逆序恢复时会话先回来、事件再回来，满足关联顺序。
+    if (eventsTable) {
+      try {
+        const eventRows = await queryRawRows('SELECT * FROM session_model_switch_events WHERE session_id IN (' + placeholders + ');', ids);
+        if (eventRows.length) op.recordRows('session_model_switch_events', eventRows);
+      } catch (error) {
+        if (!/no such table/i.test(String(error && error.message || ''))) throw error;
+      }
+    }
+    op.recordRows('sessions', await queryRawRows('SELECT * FROM sessions WHERE id IN (' + placeholders + ');', ids));
+    op.beginApply();
+    let filesRemoved = 0;
+    for (const id of ids) {
+      const staged = await op.stageSessionFiles(id, (sessionId, dir) => quarantineSessionFiles(PROFILE.dataRoot, sessionId, dir));
+      filesRemoved += staged.moved;
+    }
+    const rulesRemoved = recordSessionDeletion(DATA_DIR, list, { preserveMembers: true, excludeLineageMembers: true });
+    const deleteStatements = [];
+    if (eventsTable) deleteStatements.push({ sql: 'DELETE FROM session_model_switch_events WHERE session_id IN (' + placeholders + ');', params: ids });
+    deleteStatements.push({ sql: 'DELETE FROM sessions WHERE id IN (' + placeholders + ');', params: ids });
+    await sqliteTransaction(deleteStatements);
+    recordSessionDeletion(DATA_DIR, list);
+    ids.forEach((id) => {
+      invalidateSessionSize(id);
+      try { SESSION_SEARCH.removeSession(id); } catch (_) {}
+    });
+    const committed = op.commit();
+    if (committed && committed.journalPending) {
+      log('[sessions-delete] 提交日志写入未完成 操作=' + String(committed.id || '')
+        + ' 警告=' + String((Array.isArray(committed.warnings) ? committed.warnings : []).join(' | ') || 'none'));
+    }
+    return { deleted: ids.length, filesRemoved, rulesRemoved };
+  } catch (error) {
+    const result = await op.rollback(handlers);
+    if (!result.ok) {
+      error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+    }
+    throw error;
+  }
+}
+
 async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
   const ids = Array.from(new Set((Array.isArray(memberIds) ? memberIds : [])
     .map((id) => String(id || '').trim())
@@ -16017,11 +19067,14 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
   // 面板删除先写排除再删行（行是重试锚点）；官方删除核对反过来，成功后由调用方
   // 统一登记，失败时不留半套排除记录，下一次计划会按同样状态再试一次。
   const record = options.recordDeletion !== false;
+  const deletionOptions = options.excludeLineageMembers === true
+    ? { preserveMembers: true, excludeLineageMembers: true }
+    : { preserveMembers: true };
   let filesRemoved = 0;
   // CodeBuddy 的会话文件与官方存储绑定，删除期间必须确保没有复制/迁移在写。
   if (codeBuddyFiles) await assertSessionSyncIdle(ids);
   if (codeBuddyFiles) {
-    const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, { preserveMembers: true }) : 0;
+    const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, deletionOptions) : 0;
     const removeRecords = () => sqliteRun(
       'DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');',
       ids
@@ -16032,7 +19085,7 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
     return { deleted: ids.length, filesRemoved, rulesRemoved };
   }
   for (const id of ids) filesRemoved += deleteSessionFiles(wbHome, id);
-  const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, { preserveMembers: true }) : 0;
+  const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, deletionOptions) : 0;
   await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(ids) + ');', ids);
   // 清理并记录家族关系后才能让后续同步看到完整的「已删除」语义。
   if (record) recordSessionDeletion(DATA_DIR, rows);
@@ -16086,7 +19139,7 @@ function handleApi(req, res) {
     const retryAfter = publicRateLimitRetryAfter(req, p);
     if (retryAfter > 0) {
       res.setHeader('Retry-After', String(retryAfter));
-      return json(res, 429, { ok: false, error: '请求过于频繁，请稍后重试' });
+      return json(res, 429, { ok: false, error: '请求过于频繁 请稍后重试' });
     }
   }
 
@@ -16146,18 +19199,18 @@ function handleApi(req, res) {
           png: false,
           applied: {},
           needsAdmin: false,
-          note: '请求里没有可用的 PNG 位图，且无法通过调试端口光栅化，图标暂未变更',
+          note: '请求里没有可用的 PNG 位图 且无法通过调试端口光栅化 图标暂未变更',
         });
       }
       const result = await AVATAR_ICON.apply({ cdpPort: cdp.port || 0 });
       const notes = [...result.notes];
-      if (!saved.ico || !saved.icns) notes.push('部分尺寸位图缺失，ICO/ICNS 已按可用尺寸写入');
+      if (!saved.ico || !saved.icns) notes.push('部分尺寸位图缺失 ICO/ICNS 已按可用尺寸写入');
       return json(res, 200, {
         ok: true,
         png: true,
         applied: result.platforms,
         needsAdmin: !!result.needsAdmin,
-        note: notes.join('；'),
+        note: notes.join(' '),
       });
     }).catch((error) => json(res, 400, { ok: false, error: (error && error.message) || '头像图标生成失败' }));
   }
@@ -16177,7 +19230,18 @@ function handleApi(req, res) {
   }
 
   if (req.method === 'GET' && p === '/api/automations/capabilities') {
-    return json(res, 200, { ok: true, schemaVersion: AUTOMATION_SCHEMA_VERSION, supportedSchemaVersions: [1, 2, 3], capabilities: AUTOMATION_CAPABILITIES.filter(item => item.available !== false), protocolZh: automationCapabilityText('zh'), protocolEn: automationCapabilityText('en') });
+    // session.create 的说明与示例按当前产品能力动态生成：不支持工作区选择器的
+    // 产品不能宣称支持 cwd/workspace，否则会把实际被 validateTask 拒绝的字段发出去。
+    const capabilities = AUTOMATION_CAPABILITIES.filter(item => item.available !== false).map((item) => {
+      if (item.id !== 'session.create') return item;
+      const descriptions = automationSessionCreateDescriptions(PROFILE.id);
+      return Object.assign({}, item, {
+        descriptionZh: descriptions.zh,
+        descriptionEn: descriptions.en,
+        example: automationSessionCreateExample(PROFILE.id),
+      });
+    });
+    return json(res, 200, { ok: true, schemaVersion: AUTOMATION_SCHEMA_VERSION, supportedSchemaVersions: [1, 2, 3], capabilities, protocolZh: automationCapabilityText('zh', PROFILE.id), protocolEn: automationCapabilityText('en', PROFILE.id) });
   }
 
   if (req.method === 'GET' && p === '/api/automations/discovery') {
@@ -16231,7 +19295,7 @@ function handleApi(req, res) {
     return readBody(req).then(body => {
       try {
         if (body && body.kind != null) throw new Error('任务包或索引不能作为本地任务执行');
-        const task = validateTask(body && body.task ? body.task : body);
+        const task = validateTask(body && body.task ? body.task : body, PROFILE.id);
         const operations = [];
         const walk = value => { if (Array.isArray(value)) value.forEach(walk); else if (value && typeof value === 'object') { if (value.op) operations.push(value.op); Object.values(value).forEach(walk); } };
         walk([task.steps,task.onSuccess,task.onFailure]);
@@ -16310,13 +19374,88 @@ function handleApi(req, res) {
     }).catch((error) => json(res, 400, { ok: false, error: error.message }));
   }
 
+  if (req.method === 'GET' && p === '/api/automations/session-retention') {
+    const settings = automationSessionRetentionSettings();
+    let tracked = 0;
+    try {
+      const tracking = automationSessionRetention.readTracking(DATA_DIR);
+      tracked = Object.values(tracking.sessions).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+    } catch (_) {}
+    return json(res, 200, {
+      ok: true,
+      enabled: settings.enabled,
+      keep: settings.keep,
+      tracked,
+      maxKeep: automationSessionRetention.MAX_KEEP,
+    });
+  }
+  // 保存档位。接口契约：
+  // - preview:true 只按拟用 {enabled, keep} 返回将清理会话清单（最多 100 条 + total/hasMore/listTruncated），不保存；
+  // - 普通保存不清理；只有显式 confirm:true 才按同一规划执行清理。
+  if (req.method === 'POST' && p === '/api/automations/session-retention') {
+    return readBody(req).then(async (body) => {
+      if (!body || typeof body.enabled !== 'boolean') {
+        return json(res, 400, { ok: false, error: '缺少自动化会话保留开关' });
+      }
+      if (body.preview === true) {
+        const proposed = { enabled: body.enabled, keep: automationSessionRetention.normalizeKeep(body.keep) };
+        const preview = await buildAutomationRetentionPreview(proposed);
+        return json(res, 200, { ok: true, preview: true, ...preview });
+      }
+      const saved = automationSessionRetention.writeSettings(DATA_DIR, { enabled: body.enabled, keep: body.keep });
+      if (body.confirm !== true) {
+        log('[automation-retention] 保存设置 ' + (saved.enabled ? '保留最近 ' + saved.keep + ' 次' : '不自动清理') + ' 未确认清理');
+        return json(res, 200, { ok: true, ...saved, pruned: 0, skippedPrune: true });
+      }
+      let pruned = { deleted: 0 };
+      if (saved.enabled) {
+        pruned = await pruneAllAutomationSessions('设置变更');
+        if (pruned.deleted) {
+          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'automation-retention').catch(() => {});
+        }
+      }
+      log('[automation-retention] 保存设置 ' + (saved.enabled ? '保留最近 ' + saved.keep + ' 次' : '不自动清理')
+        + (pruned.deleted ? ' 已清理 ' + pruned.deleted + ' 个旧会话' : '')
+        + (pruned.skipped === 'busy' ? ' 因账号切换/会话同步忙碌跳过清理' : ''));
+      const payload = { ok: true, ...saved, pruned: pruned.deleted };
+      if (body.confirm === true && pruned.skipped === 'busy') {
+        payload.skipped = 'busy';
+        payload.skippedPrune = true;
+        payload.warning = '当前正在切换账号或同步会话 设置已保存 稍后会自动清理';
+      }
+      return json(res, 200, payload);
+    }).catch((error) => json(res, 400, { ok: false, error: error.message }));
+  }
+
+  // 补跑错过的官方定时任务：把分组执行槽位推到现在，由宿主调度器跑一次。
+  // 只改 next_run_at，不伪造运行记录；共享执行语义下只推一份副本，避免多账号同时补跑。
+  if (req.method === 'POST' && p === '/api/official-automations/run-now') {
+    if (!officialAutomationSyncEngine || typeof officialAutomationSyncEngine.runNow !== 'function') {
+      return json(res, 400, { ok: false, error: '当前产品不支持官方定时任务' });
+    }
+    return readBody(req).then(async (body) => {
+      if (!body || body.confirm !== true) return json(res, 400, { ok: false, error: '需要确认后才能补跑' });
+      const groupId = String(body.groupId || '').trim();
+      if (!groupId) return json(res, 400, { ok: false, error: '缺少定时任务分组' });
+      const result = await officialAutomationSyncEngine.runNow(groupId, activeAccountUid());
+      return json(res, 200, { ok: true, ...result });
+    }).catch((error) => json(res, 400, { ok: false, error: error.message }));
+  }
   if (req.method === 'GET' && p === '/api/official-automations') {
     if (!officialAutomationSyncEngine || typeof officialAutomationSyncEngine.list !== 'function') {
       return json(res, 200, { ok: true, supported: false, groups: [] });
     }
     return Promise.resolve()
-      .then(() => officialAutomationSyncEngine.list(activeAccountUid()))
+      // 先探测本产品的任务表：CodeDaddy 的表在独立库里，旧客户端或未开过定时任务时
+      // 可能根本不存在，这时按不支持返回，面板隐藏整行而不是一直报错。
+      .then(() => (typeof officialAutomationSyncEngine.supports === 'function'
+        ? officialAutomationSyncEngine.supports() : true))
+      .then((supported) => {
+        if (!supported) return json(res, 200, { ok: true, supported: false, groups: [] });
+        return Promise.resolve(officialAutomationSyncEngine.list(activeAccountUid()));
+      })
       .then((result) => {
+        if (!result) return undefined;
         // 「新增」= 用户上次打开这份列表之后才登记的组。水位为 0 表示从没打开过，
         // 此时所有组都算没看过：红点只在真的进过列表后才清，刷新和重进都不该丢。
         const ackAt = Number(readAutomationSyncSettings(DATA_DIR).officialAckAt) || 0;
@@ -16368,7 +19507,7 @@ function handleApi(req, res) {
       const groupId = body && String(body.groupId || '').trim();
       if (!groupId) return json(res, 400, { ok: false, error: '缺少定时任务分组' });
       const removed = await officialAutomationSyncEngine.removeGroup(groupId, activeAccountUid());
-      log('[automation-sync] 删除官方定时任务 ' + groupId + '，移除 ' + removed.deleted + ' 份副本');
+      log('[automation-sync] 删除官方定时任务 ' + groupId + ' 移除 ' + removed.deleted + ' 份副本');
       return json(res, 200, { ok: true, ...removed });
     }).catch((error) => json(res, 400, { ok: false, error: error.message }));
   }
@@ -16406,6 +19545,26 @@ function handleApi(req, res) {
     return readBody(req).then((body) => {
       const taskId = String(body && body.taskId || '').trim();
       if (!taskId) return json(res, 400, { ok: false, error: '自动化任务 ID 不能为空' });
+      if (body && body.preview === true) {
+        const items = [];
+        for (const [runId, run] of automationRuns) {
+          if (run.taskId === taskId && run.status !== 'running') {
+            items.push({
+              runId,
+              status: String(run.status || ''),
+              startedAt: Number(run.startedAt) || 0,
+              finishedAt: Number(run.finishedAt) || 0,
+              logCount: Array.isArray(run.logs) ? run.logs.length : 0,
+            });
+          }
+        }
+        items.sort((a, b) => a.startedAt - b.startedAt);
+        const total = items.length;
+        return json(res, 200, {
+          ok: true, preview: true, taskId, total,
+          items: items.slice(0, 100), hasMore: total > 100, listTruncated: total > 100,
+        });
+      }
       let cleared = 0;
       for (const [runId, run] of automationRuns) {
         if (run.taskId === taskId && run.status !== 'running') {
@@ -16421,7 +19580,7 @@ function handleApi(req, res) {
     return readBody(req).then((body) => {
       try {
         if (body && body.kind != null) throw new Error('任务包或索引不能作为本地任务执行');
-        const task = validateTask(body && body.task ? body.task : body);
+        const task = validateTask(body && body.task ? body.task : body, PROFILE.id);
         const allTasks = readAutomations(DATA_DIR);
         const currentUid = String((currentAccount() || {}).uid || '').trim();
         const index = allTasks.findIndex((item) => item.id === task.id && readAccountAutomations(DATA_DIR, currentUid).some((visible) => visible.id === item.id));
@@ -16432,13 +19591,13 @@ function handleApi(req, res) {
           // 否则一次本地认证请求就能把 managed 标记改成 managed:false。
           const marker = readBuiltinAutomationMarkers()[task.id];
           if (marker === true || (marker && marker.managed === true)) {
-            throw new Error('内置任务由程序维护，不能直接修改');
+            throw new Error('内置任务由程序维护 不能直接修改');
           }
           const contextGuard = accountContextGuardError(allTasks[sameIdIndex]);
           if (contextGuard) throw new Error(contextGuard);
         }
         if (sameIdIndex >= 0 && index < 0) throw new Error('任务 ID 已被其他账号使用');
-        if (index >= 0 && !isSupportedTaskSchema(allTasks[index])) throw new Error('任务使用更新的协议，请升级 WorkDaddy 后再编辑');
+        if (index >= 0 && !isSupportedTaskSchema(allTasks[index])) throw new Error('任务使用更新的协议 请升级 WorkDaddy 后再编辑');
         if (index < 0 && allTasks.length >= 200) throw new Error('自动化任务数量已达到上限');
         const stored = index >= 0 && allTasks[index][AUTOMATION_ACCOUNT_SCOPE_KEY]
           ? { ...task, [AUTOMATION_ACCOUNT_SCOPE_KEY]: allTasks[index][AUTOMATION_ACCOUNT_SCOPE_KEY] }
@@ -16465,7 +19624,7 @@ function handleApi(req, res) {
           if (guard) return json(res, 409, { ok: false, error: guard, accountContextUnknown: true });
           return json(res, 404, { ok: false, error: '自动化任务不存在' });
         }
-        if (!canManuallyRunTask(task)) return json(res, 409, { ok: false, error: '此任务由事件或定时自动触发，无需手动运行' });
+        if (!canManuallyRunTask(task)) return json(res, 409, { ok: false, error: '此任务由事件或定时自动触发 无需手动运行' });
         const running = Array.from(automationRuns.values()).find((run) => run.taskId === id && run.status === 'running');
         if (running) return json(res, 409, { ok: false, error: '任务正在运行', run: automationPublicRun(running) });
         const run = startAutomationRun(task);
@@ -16506,7 +19665,7 @@ function handleApi(req, res) {
       const run = automationRuns.get(String(body && body.runId || ''));
       if (!run) return json(res, 404, { ok: false, error: '运行记录不存在' });
       // 当前执行器的网络/CDP调用由超时控制；停止请求先标记状态，避免新的批量运行进入。
-      if (run.status === 'running') { run.pendingEvent = null; run.stopRequested = true; run.phase = 'stopping'; run.error = '用户停止任务，正在安全收尾'; }
+      if (run.status === 'running') { run.pendingEvent = null; run.stopRequested = true; run.phase = 'stopping'; run.error = '用户停止任务 正在安全收尾'; }
       if (run.cleanupNotifications) await run.cleanupNotifications();
       return json(res, 200, { ok: true, run: automationPublicRun(run) });
     });
@@ -16526,11 +19685,11 @@ function handleApi(req, res) {
         if (action === 'delete') {
           writeAutomations(DATA_DIR, tasks.filter((task) => !selected.some((item) => item.id === task.id)));
         } else if (action === 'enable' || action === 'disable') {
-          if (selected.some(task => !isTaskCompatible(task))) throw new Error('任务使用更新的协议，请升级 WorkDaddy 后再编辑');
+          if (selected.some(task => !isTaskCompatible(task))) throw new Error('任务使用更新的协议 请升级 WorkDaddy 后再编辑');
           selected.forEach((task) => { task.enabled = action === 'enable'; task.updatedAt = Date.now(); });
           writeAutomations(DATA_DIR, tasks);
         } else if (action === 'run') {
-          if (selected.some((task) => !canManuallyRunTask(task))) return json(res, 409, { ok: false, error: '此任务由事件或定时自动触发，无需手动运行' });
+          if (selected.some((task) => !canManuallyRunTask(task))) return json(res, 409, { ok: false, error: '此任务由事件或定时自动触发 无需手动运行' });
           const blocked = selected.filter((task) => accountContextGuardError(task));
           if (blocked.length) return json(res, 409, { ok: false, error: accountContextGuardError(blocked[0]), accountContextUnknown: true });
           selected.forEach((task) => { if (!Array.from(automationRuns.values()).some((run) => run.taskId === task.id && run.status === 'running')) startAutomationRun(task); });
@@ -16552,7 +19711,7 @@ function handleApi(req, res) {
     return readBody(req).then((body) => {
       try {
         const state = setAskMode(!!body.enabled);
-        log(`[ask-mode] 决策弹窗开关已${state.enabled ? '开启' : '关闭'}（下次会话全局生效）`);
+        log(`[ask-mode] 决策弹窗开关已${state.enabled ? '开启' : '关闭'} 下次会话全局生效`);
         return json(res, 200, { ok: true, ...state });
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
@@ -16711,7 +19870,7 @@ function handleApi(req, res) {
     return readBody(req).then((body) => {
       try {
         const result = importQuickPhrases(body && body.content, body && body.password);
-        log(`[quick-phrases-import] 已导入 ${result.imported} 条，跳过 ${result.skipped} 条`);
+        log(`[quick-phrases-import] 已导入 ${result.imported} 条 跳过 ${result.skipped} 条`);
         return json(res, 200, { ok: true, ...result.state, imported: result.imported, skipped: result.skipped });
       } catch (error) {
         return json(res, 400, { ok: false, error: error.message });
@@ -16756,7 +19915,7 @@ function handleApi(req, res) {
         if (wasPrimary) primaryAccountStore.set('');
         const rulesRemoved = removeAutoCopyAccount(DATA_DIR, uid);
         invalidateCurrentAccountCache();
-        log(`[delete] 已永久删除账号备份 ${uid}（auth 存档清理 ${r.authFilesRemoved} 个）`);
+        log(`[delete] 已永久删除账号备份 ${uid} auth 存档清理 ${r.authFilesRemoved} 个`);
         return json(res, 200, { ok: true, deleted: r.deleted, uid, rulesRemoved, authFilesRemoved: r.authFilesRemoved });
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
@@ -16784,7 +19943,7 @@ function handleApi(req, res) {
       let relaunched = false;
       const resolution = resolveLogoutAuth();
       if (!resolution.file || resolution.ambiguous) {
-        return json(res, 409, { ok: false, quit, relaunched, error: '当前登录文件无法唯一确认，已拒绝退出登录' });
+        return json(res, 409, { ok: false, quit, relaunched, error: '当前登录文件无法唯一确认 已拒绝退出登录' });
       }
       const targetAuthFile = resolution.file;
       try {
@@ -16794,9 +19953,9 @@ function handleApi(req, res) {
         // Dynamic profiles use targetAuthFile; legacy fixed-path source remains documented as fs.unlinkSync(AUTH_FILE).
         if (fs.existsSync(targetAuthFile)) {
           fs.unlinkSync(targetAuthFile); // token 仍保留在 accounts/ 备份里
-          log('[logout] WorkBuddy 已退出，已删除登录文件（假退出，token 未过期，备份保留）');
+          log('[logout] WorkBuddy 已退出 已删除登录文件 假退出 token 未过期 备份保留');
         } else {
-          log('[logout] WorkBuddy 已退出，当前无登录文件');
+          log('[logout] WorkBuddy 已退出 当前无登录文件');
         }
         if (fs.existsSync(targetAuthFile)) {
           throw new Error('删除登录文件后仍然存在');
@@ -16876,7 +20035,7 @@ function handleApi(req, res) {
             });
           }).then(
             () => json(res, 200, { ok: true }),
-            () => json(res, 500, { ok: false, error: '无法启动系统浏览器，请确认已安装 xdg-utils' })
+            () => json(res, 500, { ok: false, error: '无法启动系统浏览器 请确认已安装 xdg-utils' })
           );
         }
         if (IS_WIN) {
@@ -16957,7 +20116,7 @@ function handleApi(req, res) {
       return json(res, 409, { ok: false, error: INCOMPLETE_PROCESS_ENUMERATION_MESSAGE });
     }
     if (clientRunning !== true) {
-      return json(res, 409, { ok: false, error: '客户端未在运行，无需重启' });
+      return json(res, 409, { ok: false, error: '客户端未在运行 无需重启' });
     }
     return (async () => {
       // Electron is single-instance: spawning the executable while the
@@ -16967,7 +20126,7 @@ function handleApi(req, res) {
       await quitWorkBuddy();
       await relaunchWorkBuddy();
       resetClientDebugState();
-      log('[cdp] 用户通过一键恢复重启了客户端，等待调试端口恢复');
+      log('[cdp] 用户通过一键恢复重启了客户端 等待调试端口恢复');
       return json(res, 202, { ok: true, pending: true });
     })().catch((e) => json(res, 500, { ok: false, error: String((e && e.message) || e) }));
   }
@@ -17011,7 +20170,7 @@ function handleApi(req, res) {
       return json(res, 400, { ok: false, error: '当前客户端不支持清理客户端临时文件' });
     }
     return inspectClientTemp(DATA_DIR, PROFILE).then(data => json(res, 200, { ok: true, ...data }))
-      .catch(() => json(res, 500, { ok: false, error: '无法统计临时文件，请检查目录权限后重试' }));
+      .catch(() => json(res, 500, { ok: false, error: '无法统计临时文件 请检查目录权限后重试' }));
   }
   if (req.method === 'POST' && p === '/api/client-temp') {
     return readBody(req).then(body => {
@@ -17021,7 +20180,7 @@ function handleApi(req, res) {
       }
       try {
         return json(res, 200, { ok: true, ...requestClientTempCleanup(DATA_DIR, PROFILE, body.pending) });
-      } catch (_) { return json(res, 500, { ok: false, error: '保存清理请求失败，请重试' }); }
+      } catch (_) { return json(res, 500, { ok: false, error: '保存清理请求失败 请重试' }); }
     });
   }
 
@@ -17037,7 +20196,7 @@ function handleApi(req, res) {
       try {
         return json(res, 200, { ok: true, ...setClientLaunchSettings(DATA_DIR, PROFILE.id, body, process.platform) });
       } catch (_) {
-        return json(res, 500, { ok: false, error: '保存软件渲染设置失败，请重试' });
+        return json(res, 500, { ok: false, error: '保存软件渲染设置失败 请重试' });
       }
     });
   }
@@ -17120,7 +20279,7 @@ function handleApi(req, res) {
         const reasonCode = body && body.reasonCode === null ? null : Number(body && body.reasonCode);
         if (![6000, 6004].includes(reasonCode)) {
           log('[model-rate-limit] WARN 拒绝上报: unsupported-reason-code');
-          return json(res, 400, { ok: false, error: '仅记录模型用量限制 code 6000 和频率限制 code 6004' });
+          return json(res, 400, { ok: false, error: '仅记录用量限制 code 6004 和请求受限 code 6000' });
         }
         const now = Date.now();
         const resetAt = body && body.resetAt === null ? null : Number(body && body.resetAt);
@@ -17145,18 +20304,34 @@ function handleApi(req, res) {
             return json(res, 200, { ok: true, skipped: 'before-account-switch' });
           }
         }
-        if (resetAt !== null && await CREDIT_USAGE_STORE.hasModelRateLimitElsewhere({ uid, modelId, resetAt, reasonCode, now })) {
-          return json(res, 200, { ok: true, skipped: 'duplicate-across-accounts' });
+        // 跨账号去重只压面板重复限流提示与切号带来的旧 429，不挡本账号自己的额度反推：
+        // 反推按本账号账单隔离、落在自己 uid 下，别的账号触发不能代替本账号学习额度。
+        const duplicateElsewhere = resetAt !== null && await CREDIT_USAGE_STORE.hasModelRateLimitElsewhere({ uid, modelId, resetAt, reasonCode, now });
+        const observedAt = Date.now();
+        if (!duplicateElsewhere) {
+          await CREDIT_USAGE_STORE.saveModelRateLimit({
+            uid, modelId,
+            modelName: String(body && body.modelName || '').slice(0, 256),
+            resetAt,
+            observedAt,
+            source: String(body && body.source || 'renderer-error').slice(0, 80),
+            reasonCode,
+          });
         }
-        await CREDIT_USAGE_STORE.saveModelRateLimit({
-          uid, modelId,
-          modelName: String(body && body.modelName || '').slice(0, 256),
-          resetAt,
-          observedAt: Date.now(),
-          source: String(body && body.source || 'renderer-error').slice(0, 80),
-          reasonCode,
-        });
-        return json(res, 200, { ok: true });
+        if (reasonCode === MODEL_QUOTA_EXHAUST_REASON) {
+          // 撞到今日用量上限就当场反推额度并落库：账单此刻最完整，也免得必须切过去
+          // 打开额度面板才生成估值，导致别的账号共享不到这份结果。反推失败不能影响限流记录。
+          // 即使这次被判跨账号重复，也要反推——否则本账号永远只能借用别人的估值。
+          try {
+            await refreshAccountBilling(uid, { from: Date.now() - 2 * MODEL_QUOTA_PERIOD_MS });
+            await saveModelQuotaEstimateForLimit({ uid, modelId, observedAt, resetAt });
+          } catch (error) {
+            log('[quota] 上报时反推额度失败: ' + String(error && error.message || error).slice(0, 160));
+          }
+        }
+        return json(res, 200, duplicateElsewhere
+          ? { ok: true, skipped: 'duplicate-across-accounts' }
+          : { ok: true });
       } catch (error) {
         log('[model-rate-limit] WARN 写入失败: storage-error');
         return json(res, 400, { ok: false, error: error.message });
@@ -17246,7 +20421,7 @@ function handleApi(req, res) {
         if (body.dismissNotice === true) return json(res, 200, { ok: true, ...dismissPersonaNotice(DATA_DIR) });
         const current = currentAccount();
         if (!current) throw new Error('请先登录账号');
-        if (body.currentUid !== String(current.uid)) throw new Error('当前账号已变化，请重新打开设置');
+        if (body.currentUid !== String(current.uid)) throw new Error('当前账号已变化 请重新打开设置');
         const accounts = listAccounts(DATA_DIR);
         if (!accounts.some(a => String(a.uid) === String(current.uid))) accounts.push(current);
         const result = configurePersona({ dataRoot: PROFILE.dataRoot, backupRoot: DATA_DIR, accounts,
@@ -17278,9 +20453,9 @@ function handleApi(req, res) {
           try { await reloadWorkBuddyPage({ waitForInjection: false, account: current }); reloaded = true; }
           catch (_) { /* The disk repair is complete; report reload separately. */ }
         }
-        log('[persona] 个性化设置复制完成，已保留修复前备份');
+        log('[persona] 个性化设置复制完成 已保留修复前备份');
         return json(res, 200, { ok: true, files: result.files, backedUp: true, reloaded,
-          hint: reloaded ? '个性化设置已复制并刷新窗口' : '个性化设置已复制，下次刷新窗口后生效' });
+          hint: reloaded ? '个性化设置已复制并刷新窗口' : '个性化设置已复制 下次刷新窗口后生效' });
       } catch (error) { return json(res, 400, { ok: false, error: error.message }); }
       finally { if (release) release(); }
     });
@@ -17308,7 +20483,9 @@ function handleApi(req, res) {
           return Object.assign({}, a, { creditSegments: [] }, cachedCredit || {}, {
             creditsFetchedAt,
             creditsStale: creditsFetchedAt == null || cachedCredit.creditsStale === true,
-            checkin: checkinDisplayValue(checked, today),
+            // 今天还没有任何签到查询记录时不下发 checkin（JSON 省略该键）：面板据此显示
+            // 「读取中」，不能把没查过的账号谎报成未签到。查过但今天没签到才发 null。
+            checkin: c && c.date === today ? checkinDisplayValue(checked, today) : undefined,
             activityStreak: growthStreakCache.peek(a.uid),
           });
         });
@@ -17331,35 +20508,6 @@ function handleApi(req, res) {
           });
         });
       });
-  }
-
-  // 智能轮换候选：只基于本地积分缓存计算，不切换账号、不发送任何消息。
-  if (req.method === 'GET' && p === '/api/accounts/rotation-plan') {
-    try {
-      const accounts = listAccountsWithRuntimeTokenCache();
-      const current = currentAccount();
-      const currentUid = String(url.searchParams.get('uid') || (current && current.uid) || '');
-      const enriched = accounts.map((account) => {
-        const cached = isAccountIdentityExpired(account) ? {} : accountCreditCache.get(account.uid);
-        return Object.assign({}, account, cached);
-      });
-      const plan = selectRotationPlanCandidate(enriched, currentUid, { threshold: 100 });
-      const currentEntry = enriched.find((account) => String(account.uid) === currentUid);
-      const currentCredits = currentEntry ? currentEntry.credits : null;
-      return json(res, 200, {
-        ok: true,
-        current: {
-          uid: currentUid,
-          credits: typeof currentCredits === 'number' && Number.isFinite(currentCredits) ? currentCredits : null,
-          unlimited: !!(currentEntry && currentEntry.creditUnlimited === true),
-        },
-        candidate: plan.candidate,
-        reason: plan.reason,
-      });
-    } catch (error) {
-      log('[rotation-plan] 计算轮换候选失败: ' + redactDiagnosticText(error && error.message || error, 300));
-      return json(res, 500, { ok: false, error: '计算轮换候选失败' });
-    }
   }
 
   // 查询指定账号的剩余积分（v2 全量资源 Account 汇总）
@@ -17414,45 +20562,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 会话完成后的轮换建议：用同一轮新鲜积分段比较所有账号，无法确认全局最早时不建议切换。
-  if (req.method === 'POST' && p === '/api/credit-rotation') {
-    return readBody(req).then(async (body) => {
-      const uid = String(body && body.uid || '').trim();
-      if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return json(res, 400, { ok: false, error: 'uid 格式无效' });
-      const current = currentAccount();
-      if (!current || String(current.uid) !== uid) return json(res, 409, { ok: false, error: '当前账号已发生变化' });
-      try {
-        const file = accountBackupFile(uid);
-        if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: '账号备份不存在' });
-        const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
-        const token = wdCompatAuthToken(raw && raw.auth);
-        if (!token) return json(res, 400, { ok: false, error: '备份中无 accessToken' });
-        const refreshed = await fetchCredits(token, raw.account || {});
-        let accounts;
-        try { accounts = await refreshCreditRotationAccounts(uid, refreshed); }
-        catch (_) { return json(res, 200, { ok: true, shouldSuggest: false, current: { uid, segments: refreshed.segments } }); }
-        const candidate = selectRotationCandidate(accounts, uid, Date.now());
-        if (!candidate) return json(res, 200, { ok: true, shouldSuggest: false, current: { uid, segments: refreshed.segments } });
-        return json(res, 200, {
-          ok: true,
-          shouldSuggest: true,
-          current: { uid, segments: refreshed.segments },
-          candidate: {
-            uid: candidate.account.uid,
-            nickname: candidate.account.nickname || '',
-            remaining: candidate.segment.remaining,
-            expiresAt: candidate.segment.expiresAt,
-          },
-          generatedAt: Date.now(),
-        });
-      } catch (e) {
-        log(`[credit-rotation] 查询 ${uid} 失败: ${e.message}`);
-        if (e && e.expired) return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
-        return json(res, 500, { ok: false, error: e.message });
-      }
-    });
-  }
-
   if (req.method === 'GET' && p === '/api/token-stats') {
 
     if (url.searchParams.get('cacheStatus') === '1') return json(res, 200, { ok: true, cacheReady: tokenStatsCacheReady(PROFILE.dataRoot, codeBuddyFiles ? {cacheFile:path.join(DATA_DIR,'token-stats-cache.json')} : {}) });
@@ -17494,6 +20603,32 @@ function handleApi(req, res) {
       });
   }
 
+  // 会话指标补子智能体 Token：宿主只把子智能体的积分并进主消息，
+  // Token 与输出 Token 留在 projects/<...>/<sessionId>/subagents/*.jsonl。
+  // 只读、失败返回空摘要，不打断面板。
+  if (req.method === 'GET' && p === '/api/session-usage') {
+    const conversationId = String(url.searchParams.get('conversationId') || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,120}$/.test(conversationId)) {
+      return json(res, 400, { ok: false, error: '会话标识无效' });
+    }
+    try {
+      const subagents = readSessionSubagentUsage(PROFILE.dataRoot, conversationId);
+      // 逐次 API 调用的真实用量与解码时长：渲染层 message.usage 只有「末次输入 + 输出累加」，
+      // 没有每次调用的输入总量、调用次数与时长；这里从会话 JSONL 的 providerData 汇总。
+      let requestUsage = null;
+      try {
+        requestUsage = readSessionRequestUsage(PROFILE.dataRoot, conversationId);
+      } catch (e) {
+        log('[session-usage] 读取请求级用量失败: ' + e.message);
+      }
+      return json(res, 200, { ok: true, conversationId, subagents, requestUsage });
+    } catch (e) {
+      log('[session-usage] 读取子智能体用量失败: ' + e.message);
+      return json(res, 200, { ok: true, conversationId, subagents: { runs: [],
+        total: { runs: 0, calls: 0, inputTokens: 0, outputTokens: 0, tokens: 0, cacheRead: 0, credit: 0 } }, requestUsage: null });
+    }
+  }
+
   if (req.method === 'GET' && p === '/api/credit-stats') {
         try {
       const range = historyRange(url.searchParams.get('days') || 7);
@@ -17526,7 +20661,7 @@ function handleApi(req, res) {
       return json(res, 202, { ok: true, job: creditHistorySync.start({ accounts: selected, days: range.days }),
         accounts: activeAccounts.map(a => ({ uid: a.uid, nickname: a.nickname || '' })) });
     }).catch(error => json(res, error.status || 400, { ok: false,
-      error: error.status === 409 ? '另一个积分查询正在进行，请稍后重试' : '查询参数无效，请选择近 7、30 或 90 天' }));
+      error: error.status === 409 ? '另一个积分查询正在进行 请稍后重试' : '查询参数无效 请选择近 7 30 或 90 天' }));
   }
 
   // Read-only daily growth/reward/cat summary. Tokens and upstream payloads stay in the daemon.
@@ -17613,7 +20748,7 @@ function handleApi(req, res) {
         if (error && error.duplicate) {
           const streak = await refreshStreak();
           const claimed = streak && streak.status === 'ready' && Array.isArray(streak.tiers) && streak.tiers.some(item => item.key === tier && item.status === 'claimed');
-          if (!claimed) return json(res, 409, { ok: false, error: '领取状态未能确认，请刷新后重试' });
+          if (!claimed) return json(res, 409, { ok: false, error: '领取状态未能确认 请刷新后重试' });
           log(`[growth] 账号 ${uid} 连续登录 ${tier} 奖励此前已领取`);
           return json(res, 200, { ok: true, uid, tier, alreadyClaimed: true, streak });
         }
@@ -17698,11 +20833,11 @@ function handleApi(req, res) {
         return json(res, 400, { ok: false, error: e.message });
       }
       if (!result.imported) {
-        log(`[bridge] 账号 ${result.uid} 已在本产品账号池，跳过导入`);
+        log(`[bridge] 账号 ${result.uid} 已在本产品账号池 跳过导入`);
       } else if (result.separated) {
-        log(`[bridge] 账号 ${result.uid} 已导入，凭据已续期`);
+        log(`[bridge] 账号 ${result.uid} 已导入 凭据已续期`);
       } else {
-        log(`[bridge] 账号 ${result.uid} 已导入，但凭据续期失败（${result.separateError}），这份备份可能已失效`);
+        log(`[bridge] 账号 ${result.uid} 已导入 但凭据续期失败 ${result.separateError} 这份备份可能已失效`);
       }
       return json(res, 200, Object.assign({ ok: true }, result));
     });
@@ -17729,7 +20864,7 @@ function handleApi(req, res) {
         const imported = result.results.filter((item) => item.imported).length;
         const needLogin = result.results.filter((item) => item.imported && !item.separated).length;
         const failed = result.results.filter((item) => item.error).length;
-        log(`[bridge] 批量导入 ${result.total} 个账号：成功 ${imported}，需重新登录 ${needLogin}，失败 ${failed}，已存在 ${result.skipped}`);
+        log(`[bridge] 批量导入 ${result.total} 个账号 成功 ${imported} 需重新登录 ${needLogin} 失败 ${failed} 已存在 ${result.skipped}`);
         return json(res, 200, Object.assign({ ok: true, imported, needLogin, failed }, result));
       } catch (e) {
         return json(res, 400, { ok: false, error: e.message });
@@ -17782,7 +20917,7 @@ function handleApi(req, res) {
         if (typeof body === 'string') text = body;
         else if (body && typeof body.content === 'string') text = body.content;
         else if (body && typeof body.data === 'string') text = body.data;
-        if (!text) throw new Error('未读取到有效内容，请选择导出文件');
+        if (!text) throw new Error('未读取到有效内容 请选择导出文件');
         let envelope;
         try { envelope = JSON.parse(text); } catch (_) { throw new Error('文件不是有效的导出 JSON'); }
         const plainJson = body && body.format === 'plain-json';
@@ -17815,7 +20950,7 @@ function handleApi(req, res) {
             });
             imported.push(uid);
           }
-          if (!imported.length) throw new Error('没有找到符合格式的账号，请先让 WorkBuddy 整理 JSON');
+          if (!imported.length) throw new Error('没有找到符合格式的账号 请先让 WorkBuddy 整理 JSON');
           invalidateCurrentAccountCache();
           log(`[import] JSON 导入 ${imported.length}/${candidates.length} 个账号`);
           return json(res, 200, { ok: true, imported, count: imported.length });
@@ -18066,7 +21201,7 @@ function handleApi(req, res) {
     try {
       const raw = String(req.url.split('?')[1] || '');
       const name = decodeURIComponent(/name=([^&]+)/.exec(raw) ? RegExp.$1 : '');
-      if (!/^custom-[A-Za-z0-9_.-]+\.webp$/i.test(name)) return json(res, 400, { ok: false, error: '仅支持删除自定义壁纸（custom-*.webp）' });
+      if (!/^custom-[A-Za-z0-9_.-]+\.webp$/i.test(name)) return json(res, 400, { ok: false, error: '仅支持删除自定义壁纸 custom-*.webp' });
       const file = path.join(WALLPAPERS_DIR, name);
       if (!fs.existsSync(file)) return json(res, 404, { ok: false, error: '壁纸不存在: ' + name });
       fs.unlinkSync(file);
@@ -18218,7 +21353,7 @@ function handleApi(req, res) {
       spaceIndexStaleSince = 0;
       return spaceIndexCache.value;
     } catch (error) {
-      log('[sessions] 读取官方空间信息失败，按工作目录分组: ' + error.message);
+      log('[sessions] 读取官方空间信息失败 按工作目录分组: ' + error.message);
       if (!spaceIndexStaleSince) spaceIndexStaleSince = Date.now();
       const previous = spaceIndexCache.value;
       const keepPrevious = previous && previous.supported && Date.now() - spaceIndexStaleSince < SPACE_INDEX_STALE_MAX_MS;
@@ -18261,9 +21396,10 @@ function handleApi(req, res) {
     if (uid) { clauses.push('user_id = ?'); params.push(uid); }
     // 时间筛选和排序按最近活动/修改时间；旧记录缺字段时回退到创建时间。
     // 官方空间（spaces）是分组标题的唯一来源：老库没有 space_id 列时仍按 cwd 兜底。
-    return Promise.all([sessionHasSpaceColumn(), readOfficialSpaceIndex()]).then(([hasSpaceColumn, spaceIndex]) => sqliteQuery(
+    return Promise.all([sessionHasSpaceColumn(), readOfficialSpaceIndex(), sessionHasColumn('session_settings')]).then(([hasSpaceColumn, spaceIndex, hasSettingsColumn]) => sqliteQuery(
       "SELECT id, cwd, user_id, title, custom_title, status, created_at, updated_at, last_activity_at, is_playground, project_id" +
       (hasSpaceColumn ? ", space_id" : "") +
+      (hasSettingsColumn ? ", session_settings" : "") +
       " FROM sessions WHERE " + clauses.join(' AND ') + " ORDER BY COALESCE(last_activity_at, updated_at, created_at) DESC, created_at DESC;",
       params
     )
@@ -18282,22 +21418,42 @@ function handleApi(req, res) {
           const owner = String(row.user_id || '').trim();
           if (!owner || rulesByUid[owner]) return;
           const rules = getAutoCopyRules(DATA_DIR, owner);
-          rulesByUid[owner] = { allSessions: rules.allSessions, sessions: new Set(rules.sessionIds), workspaces: new Set(rules.workspaces), lineages: rules.allLineages, branches: new Set(rules.branchSessionIds || []) };
+          // sessions/workspaces 的 Set 供工作区列判定；判定会话行必须走
+          // isAutoCopySessionSelected 用同一份数组口径（含 disabledSessionIds），
+          // 否则全量档下 enabled:false 的哨兵与 userDisabled 两种情况都会显示反。
+          rulesByUid[owner] = { allSessions: rules.allSessions, sessions: new Set(rules.sessionIds), sessionIds: rules.sessionIds, workspaces: new Set(rules.workspaces.map(workspaceKeyOf)), workspaceList: rules.workspaces, disabledSessionIds: rules.disabledSessionIds || [], lineages: rules.allLineages, branches: new Set(rules.branchSessionIds || []) };
         });
         const lineagesByUid = {}, branchesByUid = {};
         Object.keys(rulesByUid).forEach((owner) => { lineagesByUid[owner] = rulesByUid[owner].lineages; branchesByUid[owner] = rulesByUid[owner].branches; });
         const allSessions = dedupeAutoCopySessionRows(rows, lineagesByUid, branchesByUid).map((row) => {
-          const rules = rulesByUid[String(row.user_id || '').trim()] || { sessions: new Set(), workspaces: new Set() };
+          const rules = rulesByUid[String(row.user_id || '').trim()] || { allSessions: false, sessions: new Set(), sessionIds: [], workspaces: new Set(), workspaceList: [], disabledSessionIds: [] };
           return Object.assign({}, row, {
-            autoCopySession: rules.sessions.has(String(row.id)),
-            autoCopyWorkspace: rules.workspaces.has(canonicalWorkspace(row.cwd)),
+            autoCopySession: isAutoCopySessionSelected(
+              { allSessions: rules.allSessions, disabledSessionIds: rules.disabledSessionIds, sessionIds: rules.sessionIds, workspaces: rules.workspaceList },
+              row
+            ),
+            autoCopyWorkspace: rules.workspaces.has(workspaceKeyOf(row.cwd)),
           });
         });
-        const sessions = rangeMs ? allSessions.filter(row => Number(row.last_activity_at ?? row.updated_at ?? row.created_at) >= rangeMs) : allSessions;
-        const visibleIds = new Set(sessions.map((row) => String(row.id)));
+        // 时间筛选先算一遍，只用于给体积读取排优先级；真正的列表在剔除预热空会话
+        // 之后重新算，否则会出现「组头计数含空记录、列表不含」的口径分裂。
+        const rangeRows = rangeMs ? allSessions.filter(row => Number(row.last_activity_at ?? row.updated_at ?? row.created_at) >= rangeMs) : allSessions;
+        const visibleIds = new Set(rangeRows.map((row) => String(row.id)));
         const activityById = new Map(allSessions.map((row) => [String(row.id), Number(row.last_activity_at ?? row.updated_at ?? row.created_at) || 0]));
         const sizes = await readSessionSizesCached(allSessions.map(row => String(row.id)), { visible: visibleIds, activityById });
         allSessions.forEach(row => { row.totalBytes = sizes.get(String(row.id)); });
+        // 官方预热的空会话在这里一次收口：列表、总大小、空间会话数都由 allSessions
+        // 派生，只在前端藏会留下「组头写着 12 条、列表里只有 11 条」的错账。
+        const prewarmDropped = [];
+        for (let index = allSessions.length - 1; index >= 0; index -= 1) {
+          if (isPrewarmedEmptyDraft(allSessions[index], allSessions[index].totalBytes)) prewarmDropped.push(allSessions.splice(index, 1)[0]);
+        }
+        // 只在数量变化时记一行：静默轮询每几秒一次，逐次记会把 daemon.log 刷满。
+        if (prewarmDropped.length !== lastPrewarmDroppedCount) {
+          lastPrewarmDroppedCount = prewarmDropped.length;
+          if (prewarmDropped.length) log('[sessions] 已隐藏官方预热的空会话 sessions=' + prewarmDropped.length);
+        }
+        const sessions = rangeMs ? allSessions.filter(row => Number(row.last_activity_at ?? row.updated_at ?? row.created_at) >= rangeMs) : allSessions;
         // Account totals deliberately include sessions hidden by either filter.
         const totalBytes = allSessions.every(row => typeof row.totalBytes === 'number' && Number.isFinite(row.totalBytes))
           ? allSessions.reduce((sum, row) => sum + row.totalBytes, 0) : null;
@@ -18335,7 +21491,7 @@ function handleApi(req, res) {
         const currentRules = uid
           ? (rulesByUid[uid] || (() => {
               const rules = getAutoCopyRules(DATA_DIR, uid);
-              return { allSessions: rules.allSessions, sessions: new Set(rules.sessionIds), workspaces: new Set(rules.workspaces), lineages: rules.allLineages, branches: new Set(rules.branchSessionIds || []) };
+              return { allSessions: rules.allSessions, sessions: new Set(rules.sessionIds), workspaces: new Set(rules.workspaces.map(workspaceKeyOf)), lineages: rules.allLineages, branches: new Set(rules.branchSessionIds || []) };
             })())
           : null;
         // 只有当前列表为空时才统计归属，避免每次会话刷新都做一次全表分组。
@@ -18372,7 +21528,7 @@ function handleApi(req, res) {
               : { enabled: false, supported: false },
             sessionDbMissing: true,
             sessionDbPath: e.dbPath || '',
-            hint: '还没有找到会话数据：宿主首次保存会话后会自动生成会话数据库，生成后点上方刷新即可；若你迁移过宿主数据目录，请重启客户端后再试。',
+            hint: '还没有找到会话数据 宿主首次保存会话后会自动生成会话数据库 生成后点上方刷新即可 若你迁移过宿主数据目录 请重启客户端后再试',
           });
         }
         // 库存在、只是此刻读不到（被占用 / 权限 / 句柄耗尽）。这跟“没有会话”
@@ -18383,7 +21539,7 @@ function handleApi(req, res) {
             ok: false,
             sessionDbUnreadable: true,
             sessionDbPath: e.dbPath || '',
-            error: '会话数据库暂时无法读取（' + (e.errno || '文件被占用') + '），请稍后重试',
+            error: '会话数据库暂时无法读取 ' + (e.errno || '文件被占用') + ' 请稍后重试',
             retryable: true,
           });
         }
@@ -18394,7 +21550,7 @@ function handleApi(req, res) {
           return json(res, 409, {
             ok: false,
             code: e.code,
-            error: '个人版与企业版共用官方会话 UID，无法可靠区分会话归属，已停止同步；账号备份和切换仍可使用',
+            error: '个人版与企业版共用官方会话 UID 无法可靠区分会话归属 已停止同步 账号备份和切换仍可使用',
           });
         }
         // CodeDaddy 的会话列表依赖客户端调试连接。调试端口在官方自动更新后
@@ -18405,7 +21561,7 @@ function handleApi(req, res) {
           ok: false,
           needsClientReconnect: unavailable,
           error: unavailable
-            ? '客户端调试连接不可用，请在会话页点击「重启客户端并恢复连接」'
+            ? '客户端调试连接不可用 请在会话页点击重启客户端并恢复连接'
             : e.message,
         };
         // 其余错误同样转发已知 code（例如存储层错误），前端据此区分可重试状态。
@@ -18505,7 +21661,7 @@ function handleApi(req, res) {
           return json(res, 503, {
             ok: false,
             sessionDbUnreadable: true,
-            error: '会话数据库暂时无法读取（' + (e.errno || '文件被占用') + '），请稍后重试',
+            error: '会话数据库暂时无法读取 ' + (e.errno || '文件被占用') + ' 请稍后重试',
             retryable: true,
           });
         }
@@ -18514,14 +21670,58 @@ function handleApi(req, res) {
   }
   // 自动复制一致性审计：GET /api/sessions/duplicates
   // 只读：返回重复成员、失效映射等诊断信息，不修改任何会话或元数据。
+  // 必须带上软删行：只查活会话会把「可恢复的软删副本」误报成目标不存在。
   if (req.method === 'GET' && p === '/api/sessions/duplicates') {
     return Promise.resolve()
       .then(async () => {
         const config = readAutoCopyConfig(DATA_DIR);
-        const rows = await sqliteQuery('SELECT id,user_id,title,custom_title,updated_at FROM sessions WHERE deleted_at IS NULL;');
+        const rows = await sqliteQuery('SELECT id,user_id,title,custom_title,updated_at,deleted_at FROM sessions;');
         return json(res, 200, { ok: true, ...auditAutoCopyConfig(config, rows) });
       })
       .catch((e) => json(res, 500, { ok: false, error: e.message }));
+  }
+  // 清理失效同步记录：POST /api/sessions/duplicates/prune
+  // 只摘掉指向已不存在会话的成员、索引与复制账本，不删除任何会话文件。
+  // 必须与切号/复制互斥：切号过程中会话库可能只反映部分账号，按那一刻的快照
+  // 清理会把其它账号仍有效的成员误判成失效。
+  if (req.method === 'POST' && p === '/api/sessions/duplicates/prune') {
+    return readBody(req).then(async (body) => {
+      let releaseSessionSync = null;
+      try {
+        const preview = !!(body && body.preview === true);
+        if (!body || (body.confirm !== true && body.preview !== true)) return json(res, 400, { ok: false, error: '需要确认后才能清理' });
+        if (typeof assertAccountSwitchIdle === 'function') {
+          releaseSessionSync = await assertAccountSwitchIdle();
+        }
+        const rows = await sqliteQuery('SELECT id FROM sessions;');
+        const existingIds = new Set(rows.map((row) => String(row && row.id || '').trim()).filter(Boolean));
+        if (preview) {
+          const plan = pruneAutoCopyStaleEntries(DATA_DIR, existingIds, { dryRun: true });
+          const items = [];
+          (Array.isArray(plan.lineages) ? plan.lineages : []).forEach((id) => items.push({ kind: 'lineage', id }));
+          (Array.isArray(plan.members) ? plan.members : []).forEach((member) => items.push({ kind: 'member', id: String(member.id || ''), userId: String(member.uid || ''), lineageId: String(member.lineageId || '') }));
+          (Array.isArray(plan.copies) ? plan.copies : []).forEach((copy) => items.push({ kind: 'copy', id: String(copy.targetId || ''), userId: String(copy.targetUid || ''), lineageId: String(copy.lineageId || '') }));
+          (Array.isArray(plan.indexes) ? plan.indexes : []).forEach((index) => items.push({ kind: 'index', id: String(index.id || ''), userId: String(index.uid || '') }));
+          const total = items.length;
+          return json(res, 200, {
+            ok: true, preview: true, ...plan,
+            total, items: items.slice(0, 100), hasMore: total > 100, listTruncated: total > 100,
+          });
+        }
+        const result = pruneAutoCopyStaleEntries(DATA_DIR, existingIds);
+        if (result.changed) {
+          log(`[sessions-duplicates] 已清理失效同步记录 成员 ${result.removedMembers} 会话组 ${result.removedLineages} 复制记录 ${result.removedCopies} 索引 ${result.removedIndexes}`);
+        }
+        return json(res, 200, { ok: true, ...result });
+      } catch (e) {
+        const message = String(e && e.message || '');
+        const status = /账号正在切换|会话同步尚未完成/.test(message) ? 409 : 500;
+        log('[sessions-duplicates] 清理失败: ' + (typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 200) : message.slice(0, 120)));
+        return json(res, status, { ok: false, error: status === 409 ? '账号正在切换或会话同步尚未完成 请稍后重试' : '清理失效同步记录失败' });
+      } finally {
+        if (releaseSessionSync) releaseSessionSync();
+      }
+    });
   }
   // 合并重复成员：POST /api/sessions/duplicates/merge
   // 仅在两侧快照完全一致时把 removeId 从 lineage 中摘除；不删除会话文件，
@@ -18545,7 +21745,7 @@ function handleApi(req, res) {
         const keepSnapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, keepId, aliases, cache);
         const removeSnapshot = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, removeId, aliases, cache);
         if (sessionSync.compareSnapshots(keepSnapshot, removeSnapshot).kind !== 'equal') {
-          return json(res, 409, { ok: false, error: '两侧内容不同，不能合并' });
+          return json(res, 409, { ok: false, error: '两侧内容不同 不能合并' });
         }
         if (!removeAutoCopySessionMember(DATA_DIR, lineageId, uid, removeId)) {
           return json(res, 409, { ok: false, error: '重复成员已不存在' });
@@ -18648,10 +21848,10 @@ function handleApi(req, res) {
       if (kind === 'public') { allowed.push(address); continue; }
       if (kind === 'loopback') {
         if (hostname === 'localhost' || net.isIP(hostname)) { allowed.push(address); continue; }
-        throw new Error('模型 URL 域名解析到回环地址，已拒绝探测');
+        throw new Error('模型 URL 域名解析到回环地址 已拒绝探测');
       }
       if (MODEL_PROBE_ALLOW_PRIVATE && (kind === 'private' || kind === 'unknown')) { allowed.push(address); continue; }
-      throw new Error('模型 URL 指向内网/保留地址，已拒绝探测（确需探测内网模型服务时设置 WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE=1）');
+      throw new Error('模型 URL 指向内网 保留地址 已拒绝探测 确需探测内网模型服务时设置 WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE=1');
     }
     return allowed;
   }
@@ -18735,14 +21935,24 @@ function handleApi(req, res) {
           authorized: status >= 200 && status < 300,
           message: status >= 200 && status < 300
             ? '接口可用'
-            : (status === 401 || status === 403 ? '接口可达，但 API Key 可能无效' : `接口返回 HTTP ${status}`),
+            : (status === 401 || status === 403 ? '接口可达 但 API Key 可能无效' : `接口返回 HTTP ${status}`),
         };
       }
     }
-    const message = lastStatus ? `接口返回 HTTP ${lastStatus}` : (lastError ? `请求失败：${lastError}` : '无法连接模型服务');
+    const message = lastStatus ? `接口返回 HTTP ${lastStatus}` : (lastError ? `请求失败 ${lastError}` : '无法连接模型服务');
     return { status: lastStatus, reachable: false, authorized: false, message };
   }
 
+  // 模型额度：宿主模型目录不带 freeQuota、也不带全部模型的倍率，由守护进程按同一份
+  // 官方目录与进度代查。查询失败只返回空列表，让面板整块隐藏，不猜测剩余百分比。
+  if (req.method === 'GET' && p === '/api/model-quota') {
+    return resolveModelQuotaForCurrentAccount()
+      .then((result) => json(res, 200, { ok: true, ...result }))
+      .catch((error) => {
+        log('[quota] 额度查询失败: ' + redactDiagnosticText(String(error && error.message || error || ''), 200));
+        return json(res, 502, { ok: false, uid: '', models: [], account: null, error: '额度查询失败' });
+      });
+  }
   // 模型管理：列表返回供模型页 UI 展示的摘要。apiKey 默认脱敏（与 lib.maskApiKey
   // 一致），只有用户在编辑弹窗里显式点击「显示」才通过 /api/models/reveal
   // 单条取回明文，避免密钥随列表响应进入 DOM、诊断日志或截图。
@@ -18805,7 +22015,7 @@ function handleApi(req, res) {
       try {
         const result = await thirdPartyModels.import(body);
         return json(res, 200, { ok: true, confirmationRequired: result.confirmationRequired, duplicateIds: result.duplicateIds, imported: result.imported, replaced: result.replaced, sameIdSkipped: result.sameIdSkipped });
-      } catch (_) { return json(res, 400, { ok: false, error: '第三方模型导入失败，请重新读取列表并确认；原配置备份会保留在本地' }); }
+      } catch (_) { return json(res, 400, { ok: false, error: '第三方模型导入失败 请重新读取列表并确认 原配置备份会保留在本地' }); }
     });
   }
   if (req.method === 'POST' && p === '/api/models/backup') {
@@ -18895,7 +22105,7 @@ function handleApi(req, res) {
     return readBody(req).then(async (body) => {
       try {
         if (body && body.enabled !== false && sharedSessionPoolEnabled()) {
-          return json(res, 409, { ok: false, error: '共享会话池已开启，自动同步已停用；请先关闭共享会话池' });
+          return json(res, 409, { ok: false, error: '共享会话池已开启 自动同步已停用 请先关闭共享会话池' });
         }
         const uid = String(body.uid || '').trim();
         const kind = body.kind === 'workspace' ? 'workspace' : 'session';
@@ -18911,6 +22121,246 @@ function handleApi(req, res) {
         assertSessionAccountIdentity(uid);
         const rules = setAutoCopyRule(DATA_DIR, { uid, kind, key, enabled: body.enabled !== false });
         return json(res, 200, { ok: true, uid, kind, key: kind === 'workspace' ? canonicalWorkspace(key) : key, rules });
+      } catch (e) {
+        return json(res, 400, { ok: false, error: e.message });
+      }
+    });
+  }
+  // 同步设置：GET 读三档与目标账号；POST { mode } 或 { targets: { scope, key, uids } }
+  if (p === '/api/sessions/sync-settings') {
+    // GET 与 POST 复用同一份状态，避免两处各拼一遍字段漂移。
+    const syncSettingsPayload = () => {
+      const config = readAutoCopyConfig(DATA_DIR);
+      const poolEnabled = sharedSessionPoolEnabled();
+      const currentUid = String((currentAccount() || {}).uid || '');
+      // 前端列表行只有 sessionId、没有 lineageId，所以除了按 lineageId 索引的
+      // targets.sessions 之外，再给两份映射：sessionTargets 只列显式设置过目标
+      // 账号的 lineage，sessionLineages 让前端把 (uid, sessionId) 换成 lineageId。
+      // 后者只遍历 sessionIndex（有 lineage 的会话），不做全表扫描。
+      const sessionLineages = {};
+      const index = config.sessionIndex || {};
+      for (const uid of Object.keys(index)) {
+        const bucket = index[uid];
+        if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+        const mapped = {};
+        for (const sessionId of Object.keys(bucket)) {
+          const lineageId = bucket[sessionId];
+          if (lineageId && config.sessions[lineageId]) mapped[sessionId] = lineageId;
+        }
+        if (Object.keys(mapped).length) sessionLineages[uid] = mapped;
+      }
+      // 会话列表行上的 autoCopySession 用的是「显式关闭优先」判定，前端要纠正
+      // 显示就必须拿到同一份禁用名单；只给 sessionIds 会把全量档下 userDisabled
+      // 的会话重新标成「已同步」。
+      const disabledSessionIds = [];
+      const seenDisabled = new Set();
+      for (const ownerUid of Object.keys(index)) {
+        const bucket = index[ownerUid];
+        if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) continue;
+        for (const sessionId of Object.keys(bucket)) {
+          const lineage = config.sessions[bucket[sessionId]];
+          if (!lineage || lineage.userDisabled !== true || seenDisabled.has(sessionId)) continue;
+          seenDisabled.add(sessionId);
+          disabledSessionIds.push(sessionId);
+        }
+      }
+      return {
+        ok: true,
+        mode: poolEnabled ? 'pool' : (config.mode === 'session' ? 'session' : 'off'),
+        // 首次进入的三选一卡片靠这个字段判断是否已经选过；开池走同一写入口也会置 true。
+        modeChosen: config.modeChosen === true,
+        allSessions: config.allSessions === true,
+        disabledSessionIds,
+        targets: {
+          default: config.targets.default,
+          workspaces: config.targets.workspaces,
+          sessions: config.targets.sessions,
+        },
+        sessionTargets: config.targets.sessions,
+        sessionLineages,
+        accounts: listAccounts(DATA_DIR).map((account) => ({
+          uid: account.uid,
+          nickname: account.nickname || account.uid,
+          current: account.uid === currentUid,
+        })),
+        sharedPool: {
+          enabled: poolEnabled,
+          supported: !!(PROFILE.capabilities && PROFILE.capabilities.sharedPool),
+        },
+      };
+    };
+    if (req.method === 'GET') return json(res, 200, syncSettingsPayload());
+    if (req.method === 'POST') {
+      return readBody(req).then((body) => {
+        try {
+          const payload = body && typeof body === 'object' ? body : {};
+          if (payload.mode !== undefined) {
+            // 开池是破坏性的合并，只走共享池自己的开关与确认流程。
+            if (payload.mode === 'pool') return json(res, 409, { ok: false, error: '切换到共享会话池请用共享池开关' });
+            if (payload.mode !== 'off' && payload.mode !== 'session') return json(res, 400, { ok: false, error: '无效的同步模式' });
+            // 池开着时 GET 的档位恒为 pool，写进去的 off/session 会被读掩盖：当时的界面
+            // 看不出问题，等用户关池那一刻自动同步忽然按这个档位开始复制全部会话。
+            // 写入必须显式失败，不能把「写成功但读不到」留成一个延迟生效的开关。
+            if (sharedSessionPoolEnabled()) {
+              return json(res, 409, { ok: false, error: '共享会话池开启时档位固定为共享会话池 请先关闭共享池' });
+            }
+            // 同步会话档＝默认全量：选它就是要所有已有会话和新会话都同步，逐行只是
+            // 在这之上断开（userDisabled）或单独连接。关闭档才把全量开关收回去。
+            // 关闭档同时断联所有连接（名单/工作区/逐条 lineage），不把旧名单留到下次
+            // 开同步时悄悄生效；档位、全量开关与连接一次写盘，避免读到中途态。
+            setAutoCopySettings(DATA_DIR, {
+              mode: payload.mode,
+              allSessions: payload.mode === 'session',
+              disconnectAll: payload.mode === 'off',
+            });
+          }
+          if (payload.targets && typeof payload.targets === 'object') {
+            let targetKey = payload.targets.key;
+            if (payload.targets.scope === 'session') {
+              // 前端只有 sessionId，没有 lineageId：key 不是已存在的 lineageId
+              // 且带了源账号 uid 时，按 (uid, sessionId) 解析出 lineageId。
+              // key 本身就是 lineageId 时保持原行为。
+              const wanted = String(targetKey || '').trim();
+              const sourceUid = String(payload.targets.uid || '').trim();
+              const config = readAutoCopyConfig(DATA_DIR);
+              // 缺 uid 时无法把 sessionId 换成 lineageId，直接带着 sessionId 走下去
+              // 会被 setAutoCopyTargets 当成 lineageId，报「规则不存在」误导用户。
+              if (wanted && !sourceUid && !config.sessions[wanted]) {
+                return json(res, 400, { ok: false, error: '缺少源账号 uid' });
+              }
+              if (wanted && sourceUid && !config.sessions[wanted]) {
+                const resolved = getAutoCopySession(DATA_DIR, sourceUid, wanted);
+                if (!resolved || !resolved.lineageId) {
+                  return json(res, 400, { ok: false, error: '会话还没有同步规则' });
+                }
+                targetKey = resolved.lineageId;
+              }
+            }
+            setAutoCopyTargets(DATA_DIR, {
+              scope: payload.targets.scope,
+              key: targetKey,
+              uids: payload.targets.uids,
+              // 显式 clear 才是「取消这一层限定、回退继承」；uids:null 是这一层明确全部账号。
+              clear: payload.targets.clear === true,
+            });
+          }
+          return json(res, 200, syncSettingsPayload());
+        } catch (e) {
+          return json(res, 400, { ok: false, error: e.message });
+        }
+      });
+    }
+  }
+  // 会话 / 工作区连接：一次请求同时写「是否连接」与「连接哪些账号」。
+  // 面板上的连接胶囊与断开都走这里，避免前端连发两条请求时留下
+  // 「规则已开、目标账号还是旧名单」的中途态。
+  if (req.method === 'POST' && p === '/api/sessions/connection') {
+    return readBody(req).then(async (body) => {
+      try {
+        const payload = body && typeof body === 'object' ? body : {};
+        const scope = payload.scope;
+        if (scope !== 'session' && scope !== 'workspace' && scope !== 'task') return json(res, 400, { ok: false, error: '无效的连接范围' });
+        if (sharedSessionPoolEnabled()) {
+          // 池开着时列表不复制文件，连接规则只会在关池那一刻忽然生效。
+          return json(res, 409, { ok: false, error: '共享会话池已开启 请先关闭共享会话池' });
+        }
+        const enabled = payload.enabled !== false;
+        const uid = String(payload.uid || '').trim();
+        const key = String(payload.key || '').trim();
+        const dangerousConnectionKey = (value) => value === '__proto__' || value === 'constructor' || value === 'prototype';
+        const validConnectionUid = (value) => /^[A-Za-z0-9_-]{1,128}$/.test(value) && !dangerousConnectionKey(value);
+        if (scope !== 'task' && !key) return json(res, 400, { ok: false, error: '缺少连接对象' });
+        // uids:null 表示不限账号并清掉该范围的显式名单；数组是白名单。
+        // 断开默认传 null：规则已经 userDisabled / 已移除，名单留着只会在
+        // 下次连接时悄悄沿用旧账号，不如清掉。
+        const rawUids = payload.uids === undefined ? null : payload.uids;
+        if (rawUids !== null && !Array.isArray(rawUids)) return json(res, 400, { ok: false, error: '目标账号名单无效' });
+        // 任务组：一次请求把整组一次性任务逐条落地。规则与名单按行各写一次，
+        // 中途任何一条失败就把 meta.json 还原成进来时的字节，不留「连了一半」。
+        if (scope === 'task') {
+          const rawIds = Array.isArray(payload.ids) ? payload.ids.map((id) => String(id || '').trim()).filter(Boolean) : [];
+          const ids = [...new Set(rawIds)];
+          if (!ids.length) return json(res, 400, { ok: false, error: '缺少连接对象' });
+          if (!ids.every((id) => isValidSessionId(id) && !dangerousConnectionKey(id))) {
+            return json(res, 400, { ok: false, error: '包含无效的会话 ID' });
+          }
+          if (ids.length > 200) return json(res, 400, { ok: false, error: '任务组一次最多连接 200 条会话' });
+          const rows = await sqliteQuery(
+            "SELECT id, user_id, is_playground FROM sessions WHERE id IN (" + sqlPlaceholders(ids) + ") AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0;",
+            ids
+          );
+          if (!rows.length) return json(res, 404, { ok: false, error: '任务会话不存在或已删除' });
+          const foundIds = new Set(rows.map((row) => String(row.id || '')));
+          if (rows.length !== ids.length || foundIds.size !== ids.length || ids.some((id) => !foundIds.has(id))) {
+            return json(res, 404, { ok: false, error: '任务会话不存在或已删除' });
+          }
+          if (rows.some((row) => Number(row.is_playground) !== 1)) {
+            return json(res, 400, { ok: false, error: '任务组里包含非任务会话' });
+          }
+          const metaPath = path.join(DATA_DIR, 'meta.json');
+          let metaBefore = null;
+          try { metaBefore = fs.readFileSync(metaPath); } catch (_) { metaBefore = null; }
+          let total = 0;
+          try {
+            for (const row of rows) {
+              const ownerUid = String(row.user_id || '').trim();
+              if (!ownerUid) throw new Error('任务会话缺少归属账号');
+              assertSessionAccountIdentity(ownerUid);
+              const sessionId = String(row.id);
+              setAutoCopyRule(DATA_DIR, { uid: ownerUid, kind: 'session', key: sessionId, enabled });
+              const lineageId = getAutoCopySession(DATA_DIR, ownerUid, sessionId).lineageId || '';
+              if (lineageId) {
+                // 断开才清名单；连接写 null 是「全部账号」显式哨兵，必须压过工作区限制。
+                setAutoCopyTargets(DATA_DIR, { scope: 'session', key: lineageId, uids: rawUids, clear: !enabled });
+              }
+              total += 1;
+            }
+          } catch (error) {
+            try {
+              if (metaBefore) fs.writeFileSync(metaPath, metaBefore);
+              else fs.rmSync(metaPath, { force: true });
+            } catch (_) {}
+            invalidateAutoCopyConfigCache(DATA_DIR);
+            throw error;
+          }
+          invalidateAutoCopyConfigCache(DATA_DIR);
+          return json(res, 200, { ok: true, scope: 'task', enabled, total });
+        }
+        let lineageId = '';
+        const metaPath = path.join(DATA_DIR, 'meta.json');
+        let metaBefore = null;
+        try { metaBefore = fs.readFileSync(metaPath); } catch (_) { metaBefore = null; }
+        try {
+          if (scope === 'session') {
+            if (!uid) return json(res, 400, { ok: false, error: '缺少源账号 uid' });
+            if (!validConnectionUid(uid)) return json(res, 400, { ok: false, error: '源账号 uid 无效' });
+            if (!isValidSessionId(key) || dangerousConnectionKey(key)) {
+              return json(res, 400, { ok: false, error: '包含无效的会话 ID' });
+            }
+            const resolved = getAutoCopySession(DATA_DIR, uid, key);
+            lineageId = resolved.lineageId || '';
+            // enabled:true 会清掉 userDisabled；false 也可能需要新建 lineage 记录
+            // 「这条会话被用户显式关闭」，否则全量档下从没碰过的会话断开是空操作。
+            setAutoCopyRule(DATA_DIR, { uid, kind: 'session', key, enabled });
+            lineageId = getAutoCopySession(DATA_DIR, uid, key).lineageId || lineageId;
+            if (lineageId) setAutoCopyTargets(DATA_DIR, { scope: 'session', key: lineageId, uids: rawUids, clear: !enabled });
+          } else {
+            if (uid && !validConnectionUid(uid)) return json(res, 400, { ok: false, error: '源账号 uid 无效' });
+            if (dangerousConnectionKey(key)) return json(res, 400, { ok: false, error: '无效的工作区路径' });
+            const workspace = canonicalWorkspace(key);
+            if (!workspace || dangerousConnectionKey(workspace)) return json(res, 400, { ok: false, error: '缺少工作区路径' });
+            setAutoCopyRule(DATA_DIR, { uid, kind: 'workspace', key, enabled });
+            setAutoCopyTargets(DATA_DIR, { scope: 'workspace', key: workspace, uids: rawUids, clear: !enabled });
+          }
+        } catch (error) {
+          try {
+            if (metaBefore) fs.writeFileSync(metaPath, metaBefore);
+            else fs.rmSync(metaPath, { force: true });
+          } catch (_) {}
+          invalidateAutoCopyConfigCache(DATA_DIR);
+          throw error;
+        }
+        return json(res, 200, { ok: true, scope, lineageId, enabled });
       } catch (e) {
         return json(res, 400, { ok: false, error: e.message });
       }
@@ -18937,6 +22387,28 @@ function handleApi(req, res) {
     if (req.method === 'POST') {
       return readBody(req).then(async (body) => {
         try {
+          // 原地修复：去重中断时数据库行已删、正文已进隔离区，这里按 id 从备份库
+          // 把行补回并搬回正文。不退出客户端、不覆盖主库，用户点一下会话就回来。
+          if (body && body.action === 'repair') {
+            const busy = sharedPoolBusyError();
+            if (busy) return json(res, 409, { ok: false, error: busy.message });
+            const releaseRepair = acquireSharedPoolOperation('repair');
+            let result;
+            try {
+              result = await repairInterruptedSharedPoolDedupe('manual');
+            } finally {
+              releaseRepair();
+            }
+            if (!result || !result.repaired) {
+              return json(res, 409, {
+                ok: false,
+                error: result && result.reason === 'no-journal' ? '没有需要修复的去重记录' : '原地修复未完成 请使用恢复备份',
+                result,
+                sharedPool: sharedPoolPublicStatus(),
+              });
+            }
+            return json(res, 200, { ok: true, result, sharedPool: sharedPoolPublicStatus() });
+          }
           // 用共享池备份恢复会话数据库：先回复请求，再退出客户端、覆盖数据库并自动重启。
           if (body && body.action === 'restore-backup') {
             const busy = sharedPoolBusyError();
@@ -18947,7 +22419,7 @@ function handleApi(req, res) {
             if (body.confirm !== true) return json(res, 400, { ok: false, error: '恢复备份需要确认' });
             const running = safeClientRunning();
             if (running === null) {
-              return json(res, 409, { ok: false, error: '无法确认 WorkBuddy 是否在运行，请手动关闭 WorkBuddy 后重试' });
+              return json(res, 409, { ok: false, error: '无法确认 WorkBuddy 是否在运行 请手动关闭 WorkBuddy 后重试' });
             }
             // 锁要跨后台任务持有：先占用，再在恢复任务结束时释放。
             sharedPoolRestoreInProgress = true;
@@ -18976,11 +22448,23 @@ function handleApi(req, res) {
                   // ERESTOREINTERRUPTED（另一个进程在恢复 / 库被占用）与
                   // ERESTOREINCOMPLETE（恢复不完整）都不可继续：把原因回传共享池
                   // 状态，并失效读缓存——主库可能已经被写过一半。
-                  if (error && (error.code === 'ERESTOREINTERRUPTED' || error.code === 'ERESTOREINCOMPLETE')) {
+                  // ECODEBUDDY_RESTORE_ALIGN：catalog 已回退但正文目录没能搬回，
+                  // 同样是「恢复成功但打不开」，必须让面板看到而不是只写日志。
+                  if (error && (error.code === 'ERESTOREINTERRUPTED' || error.code === 'ERESTOREINCOMPLETE' ||
+                      error.code === 'ECODEBUDDY_RESTORE_ALIGN')) {
                     recordSharedPoolRestoreBlocked(error.code, message, {
                       blocked: error.code === 'ERESTOREINTERRUPTED',
                       status: typeof error.status === 'number' ? error.status : 409,
                     });
+                  } else {
+                    // 其他失败（客户端没能退出、进程状态无法确认、覆盖被占用）同样
+                    // 会把用户留在「恢复备份」这一步：面板要能看到真实原因，否则
+                    // 只能反复点恢复、每次都只看到同一句「请恢复备份」。
+                    recordSharedPoolRestoreBlocked(
+                      (error && error.code) || 'erestorefailed',
+                      message,
+                      { blocked: false, status: typeof (error && error.status) === 'number' ? error.status : 500 }
+                    );
                   }
                   try { invalidateReadCache(); } catch (_) {}
                 })
@@ -19007,7 +22491,7 @@ function handleApi(req, res) {
                   return json(res, 409, {
                     ok: false,
                     recoveryRequired: true,
-                    error: '上次迁移结果无法确认，请先在会话页使用「恢复备份」：' + (error.message || error),
+                    error: '上次迁移结果无法确认 请先在会话页使用恢复备份 ' + (error.message || error),
                   });
                 }
                 if (sharedPoolPublicStatus().recoveryRequired) {
@@ -19016,12 +22500,12 @@ function handleApi(req, res) {
                   return json(res, 409, {
                     ok: false,
                     recoveryRequired: true,
-                    error: '上次迁移结果仍无法确认，请先在会话页使用「恢复备份」',
+                    error: '上次迁移结果仍无法确认 请先在会话页使用恢复备份',
                   });
                 }
                 log('[shared-pool] 已核对并完成上次未确认的 CodeDaddy 会话迁移');
               } else {
-                return json(res, 409, { ok: false, error: '上次共享池操作未完成，请先在会话页使用「恢复备份」完成恢复' });
+                return json(res, 409, { ok: false, error: '上次共享池操作未完成 请先在会话页使用恢复备份完成恢复' });
               }
             }
             const account = currentAccount() || {};
@@ -19044,7 +22528,7 @@ function handleApi(req, res) {
                 ok: false,
                 needsClientReconnect: unavailable,
                 error: unavailable
-                  ? '客户端调试连接不可用，请先在状态页重启/恢复客户端，再切回当前账号'
+                  ? '客户端调试连接不可用 请先在状态页重启 恢复客户端 再切回当前账号'
                   : (error.message || '归属切换失败'),
               });
             } finally {
@@ -19058,7 +22542,7 @@ function handleApi(req, res) {
             if (busy) return json(res, 409, { ok: false, error: busy.message });
             const journalInspection = inspectJournal(DATA_DIR);
             if (journalInspection.recoveryRequired || sharedPoolPublicStatus().recoveryRequired) {
-              return json(res, 409, { ok: false, error: '上次共享池操作未完成，请先在会话页使用「恢复备份」完成恢复' });
+              return json(res, 409, { ok: false, error: '上次共享池操作未完成 请先在会话页使用恢复备份完成恢复' });
             }
             const releaseOperation = acquireSharedPoolOperation('dedupe');
             try {
@@ -19078,12 +22562,35 @@ function handleApi(req, res) {
             } finally {
               releaseOperation();
             }
-            log('[shared-pool] 已关闭共享会话池（会话数据未改动）');
+            log('[shared-pool] 已关闭共享会话池 会话数据未改动');
             return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus() });
           }
           const existing = readSharedSessionPool(DATA_DIR);
           if (existing.enabled) {
-            return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus(), alreadyEnabled: true });
+            // 已经在池里时重复开启不备份也不删文件，只把状态重新归位：
+            // 连接一律回到「全部账号」，归属一律收回当前账号。上次迁移失败、
+            // 或从旧版本升上来留着逐条连接时，这一下就能修好。
+            if (body.confirm !== true) {
+              return json(res, 200, { ok: true, sharedPool: sharedPoolPublicStatus(), alreadyEnabled: true });
+            }
+            const journalInspection = inspectJournal(DATA_DIR);
+            if (journalInspection.recoveryRequired || sharedPoolPublicStatus().recoveryRequired) {
+              return json(res, 409, { ok: false, error: '上次共享池操作未完成 请先在会话页使用恢复备份完成恢复' });
+            }
+            const releaseOperation = acquireSharedPoolOperation('normalize');
+            try {
+              const adopted = await adoptSharedPoolNow('shared-pool-normalize');
+              return json(res, 200, {
+                ok: true,
+                sharedPool: sharedPoolPublicStatus(),
+                alreadyEnabled: true,
+                deduped: existing.deduped,
+                migrated: adopted.migrated,
+                normalized: adopted.normalized,
+              });
+            } finally {
+              releaseOperation();
+            }
           }
           if (body.confirm !== true) {
             return json(res, 400, { ok: false, error: '开启共享会话池需要确认备份与去重操作' });
@@ -19092,10 +22599,27 @@ function handleApi(req, res) {
             const busy = sharedPoolBusyError();
             if (busy) return json(res, 409, { ok: false, error: busy.message });
           }
-          // 路由层提前返回 409，让面板能显示可读的恢复提示；enable 内部仍有兜底检查。
-          const journalInspection = inspectJournal(DATA_DIR);
+          // 有未完成的 journal 时先原地补回再继续：补得回来就不该让用户为了
+          // 一次崩溃去退出客户端整体回滚。补不回来才退回「恢复备份」。
+          let journalInspection = inspectJournal(DATA_DIR);
           if (journalInspection.recoveryRequired || sharedPoolPublicStatus().recoveryRequired) {
-            return json(res, 409, { ok: false, error: '上次共享池操作未完成，请先在会话页使用「恢复备份」完成恢复' });
+            const repair = await repairInterruptedSharedPoolDedupe('enable-route');
+            if (!repair || !repair.repaired) {
+              return json(res, 409, {
+                ok: false,
+                repairRequired: true,
+                error: '上次去重中断的会话还没补回 请先在会话页点立即补回会话 失败再用恢复备份',
+              });
+            }
+            log('[shared-pool] 开启路由已补回上次中断的去重 rows=' + (repair.rows || 0) + ' files=' + (repair.files || 0));
+            journalInspection = inspectJournal(DATA_DIR);
+            if (journalInspection.recoveryRequired) {
+              return json(res, 409, {
+                ok: false,
+                repairRequired: true,
+                error: '上次去重中断的会话还没补回 请先在会话页点立即补回会话 失败再用恢复备份',
+              });
+            }
           }
           const releaseOperation = acquireSharedPoolOperation('enable');
           let result;
@@ -19137,9 +22661,11 @@ function handleApi(req, res) {
       try {
         if (!body || typeof body.enabled !== 'boolean') return json(res, 400, { ok: false, error: '缺少全量自动复制开关状态' });
         if (body.enabled && sharedSessionPoolEnabled()) {
-          return json(res, 409, { ok: false, error: '共享会话池已开启，自动同步已停用；请先关闭共享会话池' });
+          return json(res, 409, { ok: false, error: '共享会话池已开启 自动同步已停用 请先关闭共享会话池' });
         }
-        const result = setAutoCopyAllSessions(DATA_DIR, body.enabled);
+        // mode 与 allSessions 必须一次写盘：只写 allSessions 会留下
+        // mode:'session' + allSessions:false 的不一致态。
+        const result = setAutoCopySettings(DATA_DIR, { mode: body.enabled ? 'session' : 'off', allSessions: body.enabled });
         return json(res, 200, { ok: true, autoCopyAll: result.allSessions });
       } catch (e) {
         return json(res, 400, { ok: false, error: e.message });
@@ -19158,7 +22684,7 @@ function handleApi(req, res) {
         // is replacing its auth file. Never let that old page mark the newly
         // active account (or keep the old account dirty) after the switch.
         if (currentUid && claimedUid && claimedUid !== currentUid) {
-          return json(res, 409, { ok: false, error: '账号已切换，忽略旧会话通知' });
+          return json(res, 409, { ok: false, error: '账号已切换 忽略旧会话通知' });
         }
         const uid = currentUid ||
           (/^[A-Za-z0-9_-]{1,128}$/.test(claimedUid) && fs.existsSync(accountBackupFile(claimedUid)) ? claimedUid : '');
@@ -19193,7 +22719,7 @@ function handleApi(req, res) {
   // Old injected panels may still call this route. Never restore the former
   // baseline-clearing overwrite behavior, even with a stale UI.
   if (req.method === 'POST' && p === '/api/sessions/auto-copy/reset') {
-    return json(res, 410, { ok: false, error: '会话已分叉，已保留双方内容；不再支持重置后覆盖' });
+    return json(res, 410, { ok: false, error: '会话已分叉 已保留双方内容 不再支持重置后覆盖' });
   }
   // 当前任务或刚完成的任务：renderer 重载后仍可恢复复制进度。
   if (req.method === 'GET' && p === '/api/sessions/auto-copy/active') {
@@ -19228,19 +22754,24 @@ function handleApi(req, res) {
   if (req.method === 'POST' && p === '/api/sessions/export') {
     return readBody(req).then(async (body) => {
       let result;
+      const withoutAttachments = !!(body && body.withoutAttachments === true);
+      // 兼容旧版只影响本次导出：产出 v2 加密 JSON，旧版客户端能直接导入。
+      const legacy = !!(body && body.legacy === true);
+      // 不设密码只对新版流式包有效：旧版客户端必须输入密码才能解开。
+      const passwordless = !!(body && body.passwordless === true) && !legacy;
       try {
         if (body && body.background === true) {
           const ids = normalizeSessionIdBatch(body.ids);
           if (!ids.length) throw new Error('未选择会话');
-          const job = sessionExportJobs.start(ids, body.password);
+          const job = sessionExportJobs.start(ids, body.password, { withoutAttachments, legacy, passwordless });
           return json(res, 202, { ok: true, job });
         }
-        result = await exportSessions(body && body.ids, body && body.password);
+        result = await exportSessions(body && body.ids, body && body.password, { withoutAttachments, legacy, passwordless });
         if (res.destroyed) return;
         const headers = {
-          'Content-Type': 'application/octet-stream',
+          'Content-Type': legacy ? 'application/json' : 'application/octet-stream',
           'Content-Length': fs.statSync(result.file).size,
-          'Content-Disposition': 'attachment; filename="WorkDaddy-sessions.wds"',
+          'Content-Disposition': 'attachment; filename="' + (legacy ? 'WorkDaddy-sessions.json' : 'WorkDaddy-sessions.wds') + '"',
           'X-WorkDaddy-Count': String(result.count),
           'Access-Control-Expose-Headers': 'X-WorkDaddy-Count',
           'Cache-Control': 'no-store',
@@ -19273,7 +22804,7 @@ function handleApi(req, res) {
           const body = await readBody(req);
           result = await importSessions(body && body.content, body && body.password, body && body.targetUid);
         }
-        log(`[sessions-import] 已导入 ${result.imported.length} 个会话，失败 ${result.failed} 个`);
+        log(`[sessions-import] 已导入 ${result.imported.length} 个会话 失败 ${result.failed} 个`);
         // 导入会生成新的物理会话 ID，清掉可能残留的旧体积记录。
         for (const item of result.imported) {
           if (!item) continue;
@@ -19286,7 +22817,9 @@ function handleApi(req, res) {
           count: result.imported.length,
           imported: result.imported,
           failed: result.failed,
+          skipped: Array.isArray(result.skipped) ? result.skipped : [],
           errors: result.errors,
+          withoutAttachments: result.withoutAttachments === true,
         });
       } catch (error) {
         return json(res, Number(error && error.statusCode) || 400, { ok: false, error: error.message });
@@ -19331,9 +22864,9 @@ function handleApi(req, res) {
       if (!ids.length) return json(res, 400, { ok: false, error: '未选择会话' });
       if (!targetUid) return json(res, 400, { ok: false, error: '未指定目标账号' });
       if (sharedSessionPoolEnabled()) {
-        return json(res, 409, { ok: false, error: '共享会话池已开启，所有账号已共用同一份会话，无需复制' });
+        return json(res, 409, { ok: false, error: '共享会话池已开启 所有账号已共用同一份会话 无需复制' });
       }
-      if (accountSwitchInProgress) return json(res, 409, { ok: false, error: '账号正在切换，请稍后同步' });
+      if (accountSwitchInProgress) return json(res, 409, { ok: false, error: '账号正在切换 请稍后同步' });
       const copyOperation = Symbol('manual-session-copy');
       sessionCopyLocks.set(copyOperation, true);
       try {
@@ -19383,17 +22916,22 @@ function handleApi(req, res) {
       if (!targetUid) return json(res, 400, { ok: false, error: '未指定目标账号' });
       try {
         const placeholders = sqlPlaceholders(ids);
-        const before = await sqliteQuery(
-          'SELECT id, user_id FROM sessions WHERE id IN (' + placeholders + ') AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0;',
-          ids
-        );
-        before.forEach(row => assertSessionAccountIdentity(row.user_id));
-        const transferAt = Date.now();
-        await sqliteRun(
-          "UPDATE sessions SET user_id = ?, updated_at = ? WHERE id IN (" + placeholders + ");",
-          [targetUid, Date.now(), ...ids]
-        );
-        await recordSessionOwnershipTransfer(before, targetUid, transferAt, 'sessions-migrate');
+        // 手动迁移与共享池迁移共用一把锁：两边都在改 sessions.user_id 并各自记账，
+        // 交错时后写的一方会用过期快照覆盖前者的归属段。
+        const before = await runOwnershipMigrationExclusive(async () => {
+          await settlePendingOwnershipAccounting('sessions-migrate');
+          const rows = await sqliteQuery(
+            'SELECT id, user_id FROM sessions WHERE id IN (' + placeholders + ') AND deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0;',
+            ids
+          );
+          rows.forEach(row => assertSessionAccountIdentity(row.user_id));
+          const transferAt = Date.now();
+          await commitSessionOwnershipTransfer(rows, targetUid, transferAt, 'sessions-migrate', () => sqliteRun(
+            "UPDATE sessions SET user_id = ?, updated_at = ? WHERE id IN (" + placeholders + ");",
+            [targetUid, Date.now(), ...ids]
+          ));
+          return rows;
+        });
         before.forEach(row => SESSION_SEARCH.scheduleSession(row.id));
         let rulesMoved = 0;
         for (const row of before) {
@@ -19423,8 +22961,22 @@ function handleApi(req, res) {
       }
     });
   }
-  // 删除会话：删除即同步。开启自动同步后，会话在任一账号被删除都要在所有账号
-  // 一起消失，因此这里只有 lineage 一种范围（展开同源副本），且必须预览后再确认。
+  // 删除会话：删除即同步。范围只含当前仍连接的账号副本（断联那份保留），
+  // 必须预览后再确认。旧面板缓存脚本还会发 scope:'lineage'，按同一语义处理。
+  if (req.method === 'GET' && p === '/api/sessions/recovery') {
+    return json(res, 200, { ok: true, recovery: sessionOps.readRecovery(DATA_DIR) || null });
+  }
+  if (req.method === 'POST' && p === '/api/sessions/recovery') {
+    return readBody(req).then(async () => {
+      try {
+        const result = await retrySessionOperationRecovery('manual');
+        if (!result.ok) return json(res, 409, { ok: false, error: result.error });
+        return json(res, 200, result);
+      } catch (error) {
+        return json(res, 500, { ok: false, error: String(error && error.message || error) });
+      }
+    });
+  }
   if (req.method === 'POST' && p === '/api/sessions/delete') {
     return readBody(req).then(async (body) => {
       let ids;
@@ -19432,7 +22984,7 @@ function handleApi(req, res) {
       catch (e) { return json(res, 400, { ok: false, error: e.message }); }
       if (!ids.length) return json(res, 400, { ok: false, error: '未选择会话' });
       if (!ids.every(isValidSessionId)) return json(res, 400, { ok: false, error: '包含无效的会话 ID' });
-      if ((body.scope !== undefined && body.scope !== 'lineage')
+      if ((body.scope !== undefined && body.scope !== 'connected' && body.scope !== 'lineage')
         || (body.preview !== undefined && typeof body.preview !== 'boolean')) {
         return json(res, 400, { ok: false, error: '无效的删除范围' });
       }
@@ -19446,34 +22998,144 @@ function handleApi(req, res) {
           releaseSessionSync = await assertAccountSwitchIdle();
         }
         const requestedSet = new Set(ids.map(String));
-        const members = collectLineageMembersForDelete(DATA_DIR, ids);
-        const memberIds = Array.from(new Set(members.map((m) => m.id).filter((id) => isValidSessionId(id))));
-        if (!memberIds.length) return json(res, 404, { ok: false, error: '会话不存在或已删除' });
-        const placeholders = sqlPlaceholders(memberIds);
-        const before = await sqliteQuery('SELECT id, user_id FROM sessions WHERE id IN (' + placeholders + ') AND COALESCE(is_background_automation, 0) = 0;', memberIds);
-        before.forEach(row => assertSessionAccountIdentity(row.user_id));
-        const matchedSet = new Set(before.map((row) => String(row.id || '')));
-        const matchedIds = memberIds.filter((id) => matchedSet.has(String(id)));
-        const matchedRows = before.filter((row) => matchedSet.has(String(row.id || '')));
+        // 范围只含「当前仍连接」的副本：断联的账号自己那份保留，删它等于替用户
+        // 做了「断联还要一起删」的决定，和连接语义相反。
+        const scope = await resolveDeleteScope(ids);
+        if (!scope.rows.length) return json(res, 404, { ok: false, error: '会话不存在或已删除' });
+        scope.rows.forEach((row) => assertSessionAccountIdentity(row.user_id));
+        const matchedIds = scope.rows.map((row) => String(row.id));
         const cascaded = matchedIds.filter(id => !requestedSet.has(String(id))).length;
         const previewToken = crypto.createHash('sha256').update(JSON.stringify([
-          [...requestedSet].sort(), matchedRows.map(row => [String(row.id), String(row.user_id)]).sort((a, b) => a[0].localeCompare(b[0])),
+          [...requestedSet].sort(), scope.rows.map(row => [String(row.id), String(row.user_id)]).sort((a, b) => a[0].localeCompare(b[0])),
         ])).digest('hex');
         if (body.preview === true) return json(res, 200, {
-          ok: true, scope: 'lineage', total: matchedIds.length, cascaded,
-          accounts: new Set(matchedRows.map(row => String(row.user_id))).size, previewToken,
+          ok: true, scope: 'connected', total: matchedIds.length, cascaded,
+          accounts: scope.accounts.length, accountNames: scope.accounts.map((item) => item.nickname),
+          bytes: scope.bytes,
+          // 断联副本数让确认框能说明「这几份会留下」，而不是悄悄少删。
+          keptDisconnected: scope.kept.length, previewToken,
         });
         if (body.previewToken !== previewToken) {
-          return json(res, 409, { ok: false, error: '删除范围已变化，请重新预览并确认' });
+          return json(res, 409, { ok: false, error: '删除范围已变化 请重新预览并确认' });
         }
-        const result = await deleteSessionCopies(matchedIds, matchedRows);
+        // 动手前预检：结构不符（官方更新改表）或上次回滚未完成，一律不写。
+        const ready = await sessionDataPreflight();
+        if (!ready.ok) {
+          return json(res, 409, { ok: false, error: ready.failed[0].error, checks: ready.checks });
+        }
+        const result = await deleteSessionCopiesTransactional(scope.rows);
+        // 断联副本保留并独立：从 lineage 摘除，避免它们继续作为同源成员被
+        // 下一次核对/同步当作「已登记删除后又恢复」而复活或回写。
+        for (const row of scope.kept) {
+          if (!row.lineageId || typeof removeAutoCopySessionMember !== 'function') continue;
+          try {
+            removeAutoCopySessionMember(DATA_DIR, row.lineageId, String(row.user_id || ''), String(row.id || ''));
+          } catch (_) {}
+        }
         await SESSION_SEARCH.initialize().catch(() => {});
-        matchedIds.forEach((id) => SESSION_SEARCH.removeSession(id));
-        log(`[sessions-delete] 已真实删除 ${result.deleted} 个会话（DB + ${result.filesRemoved} 项文件，同源副本 ${cascaded}）`);
-        return json(res, 200, { ok: true, deleted: result.deleted, requested: ids.length, cascaded, filesRemoved: result.filesRemoved, rulesRemoved: result.rulesRemoved });
+        log(`[sessions-delete] 已删除 ${result.deleted} 个会话 DB + ${result.filesRemoved} 项文件 级联 ${cascaded} 保留断联副本 ${scope.kept.length}`);
+        return json(res, 200, {
+          ok: true, deleted: result.deleted, requested: ids.length, cascaded,
+          filesRemoved: result.filesRemoved, rulesRemoved: result.rulesRemoved,
+          keptDisconnected: scope.kept.length,
+        });
       } catch (e) {
-        const status = /账号正在切换|会话同步尚未完成/.test(String(e && e.message || '')) ? 409 : 500;
-        return json(res, status, { ok: false, error: e.message });
+        const message = String(e && e.message || '');
+        const status = /账号正在切换|会话同步尚未完成|无法可靠区分会话归属/.test(message) || e && e.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT' ? 409 : 500;
+        log('[sessions-delete] 删除失败: ' + (typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 200) : message.slice(0, 120)));
+        return json(res, status, {
+          ok: false,
+          error: status === 409
+            ? (/账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
+              : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '无法可靠区分会话归属 请稍后重试')
+            : '删除会话失败',
+        });
+      } finally {
+        if (releaseSessionSync) releaseSessionSync();
+      }
+    });
+  }
+  // 清理空壳会话：POST /api/sessions/cleanup-empty
+  // 只处理「没有标题、没有任何正文」的会话记录（自动化失败留下的空任务、
+  // 新建后没发出去的草稿）。软删，不删消息文件，可从回收站恢复。
+  if (req.method === 'POST' && p === '/api/sessions/cleanup-empty') {
+    return readBody(req).then(async (body) => {
+      const preview = !!(body && body.preview === true);
+      if (!body || (body.confirm !== true && body.preview !== true)) return json(res, 400, { ok: false, error: '需要确认后才能清理空壳会话' });
+      let releaseSessionSync = null;
+      if (!preview) {
+        try {
+          if (typeof assertAccountSwitchIdle === 'function') {
+            releaseSessionSync = await assertAccountSwitchIdle();
+          }
+        } catch (error) {
+          const message = String(error && error.message || '');
+          log('[sessions-cleanup-empty] 获取切号互斥失败: ' + (typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 120) : message.slice(0, 120)));
+          const busyMessage = /账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
+            : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '当前会话操作忙碌 请稍后重试';
+          return json(res, 409, { ok: false, error: busyMessage });
+        }
+      }
+      try {
+        // 多取一行判断是否还有下一批；单次上限 5000（与永久清理同口径），
+        // 避免一次请求锁库太久。
+        const fetched = await sqliteQuery(
+          "SELECT id, user_id, title, custom_title, created_at, updated_at, is_background_automation, deleted_at FROM sessions "
+          + "WHERE deleted_at IS NULL AND COALESCE(is_background_automation, 0) = 0 "
+          + "AND TRIM(COALESCE(title, '')) = '' AND TRIM(COALESCE(custom_title, '')) = '' "
+          + "ORDER BY created_at ASC LIMIT 5001;"
+        );
+        const hasMore = fetched.length > 5000;
+        const rows = fetched.slice(0, 5000);
+        const shellIds = await findShellSessionIds(rows);
+        if (preview) {
+          const shellSet = new Set(shellIds.map((id) => String(id)));
+          const items = rows.filter((row) => shellSet.has(String(row.id || ''))).map((row) => ({
+            id: String(row.id || ''),
+            userId: String(row.user_id || ''),
+            title: String(row.title || ''),
+            customTitle: String(row.custom_title || ''),
+            createdAt: Number(row.created_at) || 0,
+            updatedAt: Number(row.updated_at) || 0,
+          }));
+          return json(res, 200, {
+            ok: true, preview: true, scanned: rows.length,
+            total: items.length, items: items.slice(0, 100), listTruncated: items.length > 100, hasMore,
+          });
+        }
+        if (!shellIds.length) {
+          log('[sessions-cleanup-empty] 没有可清理的空壳会话 候选 ' + rows.length + ' hasMore=' + hasMore);
+          return json(res, 200, { ok: true, scanned: rows.length, deleted: 0, hasMore });
+        }
+        const result = await softDeleteAutomationSessions(shellIds, '清理空壳会话');
+        if (result.deleted) {
+          // 空壳会话同样进回收站账本（CodeDaddy 直接删除，不登记）：留 7 天可恢复，
+          // 之后永久删除，避免行一直累积。
+          if (!result.hard) {
+            try { automationSessionRetention.recordPruned(DATA_DIR, result.ids, Date.now()); }
+            catch (error) { log('[sessions-cleanup-empty] 登记回收站账本失败: ' + error.message); }
+          }
+          await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-cleanup-empty').catch(() => {});
+          await SESSION_SEARCH.initialize().catch(() => {});
+        }
+        log('[sessions-cleanup-empty] 已清理 ' + result.deleted + ' 个空壳会话 候选 ' + rows.length + ' hasMore=' + hasMore);
+        return json(res, 200, {
+          ok: true,
+          scanned: rows.length,
+          deleted: result.deleted,
+          skipped: Math.max(0, rows.length - result.deleted),
+          hasMore,
+        });
+      } catch (error) {
+        const message = String(error && error.message || '');
+        const status = /账号正在切换|会话同步尚未完成|无法可靠区分会话归属/.test(message)
+          || error && error.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT' ? 409 : 500;
+        log('[sessions-cleanup-empty] 清理失败: ' + (typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 200) : message.slice(0, 120)));
+        const clientError = status === 409
+          ? (/账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
+            : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '无法可靠区分会话归属 请稍后重试')
+          : '清理空壳会话失败';
+        return json(res, status, { ok: false, error: clientError });
       } finally {
         if (releaseSessionSync) releaseSessionSync();
       }
@@ -19487,10 +23149,11 @@ function handleApi(req, res) {
       try {
         const uid = String(body && body.uid || '').trim();
         const allAccounts = !!(body && body.allAccounts === true);
+        const preview = !!(body && body.preview === true);
         if (uid) assertSessionAccountIdentity(uid);
         // 账号未知时绝不能默认清理全部账号：那会跨账号误删，必须显式确认。
         if (!uid && !allAccounts) {
-          return json(res, 409, { ok: false, error: '账号未识别，请先登录或显式选择全部账号' });
+          return json(res, 409, { ok: false, error: '账号未识别 请先登录或显式选择全部账号' });
         }
         if (typeof assertAccountSwitchIdle === 'function') {
           releaseSessionSync = await assertAccountSwitchIdle();
@@ -19500,7 +23163,7 @@ function handleApi(req, res) {
         if (uid) { clauses.push('user_id = ?'); params.push(uid); }
         // 多取一行判断是否还有未处理的软删会话；处理上限仍是 5000。
         const fetched = await sqliteQuery(
-          'SELECT id, user_id FROM sessions WHERE ' + clauses.join(' AND ') + ' ORDER BY deleted_at ASC LIMIT 5001;',
+          'SELECT id, user_id, title, custom_title, updated_at, deleted_at FROM sessions WHERE ' + clauses.join(' AND ') + ' ORDER BY deleted_at ASC LIMIT 5001;',
           params
         );
         const hasMore = fetched.length > 5000;
@@ -19516,18 +23179,25 @@ function handleApi(req, res) {
         });
         const requestedIds = verifiedRows.map((row) => String(row.id || '')).filter((id) => isValidSessionId(id));
         if (!requestedIds.length) {
-          log(`[sessions-purge] 没有可清理的软删除会话（skipped=${skipped} hasMore=${hasMore}）`);
+          if (preview) {
+            return json(res, 200, {
+              ok: true, preview: true, purged: 0, cascaded: 0, skipped, hasMore,
+              total: 0, items: [], listTruncated: false,
+            });
+          }
+          log(`[sessions-purge] 没有可清理的软删除会话 skipped=${skipped} hasMore=${hasMore}`);
           return json(res, 200, { ok: true, purged: 0, filesRemoved: 0, skipped, hasMore });
         }
-        // 删除即同步：清理前展开 lineage，把其它账号的同源副本一起删除，并给
-        // 全部成员账号写「已删除」排除，保证清理后切号不会再复制回来。
+        // 删除即同步：清理前展开 lineage，只永久清理已软删的同源副本（其它账号
+        // 的活副本保留并独立），同时给全部成员账号写「已删除」排除，保证清理后
+        // 切号不会再复制回来。
         const members = collectLineageMembersForDelete(DATA_DIR, requestedIds);
         const memberIds = Array.from(new Set(
           members.map((member) => String(member.id || '')).filter((id) => isValidSessionId(id))
         ));
         const memberRows = memberIds.length
           ? await sqliteQuery(
-            'SELECT id, user_id FROM sessions WHERE id IN (' + sqlPlaceholders(memberIds) + ');',
+            'SELECT id, user_id, title, custom_title, updated_at, deleted_at FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(memberIds) + ');',
             memberIds
           )
           : [];
@@ -19535,22 +23205,60 @@ function handleApi(req, res) {
           const rowUid = String(row.user_id || '').trim();
           if (rowUid) assertSessionAccountIdentity(rowUid);
         });
+        const deleteIds = Array.from(new Set(
+          memberRows.map((row) => String(row.id || '')).filter((id) => isValidSessionId(id))
+        ));
+        if (preview) {
+          const requestedSet = new Set(requestedIds);
+          const rowById = new Map();
+          verifiedRows.forEach((row) => rowById.set(String(row.id || ''), row));
+          memberRows.forEach((row) => rowById.set(String(row.id || ''), row));
+          const items = deleteIds.map((id) => {
+            const row = rowById.get(id) || {};
+            return {
+              id,
+              userId: String(row.user_id || ''),
+              title: String(row.title || ''),
+              customTitle: String(row.custom_title || ''),
+              updatedAt: row.updated_at || null,
+              deletedAt: row.deleted_at || null,
+              cascade: !requestedSet.has(id),
+            };
+          });
+          return json(res, 200, {
+            ok: true, preview: true, purged: items.length,
+            cascaded: Math.max(0, deleteIds.length - requestedIds.length),
+            filesRemoved: 0, skipped, hasMore,
+            total: items.length,
+            items: items.slice(0, 100),
+            listTruncated: items.length > 100,
+          });
+        }
         // Record the deletion before removing rows, so allSessions sync cannot
         // recreate these copies on the next switch. preserveMembers 让恢复入口仍然可用。
         recordSessionDeletion(DATA_DIR, verifiedRows.concat(memberRows), {
           preserveMembers: true,
           excludeLineageMembers: true,
         });
-        const deleteIds = Array.from(new Set(
-          memberRows.map((row) => String(row.id || '')).filter((id) => isValidSessionId(id))
-        ));
+        // 同源成员里仍然活着的其它账号副本必须保留并独立：从 lineage 摘除，
+        // 否则它们会带着排除标记被下一次核对误判成「用户恢复」。
+        const deleteSet = new Set(deleteIds);
+        if (typeof removeAutoCopySessionMember === 'function') {
+          for (const member of members) {
+            const mid = String(member && member.id || '');
+            if (!mid || deleteSet.has(mid) || !isValidSessionId(mid)) continue;
+            const lineageId = String(member && member.lineageId || '');
+            if (!lineageId) continue;
+            try { removeAutoCopySessionMember(DATA_DIR, lineageId, String(member.uid || ''), mid); } catch (_) {}
+          }
+        }
         let filesRemoved = 0;
         if (codeBuddyFiles) {
-          for (const id of memberIds) {
+          for (const id of deleteIds) {
             try { filesRemoved += codeBuddyFiles.remove(id); } catch (_) {}
           }
         } else {
-          for (const id of memberIds) {
+          for (const id of deleteIds) {
             try { filesRemoved += deleteSessionFiles(PROFILE.dataRoot, id); }
             catch (error) { log(`[sessions-purge] 删除文件 ${id} 失败: ${error.message}`); }
           }
@@ -19560,16 +23268,29 @@ function handleApi(req, res) {
             'DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(deleteIds) + ');',
             deleteIds
           );
+          // 硬删成功后按会话表收敛一次同步元数据：只保留删除排除（上面那次
+          // preserveMembers）会让血缘成员与复制账本一直指向已不存在的会话，
+          // 面板就会长期列出失效项。墓碑仍在，恢复入口照样能按 lineage 解除排除。
+          try {
+            const remaining = await sqliteQuery('SELECT id FROM sessions;');
+            const existingIds = new Set(remaining.map((row) => String(row && row.id || '').trim()).filter(Boolean));
+            const pruned = pruneAutoCopyStaleEntries(DATA_DIR, existingIds);
+            if (pruned.changed) {
+              log(`[sessions-purge] 同步清理失效记录 成员 ${pruned.removedMembers} 会话组 ${pruned.removedLineages} 复制记录 ${pruned.removedCopies}`);
+            }
+          } catch (error) {
+            log(`[sessions-purge] 清理失效同步记录失败: ${error.message}`);
+          }
         }
         deleteIds.forEach((id) => invalidateSessionSize(id));
         await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-purge').catch(() => {});
         await SESSION_SEARCH.initialize().catch(() => {});
         deleteIds.forEach((id) => SESSION_SEARCH.removeSession(id));
-        log(`[sessions-purge] 已永久清理 ${deleteIds.length} 个软删除会话（同源 ${memberIds.length}，文件 ${filesRemoved} 项，skipped=${skipped} hasMore=${hasMore}）`);
+        log(`[sessions-purge] 已永久清理 ${deleteIds.length} 个软删除会话 同源软删 ${Math.max(0, deleteIds.length - requestedIds.length)} 保留活副本 ${Math.max(0, members.length - memberIds.length)} 文件 ${filesRemoved} 项 skipped=${skipped} hasMore=${hasMore}`);
         return json(res, 200, {
           ok: true,
           purged: deleteIds.length,
-          cascaded: Math.max(0, memberIds.length - requestedIds.length),
+          cascaded: Math.max(0, deleteIds.length - requestedIds.length),
           filesRemoved,
           skipped,
           hasMore,
@@ -19579,7 +23300,12 @@ function handleApi(req, res) {
         const status = /账号正在切换|会话同步尚未完成|无法可靠区分会话归属/.test(message) || error && error.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT'
           ? 409
           : 500;
-        return json(res, status, { ok: false, error: message });
+        log(`[sessions-purge] 清理失败: ${typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 200) : message.slice(0, 120)}`);
+        const clientError = status === 409
+          ? (/账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
+            : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '无法可靠区分会话归属 请稍后重试')
+          : '清理已删除会话失败';
+        return json(res, status, { ok: false, error: clientError });
       } finally {
         if (releaseSessionSync) releaseSessionSync();
       }
@@ -19597,11 +23323,17 @@ function handleApi(req, res) {
       // 已不在删除态（deleted_at IS NULL）的行不算恢复：否则未知/活着的 id 会得到
       // 一个「看起来成功」的回执，前端会误以为撤销了删除。
       return sqliteQuery(
-        'SELECT id, user_id FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(ids) + ');',
+        'SELECT id, user_id, cwd FROM sessions WHERE deleted_at IS NOT NULL AND id IN (' + sqlPlaceholders(ids) + ');',
         ids
       )
         .then((before) => {
           before.forEach((row) => assertSessionAccountIdentity(row.user_id));
+          // CodeDaddy 面板删除会永久清理文件但目录层只留下 deleted_at 标记；
+          // 恢复前必须确认正文/附件还在，不能把空壳会话悄悄放回列表。
+          if (typeof codeBuddyFiles !== 'undefined' && codeBuddyFiles
+            && before.some((row) => !codeBuddyFiles.hasContent(row))) {
+            return json(res, 409, { ok: false, error: '会话正文已随删除清理 无法恢复' });
+          }
           return sqliteRun(
             "UPDATE sessions SET deleted_at = NULL, updated_at = ? WHERE deleted_at IS NOT NULL AND id IN (" + sqlPlaceholders(ids) + ");",
             [Date.now(), ...ids]
@@ -19646,7 +23378,7 @@ function handleApi(req, res) {
       // 真实点击必须落在主页面（agentManager）。主 CDP 断开时宁可失败，
       // 也不能回落到 IDE 窗口把坐标发给 workbench 上的其它按钮。
       if (!cdp.ws || cdp.ws.readyState !== 1) {
-        return json(res, 409, { ok: false, error: '主页面 CDP 未连接，真实点击未执行' });
+        return json(res, 409, { ok: false, error: '主页面 CDP 未连接 真实点击未执行' });
       }
       const x = Number(body && body.x);
       const y = Number(body && body.y);
@@ -19688,7 +23420,7 @@ function handleApi(req, res) {
             const page = selectPageTarget(list, PROFILE);
             const id = page && page.id;
             if (!id) return resolve(json(res, 500, { ok: false, error: '未找到 WorkBuddy 页面 target' }));
-            if (!wsLib) return resolve(json(res, 500, { ok: false, error: 'ws 代理库未加载，无法打开 DevTools' }));
+            if (!wsLib) return resolve(json(res, 500, { ok: false, error: 'ws 代理库未加载 无法打开 DevTools' }));
             const url = 'http://127.0.0.1:' + devtoolsPort + '/devtools/inspector.html?ws=127.0.0.1:' + ACTUAL_PORT + '/devtools-proxy/' + id;
             resolve(json(res, 200, { ok: true, url }));
           } catch (e) {
@@ -19740,7 +23472,7 @@ function handleApi(req, res) {
               applied: false,
               pending: true,
               id,
-              warn: '主题已保存，将在客户端连接恢复后自动应用',
+              warn: '主题已保存 将在客户端连接恢复后自动应用',
             });
           }
           // 硬失败要留痕：/api/themes 随后返回 state=saved、retryable=false，
@@ -19863,7 +23595,7 @@ function handleApi(req, res) {
         // CDP 未连接/应用失败不再判为整体失败：文件已落盘，连接恢复后 restoreSavedTheme 会应用
         return applyThemeByCdp(id)
           .then((info) => json(res, 200, { ok: true, image: 'background.webp', applied: !!(info && info.ok), id }))
-          .catch((e) => json(res, 200, { ok: true, image: 'background.webp', applied: false, pending: true, id, warn: '背景已保存，主题将在连接恢复后自动应用' }));
+          .catch((e) => json(res, 200, { ok: true, image: 'background.webp', applied: false, pending: true, id, warn: '背景已保存 主题将在连接恢复后自动应用' }));
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });
       }
@@ -19900,13 +23632,13 @@ function handleApi(req, res) {
     return json(res, 200, {
       ok: true,
       name: WORKDADDY_INSTALL_NAME,
-      tagline: PROFILE.name + ' 的多账号 · 主题 · 增强工具集',
+      tagline: PROFILE.name + ' 的多账号 主题 增强工具集',
       version: DAEMON_VERSION,
       appVersion: appVersion,
       license: 'AGPL-3.0',
       repository: 'https://github.com/M87shaonv/workdaddy-M87',
-      principle: '本机回环 CDP 注入 · 不改官方安装包',
-      platform: IS_WIN ? 'Windows 10+（x64）' : IS_MAC ? 'macOS 11+' : 'Linux',
+      principle: '本机回环 CDP 注入 不改官方安装包',
+      platform: IS_WIN ? 'Windows 10+ x64' : IS_MAC ? 'macOS 11+' : 'Linux',
       author: WORKDADDY_INSTALL_NAME,
       nodeVersion: process.version,
       ...platform,
@@ -20019,7 +23751,7 @@ function handleApi(req, res) {
   if (req.method === 'POST' && p === '/api/shutdown') {
     req.resume();
     if (updateState.status === 'downloading' || updateState.status === 'verifying' || updateState.status === 'installing') {
-      return json(res, 409, { ok: false, error: '更新正在进行中，请等待完成后再停止后台服务' });
+      return json(res, 409, { ok: false, error: '更新正在进行中 请等待完成后再停止后台服务' });
     }
     json(res, 202, { ok: true, stopping: true, message: '后台服务正在停止' });
     setTimeout(() => requestDaemonStop('stop', { source: 'api' }), 200);
@@ -20059,6 +23791,10 @@ function handleApi(req, res) {
           conversationId: body.conversationId || null,
           savedAt: new Date().toISOString(),
           content: body.content || null,
+          // WorkDaddy 官方队列暂存镜像：记录来源与队列条目 id，面板可据此去重、同步删除/发送。
+          source: body.source || null,
+          queueItemId: body.queueItemId || null,
+          sessionId: body.sessionId || body.conversationId || null,
           summary: {
             textLen: body.content && body.content.textLen,
             itemCount: items.length,
@@ -20104,6 +23840,9 @@ function handleApi(req, res) {
             preview: text.slice(0, 140),
             textLen: text.length,
             summary: r.summary || null,
+            source: r.source || null,
+            queueItemId: r.queueItemId || null,
+            sessionId: r.sessionId || r.conversationId || null,
           };
         });
         return json(res, 200, { ok: true, current: cur ? cur.uid : null, nick, convNames, records: list });
@@ -20123,6 +23862,69 @@ function handleApi(req, res) {
     } catch (e) {
       return json(res, 404, { ok: false, error: e.message });
     }
+  }
+
+  // 编辑暂存内容：只改文本/内容，保留 uid、会话、队列镜像关联与来源。
+  if (req.method === 'POST' && p === '/api/stash-update') {
+    return readBody(req).then((body) => {
+      try {
+        if (!body || typeof body.key !== 'string') return json(res, 400, { ok: false, error: '无效的 key' });
+        const key = body.key.trim();
+        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+        if (!/^[A-Za-z0-9_-]{1,220}$/.test(key)) return json(res, 400, { ok: false, error: '无效的 key' });
+        let record;
+        try { record = stashRecordByKey(key); }
+        catch (error) {
+          if (error && (error.code === 'STASH_NOT_FOUND' || error.status === 404)) {
+            return json(res, 404, { ok: false, error: '暂存记录不存在' });
+          }
+          throw error;
+        }
+        const incoming = body.content && typeof body.content === 'object' ? body.content : null;
+        const hasLinkField = Object.prototype.hasOwnProperty.call(body, 'queueItemId');
+        if (!incoming && !hasLinkField) return json(res, 400, { ok: false, error: '暂存内容为空' });
+        if (incoming) {
+          const content = incoming;
+          const items = Array.isArray(content.items) ? content.items : [];
+          const text = content.text == null ? '' : String(content.text);
+          if (!text.trim() && !items.length) return json(res, 400, { ok: false, error: '暂存内容为空' });
+          content.text = text;
+          content.textLen = text.replace(/[\uFEFF\u200B]/g, '').trim().length;
+          content.items = items;
+          if (!Array.isArray(content.orderedBlocks)) content.orderedBlocks = [];
+          record.content = content;
+          record.summary = {
+            textLen: content.textLen,
+            itemCount: items.length,
+            itemTypes: Array.from(new Set(items.map((x) => x && x.type))),
+          };
+        }
+        if (hasLinkField) {
+          record.queueItemId = body.queueItemId || null;
+          if (!record.queueItemId && record.source === 'queue') record.source = 'local';
+        }
+        const file = stashFilePath(key);
+        try { fs.writeFileSync(file, JSON.stringify(record, null, 2)); }
+        catch (error) {
+          log('[stash] 更新记录写入失败: ' + redactDiagnosticText(String(error && error.message || error), 200));
+          return json(res, 500, { ok: false, error: '暂存记录更新失败' });
+        }
+        const idxFile = path.join(DATA_DIR, 'stash-index.json');
+        try {
+          const idx = JSON.parse(fs.readFileSync(idxFile, 'utf8')) || [];
+          const row = idx.find((r) => r && r.key === key);
+          if (row) {
+            row.summary = record.summary;
+            fs.writeFileSync(idxFile, JSON.stringify(idx, null, 2));
+          }
+        } catch (_) {}
+        return json(res, 200, { ok: true, key, record });
+      } catch (e) {
+        const status = Number(e && e.status) || 500;
+        log('[stash] 更新记录失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
+        return json(res, status, { ok: false, error: status === 400 ? '无效的 key' : '暂存记录更新失败' });
+      }
+    });
   }
 
   // 删除单条暂存记录
@@ -20246,7 +24048,7 @@ function handleApi(req, res) {
         invalidateCurrentAccountCache();
         invalidateAutomationsCache();
         wakeAutomationScheduler();
-        const hint = acct.nativeSwitched ? '原生登录态已切换，无需重启客户端' : '登录文件已切换，请刷新窗口使新账号生效';
+        const hint = acct.nativeSwitched ? '原生登录态已切换 无需重启客户端' : '登录文件已切换 请刷新窗口使新账号生效';
         let automationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
         let officialAutomationSync = { enabled: false, copied: 0, skipped: 0, total: 0 };
         if (sourceUid && sourceUid !== uid && typeof automationSyncEnabled === 'function' && automationSyncEnabled()) {
@@ -20292,7 +24094,7 @@ function handleApi(req, res) {
                 if (scheduled) {
                   log('[switch] 已刷新 CodeDaddy IDE 窗口');
                 } else {
-                  log('[switch] 无已连接的 IDE 窗口，改由面板页刷新');
+                  log('[switch] 无已连接的 IDE 窗口 改由面板页刷新');
                 }
                 // 账号头像与会话列表也在 agentManager 面板页；只刷 workbench 时，
                 // 停在面板页的用户会看到「提示切换成功，界面还是旧账号」。
@@ -20473,7 +24275,7 @@ function applySleepMode(mode, displaySleep) {
       stopCaffeinate();
       try {
         startCaffeinate(!!displaySleep);
-        log('[sleep] 禁止休眠已开启（' + (IS_LINUX ? 'Linux，systemd-inhibit' : 'Windows') + '，模式=' + mode + (displaySleep ? '，允许显示器休眠' : IS_LINUX ? '，请求阻止空闲休眠' : '，显示器保持唤醒') + '）');
+        log('[sleep] 禁止休眠已开启 ' + (IS_LINUX ? 'Linux systemd-inhibit' : 'Windows') + ' 模式=' + mode + (displaySleep ? ' 允许显示器休眠' : IS_LINUX ? ' 请求阻止空闲休眠' : ' 显示器保持唤醒'));
       } catch (e) { log('[sleep] 开启失败: ' + e.message); return false; }
       return true;
     }
@@ -20485,12 +24287,12 @@ function applySleepMode(mode, displaySleep) {
     stopCaffeinate();
     try {
       startCaffeinate(!!displaySleep);
-      log('[sleep] 禁止休眠已开启（模式=' + mode + (displaySleep ? '，允许显示器休眠，防锁屏关闭' : '，显示器保持唤醒，防锁屏开启') + '）');
+      log('[sleep] 禁止休眠已开启 模式=' + mode + (displaySleep ? ' 允许显示器休眠 防锁屏关闭' : ' 显示器保持唤醒 防锁屏开启'));
     } catch (e) { log('[sleep] 开启失败: ' + e.message); return false; }
   } else {
     if (!sleepCaffeinate && !sleepPowershell && !sleepInhibit && !sleepUserActivityTimer) return true;
     stopCaffeinate();
-    log('[sleep] 禁止休眠已解除（允许电脑休眠）');
+    log('[sleep] 禁止休眠已解除 允许电脑休眠');
   }
   return true;
 }
@@ -20499,14 +24301,14 @@ function sleepNow() {
     if (IS_LINUX) {
       const c = spawn('systemctl', ['suspend'], { stdio: 'ignore' });
       c.on('error', (e) => log('[sleep] 立即休眠失败: ' + e.message));
-      c.on('exit', (code) => log(code === 0 ? '[sleep] 已请求立即休眠（systemctl suspend）' : '[sleep] systemctl suspend 失败，退出码=' + code));
+      c.on('exit', (code) => log(code === 0 ? '[sleep] 已请求立即休眠 systemctl suspend' : '[sleep] systemctl suspend 失败 退出码=' + code));
       return true;
     }
     if (IS_WIN) {
       // Windows：SetSuspendState(Hibernate=0, ForceCritical=0, DisableWakeEvent=0) → 睡眠
       const c = spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { stdio: 'ignore', windowsHide: true });
       c.on('error', (e) => log('[sleep] 立即休眠失败: ' + e.message));
-      c.on('exit', () => log('[sleep] 已请求立即休眠（Windows SetSuspendState）'));
+      c.on('exit', () => log('[sleep] 已请求立即休眠 Windows SetSuspendState'));
       return true;
     }
     const c = spawn('pmset', ['sleepnow'], { stdio: 'ignore' });
@@ -20588,27 +24390,27 @@ function startServer() {
       const needRelaunch = clientDebugState.needsDebugRelaunch;
       const targetMismatch = !cdp.connected && cdp.endpointReachable;
       const warnBlock = targetMismatch
-        ? '<p style="max-width:420px;margin:18px auto 0;color:#f0b35e;font-size:13px;line-height:1.6">调试端口可达，但未找到与当前配置匹配的客户端页面。请检查所选客户端路径与 profile 配置。</p>'
+        ? '<p style="max-width:420px;margin:18px auto 0;color:#f0b35e;font-size:13px;line-height:1.6">调试端口可达 但未找到与当前配置匹配的客户端页面 请检查所选客户端路径与 profile 配置 </p>'
         : needRelaunch
         ? '<div style="max-width:420px;margin:18px auto 0;padding:14px 16px;border:1px solid #7a4a1f;border-radius:10px;background:#2a1c0e;text-align:left">' +
           '<p style="margin:0 0 8px;color:#f0b35e;font-weight:600">⚠ 检测到客户端需要恢复</p>' +
-          '<p style="margin:0 0 12px;color:#d8c9b0;font-size:13px;line-height:1.6">' + PROFILE.name + ' 正在运行，但未以调试模式启动（通常是官方自动更新后自行重启导致），' + PROFILE.appName + ' 无法注入面板。点击下方按钮将以调试模式重启客户端，恢复右下角机器人按钮。</p>' +
+          '<p style="margin:0 0 12px;color:#d8c9b0;font-size:13px;line-height:1.6">' + PROFILE.name + ' 正在运行 但未以调试模式启动 通常是官方自动更新后自行重启导致 ' + PROFILE.appName + ' 无法注入面板 点击下方按钮将以调试模式重启客户端 恢复右下角机器人按钮 </p>' +
           '<button id="wbs-relaunch" style="padding:8px 18px;border:0;border-radius:8px;background:#1f8a4c;color:#fff;font-size:14px;cursor:pointer">重新启动客户端并恢复</button>' +
           '<p id="wbs-relaunch-msg" style="margin:8px 0 0;color:#9a9aa0;font-size:12px"></p></div>' +
           '<script>(function(){var b=document.getElementById("wbs-relaunch"),m=document.getElementById("wbs-relaunch-msg");' +
-          'b.onclick=function(){b.disabled=true;m.textContent="正在重启客户端…";' +
+          'b.onclick=function(){b.disabled=true;m.textContent="正在重启客户端";' +
           'fetch("/api/client/relaunch",{method:"POST",headers:{"X-WorkDaddy-Token":' + relaunchTokenLiteral + '}}).then(function(r){return r.json();}).then(function(j){' +
-          'm.textContent=j.ok?"已发送重启指令，请等待客户端重新出现":"恢复失败："+(j.error||"未知错误");b.disabled=false;}).catch(function(e){' +
-          'm.textContent="请求失败："+e.message;b.disabled=false;});};})();</script>'
+          'm.textContent=j.ok?"已发送重启指令 请等待客户端重新出现":"恢复失败 "+(j.error||"未知错误");b.disabled=false;}).catch(function(e){' +
+          'm.textContent="请求失败 "+e.message;b.disabled=false;});};})();</script>'
         : '';
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(
         '<!doctype html><html lang="zh"><meta charset="utf-8"><title>' + WORKDADDY_INSTALL_NAME + '</title>' +
         '<body style="font-family:-apple-system,sans-serif;background:#0f1115;color:#e6e6e8;display:flex;align-items:center;justify-content:center;height:100vh;margin:0">' +
         '<div style="text-align:center"><h1 style="margin:0 0 8px">' + WORKDADDY_INSTALL_NAME + ' v' + DAEMON_VERSION + '</h1>' +
-        '<p style="color:#9a9aa0;margin:0">面板入口：' + PROFILE.name + ' 右下角机器人按钮</p>' +
-        '<p style="color:#555;font-size:12px;margin-top:16px">守护进程运行中 · CDP ' + (cdp.connected ? '已连接' : '未连接') +
-        (c && c.nickname ? ' · 当前账号：' + String(c.nickname).replace(/</g, '&lt;') : '') + '</p>' + warnBlock +
+        '<p style="color:#9a9aa0;margin:0">面板入口 ' + PROFILE.name + ' 右下角机器人按钮</p>' +
+        '<p style="color:#555;font-size:12px;margin-top:16px">守护进程运行中 CDP ' + (cdp.connected ? '已连接' : '未连接') +
+        (c && c.nickname ? ' 当前账号 ' + String(c.nickname).replace(/</g, '&lt;') : '') + '</p>' + warnBlock +
         '</div></body></html>'
       );
     }
@@ -20729,7 +24531,7 @@ function startServer() {
     const port = ports[attempt];
     server.once('error', (e) => {
       if (e.code === 'EADDRINUSE' && attempt + 1 < ports.length) {
-        log(`[http] 端口 ${port} 不可绑定，改用当前 profile 备用端口 ${ports[attempt + 1]}`);
+        log(`[http] 端口 ${port} 不可绑定 改用当前 profile 备用端口 ${ports[attempt + 1]}`);
         tryListen(attempt + 1);
       } else {
         log(`[http] 启动失败: ${e.message}`);
@@ -20774,12 +24576,44 @@ if (!acquireDaemonLock()) {
   try { daemonExitIntent.writeIntentIfAbsent(DATA_DIR, 'duplicate-lock'); } catch (_) {}
   process.exit(0);
 }
-// 只记录告警，不阻塞启动：面板/状态接口会继续暴露 recoveryRequired 并引导恢复。
+// 元数据损坏（断电留下全零文件等）时先从备份恢复，避免后续所有读写都抛错。
+try {
+  const metaRecovery = recoverCorruptMetaFromBackup(DATA_DIR);
+  if (metaRecovery && metaRecovery.recovered) {
+    log('[meta] 元数据损坏 已从备份恢复: ' + metaRecovery.from + ' 原文件留存 ' + metaRecovery.corruptCopy);
+  }
+} catch (error) {
+  log('[meta] 元数据自动恢复失败: ' + ((error && error.message) || error));
+}
+// 未完成的去重 journal：先尝试原地补回被删的会话行与隔离区正文，再决定是否告警。
+// 只告警会让用户每次开机都看到「会话少了，请恢复备份」，而恢复备份要退出客户端、
+// 整体回滚，代价远大于把 21 行插回去。原地修复失败才保留 recoveryRequired。
 try {
   const journalInspection = inspectJournal(DATA_DIR);
   if (journalInspection.recoveryRequired) {
     const stage = journalInspection.journal && journalInspection.journal.stage ? journalInspection.journal.stage : 'unknown';
-    log('[shared-pool] 检测到未完成的去重 journal stage=' + stage + '；请在会话页使用「恢复备份」恢复：' + journalInspection.reason);
+    log('[shared-pool] 检测到未完成的去重 journal stage=' + stage + ' 开始原地修复 ' + journalInspection.reason);
+    Promise.resolve()
+      .then(() => repairInterruptedSharedPoolDedupe('startup'))
+      .then(async (result) => {
+        if (result && result.repaired) {
+          log('[shared-pool] 启动期原地修复完成 rows=' + result.rows + ' files=' + result.files);
+          // 补回的行来自去重前的备份，user_id 仍是旧账号。池开着就必须立刻把归属
+          // 收回当前账号，否则用户重进后看到的正是「会话回来了却不在当前账号」。
+          if (sharedSessionPoolEnabled()) {
+            try {
+              const adopted = await adoptSharedPoolNow('startup-repair');
+              log('[shared-pool] 启动期补回后已把会话归属收回当前账号 sessions='
+                + ((adopted && adopted.migrated && adopted.migrated.sessions) || 0));
+            } catch (error) {
+              log('[shared-pool] 启动期补回后归属对齐失败: ' + ((error && error.message) || error));
+            }
+          }
+        } else {
+          log('[shared-pool] 启动期原地修复未完成 ' + ((result && result.reason) || 'unknown') + ' 会话页仍可使用恢复备份');
+        }
+      })
+      .catch((error) => log('[shared-pool] 启动期原地修复失败: ' + ((error && error.message) || error)));
   }
 } catch (_) {}
 // CodeDaddy 迁移 journal 同样只告警：状态接口已暴露 recoveryRequired，
@@ -20787,7 +24621,7 @@ try {
 try {
   const pendingMigration = codeBuddyFiles ? codeBuddyFiles.inspectMigration() : null;
   if (pendingMigration && pendingMigration.recoveryRequired) {
-    log('[shared-pool] 检测到未确认的 CodeDaddy 会话迁移；请先在会话页使用「恢复备份」恢复：' + (pendingMigration.reason || 'catalog 提交结果未知'));
+    log('[shared-pool] 检测到未确认的 CodeDaddy 会话迁移 请先在会话页使用恢复备份恢复 ' + (pendingMigration.reason || 'catalog 提交结果未知'));
   }
 } catch (_) {}
 // 上次共享池恢复若在覆盖数据库途中崩溃，先按 undo 快照回滚，避免用半写的主库
@@ -20805,13 +24639,31 @@ try {
     // no-marker / db-valid 是正常启动的结论，记录它们会让每次启动都误报「恢复未完成」。
     log('[shared-pool] 上次恢复未完成未回滚: reason=' + restoreRecovery.reason
       + ' blocked=' + (restoreRecovery.blocked ? 1 : 0)
-      + (restoreRecovery.message ? '：' + restoreRecovery.message : ''));
+      + (restoreRecovery.message ? ' ' + restoreRecovery.message : ''));
     recordSharedPoolRestoreBlocked(restoreRecovery.reason, restoreRecovery.message, {
       blocked: restoreRecovery.blocked === true,
     });
   }
 } catch (error) {
   log('[shared-pool] 中断恢复回滚失败: ' + (error && error.message ? error.message : error));
+}
+// 未完成的会话事务：有操作日志或恢复锁时先自动补偿，失败则保留锁挡住写入，
+// 等用户在面板/接口重试补偿；不会因为上次回滚失败就把写入永久卡死。
+try {
+  const pendingOps = sessionOps.inspectPending(DATA_DIR);
+  if ((pendingOps.pending && pendingOps.pending.length) || pendingOps.recovery) {
+    const stages = (pendingOps.pending || []).map((journal) => journal.id + ':' + journal.stage).join(',');
+    log('[session-ops] 检测到未完成的会话操作 开始补偿 ' + (stages || (pendingOps.recovery && pendingOps.recovery.kind) || 'unknown'));
+    Promise.resolve()
+      .then(() => retrySessionOperationRecovery('startup'))
+      .then((result) => {
+        if (result && result.ok) log('[session-ops] 启动期补偿完成 recovered=' + (result.recovered ? 1 : 0));
+        else log('[session-ops] 启动期补偿未完成: ' + ((result && result.error) || 'unknown'));
+      })
+      .catch((error) => log('[session-ops] 启动期补偿失败: ' + ((error && error.message) || error)));
+  }
+} catch (error) {
+  log('[session-ops] 检查未完成的会话操作失败: ' + ((error && error.message) || error));
 }
 // 单实例锁已获取，现在可以安全继续上次未完成的归属迁移。
 try {
@@ -20843,7 +24695,7 @@ try {
     }
   }
 } catch (error) {
-  log('[shared-pool-switch] 归属迁移状态文件无效，已忽略: ' + (error && error.message ? error.message : error));
+  log('[shared-pool-switch] 归属迁移状态文件无效 已忽略: ' + (error && error.message ? error.message : error));
   try { fs.unlinkSync(OWNERSHIP_MIGRATION_FILE); } catch (_) {}
 }
 // 共享会话池约定「会话跟随当前登录账号」。WorkBuddy 原生界面切换账号不会
@@ -20857,18 +24709,25 @@ if (PROFILE.capabilities.sharedPoolStartupAlign && sharedSessionPoolEnabled()) {
       // 启动对齐不能和账号切换/共享池操作抢同一份数据库；存在待恢复 journal
       // 时也必须先让用户走恢复流程。
       if (accountSwitchInProgress || sharedPoolOperationInFlight || sharedPoolRestoreInProgress) {
-        log('[shared-pool] 启动归属对齐跳过：账号切换或共享池操作正在进行');
+        log('[shared-pool] 启动归属对齐跳过 账号切换或共享池操作正在进行');
         return;
       }
       try {
         if (inspectJournal(DATA_DIR).recoveryRequired) {
-          log('[shared-pool] 启动归属对齐跳过：存在待恢复的去重 journal');
+          log('[shared-pool] 启动归属对齐跳过 存在待恢复的去重 journal');
           return;
         }
       } catch (_) {}
       const account = currentAccount();
       if (!account || !account.uid) return;
       await ownerBootstrap;
+      // 池里的连接恒定是「全部会话连全部账号」：旧版本或上次迁移失败留下的
+      // 逐条名单在启动时清掉，图与同步设置都从这一个真相出发。
+      try {
+        if (normalizeSharedPoolConnections()) log('[shared-pool] 启动时已把逐条连接归一为全部账号');
+      } catch (error) {
+        log('[shared-pool] 启动连接归一失败: ' + (error && error.message ? error.message : error));
+      }
       const result = await migrateSharedPoolOwnership(account.uid, 'shared-pool-startup');
       if (result && result.sessions > 0) {
         log(`[shared-pool] 启动时已把 ${result.sessions} 个会话归属对齐到当前账号 ${account.uid.slice(0, 8)}`);
@@ -20878,9 +24737,13 @@ if (PROFILE.capabilities.sharedPoolStartupAlign && sharedSessionPoolEnabled()) {
 }
 startClientRunningMonitor();
 watchClientExitForShutdown();
+const sessionBackupRecovery = sessionSync.recoverSyncBackups(path.join(DATA_DIR, 'session-sync-backups'), { targetRoot: PROFILE.dataRoot });
+if (sessionBackupRecovery.recovered || sessionBackupRecovery.retained || sessionBackupRecovery.failed) {
+  log(`[session-sync-backups] 启动恢复 ${sessionBackupRecovery.recovered} 个未完成追加同步 保留 ${sessionBackupRecovery.retained} 个待处理`);
+}
 const sessionBackupCleanup = sessionSync.pruneSyncBackups(path.join(DATA_DIR, 'session-sync-backups'));
 if (sessionBackupCleanup.removed || sessionBackupCleanup.retainedRecovery) {
-  log(`[session-sync-backups] 启动清理 ${sessionBackupCleanup.removed} 个无用备份，保留 ${sessionBackupCleanup.retainedRecovery} 个 recovery-needed 备份`);
+  log(`[session-sync-backups] 启动清理 ${sessionBackupCleanup.removed} 个无用备份 保留 ${sessionBackupCleanup.retainedRecovery} 个 recovery-needed 备份`);
 }
 const automationAgentPaths = ensureAgentBridge(DATA_DIR, { profileId: PROFILE.id });
 function scanAutomationAgentInbox() {
@@ -20921,7 +24784,7 @@ async function handleIdeRateLimitEvent(event) {
   const observedAt = Number.isFinite(event && event.observedAt) ? event.observedAt : Date.now();
   const observedIso = new Date(observedAt).toISOString();
   if (!uid) {
-    log('[model-rate-limit] 账号未识别，跳过 IDE 限速记录: model=' + (modelId || 'unknown') +
+    log('[model-rate-limit] 账号未识别 跳过 IDE 限速记录: model=' + (modelId || 'unknown') +
       ' observedAt=' + observedIso);
     return false;
   }
@@ -20943,6 +24806,18 @@ async function handleIdeRateLimitEvent(event) {
   log('[model-rate-limit] IDE 日志记录限速: uid=' + uid.slice(0, 8) +
     ' model=' + modelId +
     ' reset=' + (Number.isFinite(event.resetAt) ? new Date(event.resetAt).toISOString() : 'unknown'));
+  // 6004=额度耗尽：与 renderer 上报路径（/api/model-rate-limit）同源，当场反推额度并落库，
+  // 让 CodeDaddy 的悬浮额度条也能换算剩余积分与 token。账单此刻最完整，也免得必须切过去
+  // 打开额度面板才生成估值；免费模型账单 credit 记 0 也会落行（见 saveModelQuotaEstimateForLimit）。
+  // 反推失败不能影响限流记录本身，所以单独包 try/catch。
+  if (RATE_LIMIT_REASON_CODE === MODEL_QUOTA_EXHAUST_REASON) {
+    try {
+      await refreshAccountBilling(uid, { from: Date.now() - 2 * MODEL_QUOTA_PERIOD_MS });
+      await saveModelQuotaEstimateForLimit({ uid, modelId, observedAt, resetAt: event.resetAt, now: Date.now() });
+    } catch (error) {
+      log('[quota] IDE 日志上报反推额度失败: ' + String(error && error.message || error).slice(0, 160));
+    }
+  }
   notifyAccountsUpdated();
   return true;
 }
@@ -20978,26 +24853,36 @@ if (process.env.WORKDADDY_REPAIR_MISSING_SESSION_WORKSPACES === '1') {
   sessionCwdRepairTimer.unref && sessionCwdRepairTimer.unref();
 }
 log('WorkBuddy 多账号切换器启动 (CDP 模式)');
+// 自动化会话在回收站只保留 7 天：启动 90 秒后跑一次，之后每 6 小时一次。
+// 延迟启动避免和启动时的会话同步抢锁；定时器 unref，不阻止进程退出。
+const automationRetiredPurgeTimer = setInterval(() => {
+  purgeRetiredAutomationSessions('定期清理').catch((error) => log('[automation-retention] 回收站清理失败: ' + error.message));
+}, 6 * 3600 * 1000);
+automationRetiredPurgeTimer.unref && automationRetiredPurgeTimer.unref();
+const automationRetiredPurgeStartup = setTimeout(() => {
+  purgeRetiredAutomationSessions('启动清理').catch((error) => log('[automation-retention] 回收站清理失败: ' + error.message));
+}, 90 * 1000);
+automationRetiredPurgeStartup.unref && automationRetiredPurgeStartup.unref();
 // 启动日志必须能区分「文件冲突」和「取钥失败导致凭据未解密」：否则用户只看到
 // (未唯一确认)，会先怀疑登录文件本身坏了，而不是 5.12.x 的加密密钥取不到。
 function describeAuthResolution(auth = authResolutionSummary()) {
   if (auth.file) {
     const parts = [auth.fileName || auth.file];
     if (auth.uid) parts.push(`uid=${auth.uid}`);
-    if (auth.degraded) parts.push(`凭据不可用（${auth.degradedReason || 'token-undecryptable'}）`);
+    if (auth.degraded) parts.push(`凭据不可用 ${auth.degradedReason || 'token-undecryptable'}`);
     if (auth.degraded && auth.key && auth.key.lastError) parts.push(`取钥失败: ${auth.key.lastError}`);
     if (auth.fallbackRecordCount) parts.push(`已从明文备份恢复 ${auth.fallbackRecordCount} 份凭据`);
     return parts.join(' ');
   }
   if (auth.reason === 'conflict') {
     const decrypt = auth.encryptedRecordCount
-      ? `，其中 ${auth.encryptedRecordCount} 份凭据未解密${auth.key && auth.key.lastError ? `（取钥失败: ${auth.key.lastError}）` : ''}`
-      : '，属于登录文件冲突';
-    return `(未唯一确认：${auth.recordCount} 份登录文件都带 lastLogin 标记${decrypt})`;
+      ? ` 其中 ${auth.encryptedRecordCount} 份凭据未解密${auth.key && auth.key.lastError ? `（取钥失败: ${auth.key.lastError}）` : ''}`
+      : ' 属于登录文件冲突';
+    return `(未唯一确认 ${auth.recordCount} 份登录文件都带 lastLogin 标记${decrypt})`;
   }
   if (auth.reason === 'no-records') {
     return auth.authFileCount
-      ? `(未找到可解析的登录文件：目录中 ${auth.authFileCount} 份文件${auth.key && auth.key.lastError ? `，取钥失败: ${auth.key.lastError}` : '，可能是凭据未解密或文件损坏'})`
+      ? `(未找到可解析的登录文件 目录中 ${auth.authFileCount} 份文件${auth.key && auth.key.lastError ? `，取钥失败: ${auth.key.lastError}` : ' 可能是凭据未解密或文件损坏'})`
       : '(未找到可解析的登录文件)';
   }
   if (auth.reason === 'unconfigured') return '(当前 profile 未配置登录文件)';
@@ -21006,7 +24891,7 @@ function describeAuthResolution(auth = authResolutionSummary()) {
 const startupAuthSummary = authResolutionSummary();
 log(`登录信息文件: ${describeAuthResolution(startupAuthSummary)}`);
 if (startupAuthSummary.degraded) {
-  log(`[auth] 当前账号已确认但凭据不可用：账号范围任务仍会显示，依赖 token 的操作会失败并提示；取钥状态: ${JSON.stringify(startupAuthSummary.key)}`);
+  log(`[auth] 当前账号已确认但凭据不可用 账号范围任务仍会显示 依赖 token 的操作会失败并提示 取钥状态: ${JSON.stringify(startupAuthSummary.key)}`);
 }
 log(`备份目录: ${DATA_DIR}`);
 updateDebug('daemon-start', { authFile: currentAuthFile(), auth: startupAuthSummary, dataDir: DATA_DIR, appPath: IS_WIN ? WORKDADDY_DIR_WIN : macWorkDaddyAppPath(), apiPort: UI_PORT_BASE });
@@ -21017,8 +24902,25 @@ if (PROFILE.capabilities.builtinAutomations === false) {
   // 「逐账号手动保活」会真实切换登录账号并新建会话，既打扰用户又可能在
   // 客户端重启时残留会话索引锁，已正式下架。启动时清掉旧版本安装的副本；
   // 标记保留，避免升级或账号同步把它重新装回来。
-  removeBuiltinTasks(DATA_DIR, ['keep-accounts-active-1-plus-1']);
-  for (const preset of ['close-buddy-popups.json', ...(PROFILE.id === 'workbuddy-cn' || PROFILE.id === 'codebuddy-cn' ? ['buddy-travel.json', 'daily-account-checkin.json', 'daily-growth-streak-claim.json'] : [])]) {
+  const growthPresets = PROFILE.capabilities.growthDaily === true ? ['buddy-travel.json', 'daily-account-checkin.json', 'daily-growth-streak-claim.json'] : [];
+  const presetFiles = ['close-buddy-popups.json', ...growthPresets];
+  // 旧版本装过、当前版本已不再分发的内置任务只有 managed 标记，升级时不会被
+  // 覆盖，会一直留在 automations.json 里变成历史条目。这里按当前预设名单收敛：
+  // 只删程序装过且不在名单里的任务，用户自建任务与曾被用户接管的条目不动。
+  const presetIds = [];
+  for (const preset of presetFiles) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(__dirname, 'builtin/automations', preset), 'utf8').replace(/^\uFEFF/, ''));
+      presetIds.push(String(raw && raw.id || '').trim());
+    } catch (_) { presetIds.length = 0; break; }
+  }
+  if (presetIds.length === presetFiles.length && presetIds.every(Boolean)) {
+    try {
+      const removedLegacy = removeUnlistedBuiltinTasks(DATA_DIR, presetIds);
+      if (removedLegacy.length) log('[automation] 已清理旧版内置任务: ' + removedLegacy.join(', '));
+    } catch (error) { log('[automation] 清理旧版内置任务失败: ' + error.message); }
+  }
+  for (const preset of presetFiles) {
     try {
       const result = installBuiltinTask(DATA_DIR, path.join(__dirname, 'builtin/automations', preset), PROFILE);
       if (result && result.status === 'upgraded') log(`[automation] 内置任务已升级: ${preset} (revision ${result.revision})`);
@@ -21065,7 +24967,7 @@ if (watchdogAvailable()) {
     if (accountSwitchInProgress || autoCopyWorkerRunning || autoCopyQueue.length || sessionCopyLocks.size) return;
     pendingCodeSignature = '';
     codeSignature = next;
-    log('[reload] 检测到 scripts/*.js 代码变化，退出以重新加载');
+    log('[reload] 检测到 scripts/*.js 代码变化 退出以重新加载');
     try { daemonExitIntent.writeIntent(DATA_DIR, 'reload'); } catch (_) {}
     setTimeout(() => process.exit(0), 200);
   }, 5000);
@@ -21137,7 +25039,7 @@ function noteAutomationContextSkip(state) {
   const reason = state.reason === 'conflict' || state.reason === 'canonical-degraded'
     ? '登录文件无法唯一确认当前账号'
     : state.degraded ? '登录文件凭据未解密' : '未读取到当前账号';
-  log(`[automation] 账号上下文未知（${reason}）：${scheduled} 个账号范围任务将按各自账号临时切号执行，${blocked} 个缺少可用账号备份本次不调度`);
+  log(`[automation] 账号上下文未知 ${reason} ${scheduled} 个账号范围任务将按各自账号临时切号执行 ${blocked} 个缺少可用账号备份本次不调度`);
 }
 let scheduledScopedQueue = Promise.resolve();
 let scheduledScopedPending = 0;
@@ -21194,16 +25096,16 @@ async function restoreScheduledScopedAuth() {
   // 任务执行期间用户可能自己登录了其他账号：这时不能拿旧快照覆盖用户的新登录。
   const activeUid = String((currentAccount() || {}).uid || '');
   if (activeUid && activeUid !== originalUid && activeUid !== lastTargetUid) {
-    log('[automation] 检测到用户已登录，保留当前登录状态，不再恢复调度前快照');
+    log('[automation] 检测到用户已登录 保留当前登录状态 不再恢复调度前快照');
     return;
   }
   try {
     const result = restoreAuthSnapshot(snapshot, { removeUids: targetUids });
     if (result.restored) {
-      log('[automation] 账号范围任务完成，已恢复调度前的登录状态');
+      log('[automation] 账号范围任务完成 已恢复调度前的登录状态');
       await reloadWorkBuddyPage(originalUid ? { account: { uid: originalUid } } : {});
     } else {
-      log('[automation] 账号范围任务完成，但恢复调度前登录状态失败');
+      log('[automation] 账号范围任务完成 但恢复调度前登录状态失败');
     }
   } catch (error) {
     log('[automation] 恢复调度前登录状态失败: ' + (error && error.message || error));
@@ -21224,7 +25126,7 @@ function enqueueScheduledScopedRun(task, event, targetUid) {
       }
       const activeUid = String((currentAccount() || {}).uid || '');
       if (activeUid !== String(targetUid)) {
-        log(`[automation] 账号上下文未知，临时切到 ${targetUid} 执行任务 ${task.id}`);
+        log(`[automation] 账号上下文未知 临时切到 ${targetUid} 执行任务 ${task.id}`);
         await switchAccountForScheduledAutomation(targetUid);
         scheduledScopedLastTargetUid = String(targetUid);
       }
@@ -21256,7 +25158,7 @@ function startScheduledScopedRun(task, event) {
     const last = scheduledScopedBlockedAt.get(task.id) || 0;
     if (now - last > 30 * 60 * 1000) {
       scheduledScopedBlockedAt.set(task.id, now);
-      log(`[automation] 任务 ${task.id} 的范围账号都没有可用备份，本次不执行`);
+      log(`[automation] 任务 ${task.id} 的范围账号都没有可用备份 本次不执行`);
     }
     return;
   }
@@ -21295,7 +25197,7 @@ function runAutomationSchedules() {
   } catch (error) {
     // automations.json 损坏时不能退出：否则 watchdog 重启后照样读到同一个坏文件，
     // 形成启动崩溃循环。这里只记录并保留原文件，按最大间隔重试等待用户修复。
-    log('[automation] 调度读取任务失败，保持运行并稍后重试: ' + (error && error.message || error));
+    log('[automation] 调度读取任务失败 保持运行并稍后重试: ' + (error && error.message || error));
     automationScheduleTimer = setTimeout(runAutomationSchedules, AUTOMATION_SCHEDULE_MAX_DELAY);
   }
   automationScheduleTimer.unref && automationScheduleTimer.unref();
@@ -21322,7 +25224,7 @@ process.on('SIGTERM', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGTERM' }); } catch (_) {}
   try { if (codeBuddyRateLimitWatcher) codeBuddyRateLimitWatcher.stop(); } catch (_) {}
   try { SESSION_SEARCH.close(); } catch (_) {}
-  log('收到 SIGTERM，退出');
+  log('收到 SIGTERM 退出');
   releaseDaemonLock();
   try { stopCaffeinate(); } catch (_) {}
   try {

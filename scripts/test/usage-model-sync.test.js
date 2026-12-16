@@ -148,7 +148,7 @@ test('新建对话没有档位表时，上下文窗口也照常显示（锁住�
   assert.match(injectSource, /host\.hidden = sliderOff && !conversationUsage\.configuring;/, '只有用户关掉这项才隐藏');
   assert.match(injectSource, /ctx\.hidden = ctxOff && !configuring;/, '可见性不再按档位表是否为空来判');
   assert.doesNotMatch(injectSource, /ctxEmpty/, '空档位表隐藏的死滑条规则已删除');
-  assert.match(injectSource, /valueNode\.textContent = '—';/, '连窗口长度都拿不到时留一行只读占位');
+  assert.match(injectSource, /setUsageSliderValue\(valueNode, '—'\)/, '连窗口长度都拿不到时留一行只读占位');
   assert.match(injectSource, /think\.getAttribute\('data-has-options'\) === '0' && !configuring/, '思考滑条仍按模型是否支持思考来隐藏');
 });
 
@@ -251,7 +251,8 @@ test('CodeDaddy CN 回答节点参与会话指标卡挂载，并回退读取 fib
   assert.match(injectSource, /function usageFiberMessages\(\)/, '新增 fiber 消息读取回退');
   assert.match(injectSource, /var hostElapsedMs = finite\(usage\.elapsedMs\)/, 'CN 缺失 finishedAt 时用 usage.elapsedMs 回退耗时');
   assert.match(injectSource, /finishedAt = startedAt \+ hostElapsedMs/, '用 createTime + elapsedMs 补出完成时间');
-  assert.match(injectSource, /hostElapsedMs: finite\(liveUsage\.elapsedMs\) \|\| 0/, '流式速度使用宿主统计耗时');
+  assert.match(injectSource, /var hostLiveGenerationMs = finite\(liveUsage\.elapsedMs\) \|\| 0/, '没有观察数据时用宿主统计耗时兜底');
+  assert.match(injectSource, /outputMs: liveOutputMs/, '流式速度分母用实际输出时长（输入等待不计）');
   assert.match(injectSource, /durationMs: finite\(live\.hostElapsedMs\) \|\| 0/, '流式回合带上宿主耗时避免假高速');
   assert.match(injectSource, /if \(!conversationUsage\.controller && !switchPending\) \{\s*var hostMessages = usageFiberMessages\(\);/, '没有 controller 时每拍直读官方消息');
   assert.match(injectSource, /var surfaceChanged = nextSurfaceId !== prevSurfaceId;/, '会话 id 变化要触发立即刷新');
@@ -305,7 +306,7 @@ test('主题强调色铺到机器人入口、模型菜单与样式面板', () =>
   const sandbox = {
     conversationUsage,
     USAGE_SLIDER_THEMES: [
-      { key: 'codex', name: 'Codex', accent: '#10a37f', star: '#d1fae5', fill: 'linear-gradient(90deg,#0f766e,#10a37f)', energy: 'linear-gradient(90deg,#0f766e,#10a37f)', rail: 'linear-gradient(90deg,#064e3b,#10a37f)' },
+      { key: 'codex', name: 'ChatGPT', accent: '#10a37f', star: '#d1fae5', fill: 'linear-gradient(90deg,#0f766e,#10a37f)', energy: 'linear-gradient(90deg,#0f766e,#10a37f)', rail: 'linear-gradient(90deg,#064e3b,#10a37f)' },
       { key: 'claude', name: 'Claude', accent: '#d97757', star: '#ffedd5', fill: 'linear-gradient(90deg,#b45309,#d97757)', energy: 'linear-gradient(90deg,#b45309,#d97757)', rail: 'linear-gradient(90deg,#7c2d12,#d97757)' },
     ],
     wbsUsagePref() { return 'claude'; },
@@ -536,7 +537,7 @@ test('模型选择器的字符串窗口值也能解析成 token 上限', () => {
 // 宿主偏好是会话级的：新建会话、切回旧会话都会回到默认（强度默认「高」）。
 // 用户给某个模型拨过的档位必须记住，并在切模型/进会话时自动写回。
 test('按模型记住窗口与强度：落盘结构、字段清理与档位匹配', () => {
-  const source = slice('var USAGE_MODEL_PREFS_KEY', '// 可见列表 = 官方选项去掉用户删除的');
+  const source = slice('var USAGE_MODEL_PREFS_KEY', '// 切模型只走宿主真实通道');
   const store = new Map();
   const sandbox = {
     usageNumber(value) {
@@ -671,7 +672,7 @@ test('按模型对齐只写模型支持的档位，关掉思考的偏好也能�
 });
 
 test('换模型时带上该模型记住的思考强度', () => {
-  const source = slice('function usageSwitchModelTo(nextId) {', '// 同一会话内观察到的模型变化记一次使用');
+  const source = slice('function usageSwitchModelTo(nextId) {', 'function closeUsageModelMenu() {');
   const changes = [];
   const sandbox = {
     conversationUsage: { modelOfficial: null },
