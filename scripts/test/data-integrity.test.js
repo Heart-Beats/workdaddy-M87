@@ -1,15 +1,21 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const zlib = require('node:zlib');
 
 const lib = require('../lib.js');
 const automation = require('../automation.js');
+const secureTransfer = require('../secure-transfer.js');
+const { copyTreeSync } = require('../atomic-file-write.js');
+const quarantine = require('../session-quarantine.js');
 const {
   planSharedPoolDedupe,
+  sharedPoolFingerprintTargets,
   sessionSnapshotFingerprint,
   assertBackupDbUsable,
   restoreSharedPoolState,
@@ -179,6 +185,82 @@ test('共享池去重仅在全部消息指纹一致时删除冗余副本', () =>
   assert.deepEqual(memberIds(plan.detach), ['session-b', 'session-c']);
 });
 
+test('共享池指纹候选：全部 lineage 只有单副本时不读任何正文', () => {
+  const config = {
+    sessions: {
+      lineage1: { members: [{ id: 'only-a', uid: 'user-1' }] },
+      lineage2: { members: [{ id: 'only-b', uid: 'user-2' }] },
+      lineage3: { members: [{ id: 'only-c', uid: 'user-3' }] },
+    },
+  };
+  const rows = ['only-a', 'only-b', 'only-c'].map((id) => ({ id, deleted_at: null }));
+  const targets = sharedPoolFingerprintTargets(config, rows);
+  assert.deepEqual(targets.candidateIds, []);
+  assert.equal(targets.membersById.size, 0);
+});
+
+test('共享池指纹候选：双副本与三分支都纳入，branchCopy 保留在候选里', () => {
+  const config = {
+    sessions: {
+      soloLineage: { members: [{ id: 'solo-a', uid: 'user-1' }] },
+      pairLineage: { members: [
+        { id: 'pair-a', uid: 'user-1' },
+        { id: 'pair-b', uid: 'user-2' },
+      ] },
+      branchLineage: { members: [
+        { id: 'tri-a', uid: 'user-1' },
+        { id: 'tri-b', uid: 'user-2', branchCopy: true },
+        { id: 'tri-c', uid: 'user-3', branchCopy: true },
+      ] },
+    },
+  };
+  const rows = ['solo-a', 'pair-a', 'pair-b', 'tri-a', 'tri-b', 'tri-c'].map((id) => ({ id, deleted_at: null }));
+  const targets = sharedPoolFingerprintTargets(config, rows);
+  // 单副本的 solo-a 被 plan 跳过，不需要读正文；branchCopy 多读一份不改变判定。
+  assert.deepEqual(targets.candidateIds.slice().sort(), ['pair-a', 'pair-b', 'tri-a', 'tri-b', 'tri-c']);
+  assert.equal(targets.candidateIds.length, 5);
+  assert.deepEqual(targets.membersById.get('pair-a').slice().sort(), ['pair-a', 'pair-b']);
+  assert.deepEqual(targets.membersById.get('pair-b').slice().sort(), ['pair-a', 'pair-b']);
+  assert.deepEqual(targets.membersById.get('tri-b').slice().sort(), ['tri-a', 'tri-b', 'tri-c']);
+  assert.equal(targets.membersById.has('solo-a'), false);
+});
+
+test('共享池指纹候选：已删除与非法 id 被排除，跨 lineage 的 id 取成员并集', () => {
+  const longId = 'x'.repeat(201);
+  const config = {
+    sessions: {
+      // 同一个 id 出现在两条 lineage：并集必须同时包含 v2 与 v3，否则别名不对称。
+      leftLineage: { members: [{ id: 'shared', uid: 'user-1' }, { id: 'v2', uid: 'user-2' }] },
+      rightLineage: { members: [{ id: 'shared', uid: 'user-1' }, { id: 'v3', uid: 'user-3' }] },
+      deletedLineage: { members: [{ id: 'gone', uid: 'user-1' }, { id: 'gone-2', uid: 'user-2' }] },
+      slashLineage: { members: [{ id: 'bad/1', uid: 'user-1' }, { id: 'ok-1', uid: 'user-2' }] },
+      longLineage: { members: [{ id: longId, uid: 'user-1' }, { id: 'ok-2', uid: 'user-2' }] },
+      emptyLineage: { members: [{ id: '   ', uid: 'user-1' }, { id: 'ok-3', uid: 'user-2' }] },
+    },
+  };
+  const rows = [
+    { id: 'shared', deleted_at: null },
+    { id: 'v2', deleted_at: null },
+    { id: 'v3', deleted_at: null },
+    // 数据库里已删除：deleted_at 有值即排除，哪怕 lineage 里仍是双副本。
+    { id: 'gone', deleted_at: 1700000000 },
+    { id: 'gone-2', deleted_at: 1700000001 },
+    // 合法但只剩一个有效成员：lineage 退化，不参与判定。
+    { id: 'bad/1', deleted_at: null },
+    { id: 'ok-1', deleted_at: null },
+    { id: longId, deleted_at: null },
+    { id: 'ok-2', deleted_at: null },
+    { id: '    ', deleted_at: null },
+    { id: 'ok-3', deleted_at: null },
+  ];
+  const targets = sharedPoolFingerprintTargets(config, rows);
+  assert.deepEqual(targets.candidateIds.slice().sort(), ['shared', 'v2', 'v3']);
+  assert.deepEqual(targets.membersById.get('shared').slice().sort(), ['shared', 'v2', 'v3']);
+  for (const excluded of ['gone', 'gone-2', 'bad/1', longId, 'ok-1', 'ok-2', 'ok-3', '']) {
+    assert.equal(targets.membersById.has(excluded), false, '不应作为候选: ' + excluded);
+  }
+});
+
 test('清理已删除后 lineage 元数据仍可恢复，排除覆盖全部账号', t => {
   const root = temporaryRoot(t);
   fs.writeFileSync(path.join(root, 'meta.json'), JSON.stringify({
@@ -343,4 +425,260 @@ test('恢复中断：undo 目录缺失时保留标记且不报错', t => {
   assert.equal(result.recovered, false);
   assert.equal(result.reason, 'undo-missing');
   assert.ok(fs.existsSync(markerPath), '无法处理时标记必须保留');
+});
+
+test('meta.json 损坏时从共享池备份自动恢复并保留损坏文件', t => {
+  const root = temporaryRoot(t);
+  const backupDir = path.join(root, 'shared-pool-backup');
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.writeFileSync(path.join(backupDir, 'meta.json'), JSON.stringify({
+    accounts: { u1: { uid: 'u1', nickname: '账号一' } },
+    sharedSessionPool: { enabled: false },
+  }, null, 2));
+  fs.writeFileSync(path.join(root, 'meta.json'), Buffer.alloc(4096));
+
+  const result = lib.recoverCorruptMetaFromBackup(root);
+  assert.equal(result.recovered, true, '损坏文件应能用备份恢复');
+  assert.ok(fs.existsSync(result.corruptCopy), '损坏的原文件要留存');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'meta.json'), 'utf8')).accounts.u1.nickname, '账号一');
+  assert.equal(lib.readSharedSessionPool(root).enabled, false);
+  assert.equal(lib.recoverCorruptMetaFromBackup(root).recovered, false, '有效文件不会再次恢复');
+});
+
+test('meta.json 损坏且没有可用备份时不覆盖原文件', t => {
+  const root = temporaryRoot(t);
+  const damaged = Buffer.alloc(64);
+  fs.writeFileSync(path.join(root, 'meta.json'), damaged);
+  const result = lib.recoverCorruptMetaFromBackup(root);
+  assert.equal(result.recovered, false);
+  assert.deepEqual(fs.readFileSync(path.join(root, 'meta.json')), damaged);
+});
+
+test('目录树复制支持中文路径且保留层级', t => {
+  const root = temporaryRoot(t);
+  const src = path.join(root, 'projects', 'e-课程学习', '会话目录');
+  fs.mkdirSync(path.join(src, 'tool-results'), { recursive: true });
+  fs.writeFileSync(path.join(src, 'tool-results', '结果.txt'), '内容');
+  const dst = path.join(root, '复制目标', '会话目录');
+  copyTreeSync(src, dst);
+  assert.equal(fs.readFileSync(path.join(dst, 'tool-results', '结果.txt'), 'utf8'), '内容');
+});
+
+// 公开口令派生的无密码信封可被任意构造：只能对会话归档放行，账号/快捷短语必须仍要密码。
+function forgePasswordlessEnvelope(kind, payload) {
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const key = crypto.scryptSync(secureTransfer.PUBLIC_EXPORT_PASSWORD, salt, 32);
+  const compressed = zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  return JSON.stringify({
+    wbsExport: 'WorkDaddy',
+    version: 3,
+    exportType: kind,
+    createdAt: new Date().toISOString(),
+    kdf: 'aes-256-gcm+scrypt',
+    compression: 'gzip',
+    protected: false,
+    salt: salt.toString('base64'),
+    data: Buffer.concat([iv, cipher.getAuthTag(), encrypted]).toString('base64'),
+  });
+}
+
+test('账号与快捷短语导出拒绝 protected:false 免密信封，仍强制密码', () => {
+  const accounts = forgePasswordlessEnvelope('accounts', {
+    exportType: 'WorkDaddy-accounts',
+    accounts: [{ uid: 'uid-a', info: '{}' }],
+  });
+  assert.throws(
+    () => secureTransfer.openEncryptedExport(accounts, 'accounts', '', 'workbuddy-cn'),
+    /不支持无密码|需要密码/
+  );
+  assert.throws(
+    () => secureTransfer.openEncryptedExport(accounts, 'accounts', 'anything', 'workbuddy-cn'),
+    /不支持无密码|需要密码/,
+    '带密码也不能把伪造的无密码账号包当成合法输入'
+  );
+
+  const phrases = forgePasswordlessEnvelope('quick-phrases', {
+    exportType: 'WorkDaddy-quick-phrases',
+    phrases: [{ text: '随便' }],
+  });
+  assert.throws(
+    () => secureTransfer.openEncryptedExport(phrases, 'quick-phrases', '', 'workbuddy-cn'),
+    /不支持无密码|需要密码/
+  );
+
+  // 正常有密码账号包仍按原逻辑校验密码。
+  const locked = secureTransfer.createEncryptedExport('accounts', {
+    exportType: 'WorkDaddy-accounts',
+    accounts: [{ uid: 'uid-a', info: '{}' }],
+  }, 'pw-123456');
+  assert.throws(
+    () => secureTransfer.openEncryptedExport(locked, 'accounts', '', 'workbuddy-cn'),
+    /密码不能为空/
+  );
+  assert.equal(
+    secureTransfer.openEncryptedExport(locked, 'accounts', 'pw-123456', 'workbuddy-cn').accounts.length,
+    1
+  );
+});
+
+test('会话导入保留无密码能力，旧版兼容导出与其它类型禁止无密码', () => {
+  const payload = { exportType: 'WorkDaddy-sessions', sessions: [] };
+  const text = secureTransfer.createEncryptedExport('sessions', payload, '', undefined, { passwordless: true });
+  assert.equal(JSON.parse(text).protected, false);
+  assert.equal(secureTransfer.openEncryptedExport(text, 'sessions', '', 'workbuddy-cn').sessions.length, 0);
+
+  assert.throws(
+    () => secureTransfer.createLegacyEncryptedExport('sessions', payload, '', undefined, { passwordless: true }),
+    /不允许无密码/
+  );
+  assert.throws(
+    () => secureTransfer.createEncryptedExport('accounts', {
+      exportType: 'WorkDaddy-accounts',
+      accounts: [],
+    }, '', undefined, { passwordless: true }),
+    /不允许无密码/
+  );
+});
+
+test('自动同步工作区目标与规则匹配忽略 Windows 路径大小写', t => {
+  const root = temporaryRoot(t);
+  lib.setAutoCopyTargets(root, { scope: 'default', uids: ['uid-default'] });
+  lib.setAutoCopyTargets(root, { scope: 'workspace', key: 'D:\\Proj\\', uids: ['uid-b'] });
+  let config = lib.readAutoCopyConfig(root);
+  assert.deepEqual(lib.resolveAutoCopyTargets(config, { workspace: 'd:/proj' }), ['uid-b'],
+    '大小写不同的工作区必须命中显式规则，不能回落 targets.default');
+  assert.equal(lib.autoCopyTargetAllows(config, 'uid-b', { workspace: 'd:/PROJ' }), true);
+  assert.equal(lib.autoCopyTargetAllows(config, 'uid-default', { workspace: 'd:/proj' }), false);
+
+  // 再写另一份大小写拼写只更新同一条规则，不产生重复键。
+  lib.setAutoCopyTargets(root, { scope: 'workspace', key: 'd:/proj', uids: ['uid-c'] });
+  config = lib.readAutoCopyConfig(root);
+  assert.deepEqual(Object.keys(config.targets.workspaces), ['D:/Proj']);
+  assert.deepEqual(lib.resolveAutoCopyTargets(config, { workspace: 'D:\\PROJ' }), ['uid-c']);
+
+  lib.setAutoCopyTargets(root, { scope: 'workspace', key: 'D:\\PROJ', clear: true });
+  config = lib.readAutoCopyConfig(root);
+  assert.deepEqual(Object.keys(config.targets.workspaces), []);
+  assert.deepEqual(lib.resolveAutoCopyTargets(config, { workspace: 'd:/proj' }), ['uid-default']);
+
+  lib.setAutoCopyRule(root, { uid: 'uid-a', kind: 'workspace', key: 'D:\\Work\\Proj', enabled: true });
+  let rules = lib.getAutoCopyRules(root, 'uid-a');
+  assert.equal(lib.isAutoCopySessionSelected(rules, { id: 'sess-1', cwd: 'd:/work/proj' }), true);
+  assert.equal(lib.isAutoCopySessionSelected(rules, { id: 'sess-2', cwd: 'd:/other' }), false);
+  lib.setAutoCopyRule(root, { uid: 'uid-a', kind: 'workspace', key: 'd:/WORK/proj', enabled: false });
+  rules = lib.getAutoCopyRules(root, 'uid-a');
+  assert.deepEqual(rules.workspaces, []);
+});
+
+test('writeMeta 成功后维护 last-good，恢复按 mtime 选最新候选并失效配置缓存', t => {
+  const root = temporaryRoot(t);
+  lib.setAutoCopyTargets(root, { scope: 'default', uids: ['uid-a'] });
+  const metaPath = path.join(root, 'meta.json');
+  const lastGood = path.join(root, 'meta.json.last-good');
+  assert.ok(fs.existsSync(lastGood), '成功写入后要维护 meta.json.last-good');
+  assert.deepEqual(JSON.parse(fs.readFileSync(lastGood, 'utf8')).autoCopy.targets.default, ['uid-a']);
+  lib.setAutoCopyTargets(root, { scope: 'default', uids: ['uid-b'] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(lastGood, 'utf8')).autoCopy.targets.default, ['uid-b'],
+    'last-good 随最新成功写入更新');
+
+  // 让共享池备份更旧：恢复必须选 mtime 更新的 last-good。
+  const backupDir = path.join(root, 'shared-pool-backup');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const backupMeta = path.join(backupDir, 'meta.json');
+  fs.writeFileSync(backupMeta, JSON.stringify({ accounts: {}, autoCopy: { targets: { default: ['uid-old'] } } }, null, 2));
+  const oldTime = new Date(Date.now() - 60_000);
+  fs.utimesSync(backupMeta, oldTime, oldTime);
+  fs.utimesSync(lastGood, new Date(), new Date());
+
+  const cachedStat = fs.statSync(metaPath);
+  assert.deepEqual(lib.readAutoCopyConfig(root).targets.default, ['uid-b'], '先建立旧配置缓存');
+  fs.writeFileSync(metaPath, Buffer.alloc(256));
+  const recovered = lib.recoverCorruptMetaFromBackup(root);
+  assert.equal(recovered.recovered, true);
+  assert.equal(path.resolve(String(recovered.from)), path.resolve(lastGood), '按 mtime 取最新候选');
+  assert.deepEqual(JSON.parse(fs.readFileSync(metaPath, 'utf8')).autoCopy.targets.default, ['uid-b']);
+
+  // 模拟粗粒度文件系统：恢复后 mtime/size 仍命中旧缓存指纹，也必须读到恢复后的值。
+  const originalStatSync = fs.statSync;
+  fs.statSync = function patchedStatSync(target, ...args) {
+    if (path.resolve(String(target)) === path.resolve(metaPath)) {
+      return { mtimeMs: cachedStat.mtimeMs, size: cachedStat.size };
+    }
+    return originalStatSync.call(fs, target, ...args);
+  };
+  try {
+    assert.deepEqual(lib.readAutoCopyConfig(root).targets.default, ['uid-b'], '恢复后必须失效自动同步配置缓存');
+  } finally {
+    fs.statSync = originalStatSync;
+  }
+});
+
+test('meta.json 读取权限/I-O 错误不当成损坏，也不覆盖原文件', t => {
+  const root = temporaryRoot(t);
+  const metaPath = path.join(root, 'meta.json');
+  fs.mkdirSync(metaPath);
+  const lastGood = path.join(root, 'meta.json.last-good');
+  fs.writeFileSync(lastGood, JSON.stringify({ accounts: { u1: { uid: 'u1' } } }, null, 2));
+  const result = lib.recoverCorruptMetaFromBackup(root);
+  assert.equal(result.recovered, false);
+  assert.equal(result.reason, 'unreadable');
+  assert.equal(fs.statSync(metaPath).isDirectory(), true, '读不了的路径不能被备份覆盖');
+  assert.equal(fs.existsSync(lastGood), true);
+});
+
+test('自动同步目标/规则拒绝原型链保留键且普通会话 id 行为不变', t => {
+  const root = temporaryRoot(t);
+  for (const key of ['__proto__', 'constructor', 'prototype']) {
+    assert.throws(
+      () => lib.setAutoCopyRule(root, { uid: 'uid-a', kind: 'session', key, enabled: true }),
+      /无效的自动复制规则标识/
+    );
+    assert.throws(
+      () => lib.setAutoCopyTargets(root, { scope: 'session', key, uids: ['uid-b'] }),
+      /无效的会话同步规则标识/
+    );
+  }
+  assert.equal(({}).polluted, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.throws(
+    () => lib.setAutoCopyTargets(root, { scope: 'workspace', key: '__proto__', uids: ['uid-b'] }),
+    /无效的工作区路径/
+  );
+
+  lib.setAutoCopyRule(root, { uid: 'uid-a', kind: 'session', key: 'session-normal', enabled: true });
+  const rule = lib.getAutoCopySession(root, 'uid-a', 'session-normal');
+  assert.ok(rule.lineageId);
+  assert.equal(rule.enabled, true);
+  assert.deepEqual(lib.getAutoCopyRules(root, 'uid-a').sessionIds, ['session-normal']);
+
+  const config = { targets: { default: ['uid-default'], sessions: {}, workspaces: {} } };
+  assert.deepEqual(lib.resolveAutoCopyTargets(config, { lineageId: 'constructor' }), ['uid-default']);
+  assert.deepEqual(lib.resolveAutoCopyTargets(config, { workspace: 'constructor' }), ['uid-default']);
+  assert.deepEqual(lib.getAutoCopySession(root, '__proto__', 'constructor'), { lineageId: null, enabled: false });
+});
+
+test('中文项目目录跨目录隔离搬移成功且重试幂等', t => {
+  const root = temporaryRoot(t);
+  const dataRoot = path.join(root, 'data');
+  const id = '77789cda-6b5d-4949-8772-93999a0815f3';
+  const projectDir = path.join(dataRoot, 'projects', 'e-课程学习');
+  fs.mkdirSync(path.join(projectDir, id, 'tool-results'), { recursive: true });
+  fs.writeFileSync(path.join(projectDir, id, 'tool-results', '结果.txt'), '附件');
+  fs.writeFileSync(path.join(projectDir, id + '.jsonl'), '{"type":"message"}\n');
+  const dest = path.join(root, 'quarantine', 'op1', id);
+
+  const moved = quarantine.quarantineSessionFiles(dataRoot, id, dest);
+  assert.ok(moved.some((relative) => relative.includes('e-课程学习')), '隔离路径要保留中文项目目录');
+  assert.equal(fs.existsSync(path.join(projectDir, id + '.jsonl')), false);
+  assert.equal(fs.readFileSync(path.join(dest, 'projects', 'e-课程学习', id + '.jsonl'), 'utf8'), '{"type":"message"}\n');
+
+  // 模拟上次搬移后源文件残留：再次调用不应因目标已存在而失败。
+  fs.mkdirSync(projectDir, { recursive: true });
+  fs.writeFileSync(path.join(projectDir, id + '.jsonl'), '{"type":"message"}\n');
+  const again = quarantine.quarantineSessionFiles(dataRoot, id, dest);
+  assert.ok(again.length >= 1);
+  assert.equal(fs.existsSync(path.join(projectDir, id + '.jsonl')), false);
 });
