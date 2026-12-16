@@ -32,7 +32,7 @@ function readState(file) {
     return state;
   } catch (error) {
     if (error.code === 'ENOENT') return { pending: false };
-    throw new Error('临时文件清理设置无法读取，请检查数据目录');
+    throw new Error('临时文件清理设置无法读取 请检查数据目录');
   }
 }
 
@@ -54,14 +54,14 @@ function checkCleanupLock(file) {
   } catch (error) {
     if (error.code === 'ENOENT') return;
   }
-  throw new Error('临时文件清理已在进行或锁状态无法验证，请稍后启动');
+  throw new Error('临时文件清理已在进行或锁状态无法验证 请稍后启动');
 }
 
 async function assertRoot(locations) {
   for (const file of [locations.parent, locations.root]) {
     try {
       const stat = await fs.promises.lstat(file);
-      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('临时文件目录不是普通目录，已停止清理');
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('临时文件目录不是普通目录 已停止清理');
     } catch (error) {
       if (error.code === 'ENOENT') return false;
       throw error;
@@ -73,7 +73,7 @@ async function assertRoot(locations) {
 // No file contents or names leave this module. Never follow links or remove
 // updater caches: cached Setup.exe may be a pending official client update.
 async function scanEntry(file, cutoff, budget, depth = 0) {
-  if (++budget.count > MAX_ENTRIES || Date.now() > budget.deadline || depth > 64) throw new Error('临时文件统计未完成，请稍后重试');
+  if (++budget.count > MAX_ENTRIES || Date.now() > budget.deadline || depth > 64) throw new Error('临时文件统计未完成 请稍后重试');
   const stat = await fs.promises.lstat(file);
   let safe = !stat.isSymbolicLink() && !/^workbuddy-update(?:-|$)/i.test(path.basename(file));
   let bytes = stat.isFile() ? stat.size : 0;
@@ -88,7 +88,7 @@ async function scanEntry(file, cutoff, budget, depth = 0) {
       digest.update(JSON.stringify([name, child.signature]));
     }
   } else if (!stat.isFile() || stat.nlink !== 1) safe = false;
-  return { bytes, old, safe, signature: digest.digest('hex') };
+  return { bytes, old, safe, modifiedAt: Math.round(Number(stat.mtimeMs) || 0), signature: digest.digest('hex') };
 }
 
 async function scan(locations, cutoff) {
@@ -114,7 +114,12 @@ async function inspectClientTemp(dataDir, profile, platform = process.platform) 
   const locations = paths(dataDir, profile);
   const state = readState(locations.state);
   const { entries, ...sizes } = await scan(locations, (state.pending ? state.requestedAt : Date.now()) - RETENTION_DAYS * 86400000);
-  return { supported: true, retentionDays: RETENTION_DAYS, pending: state.pending, lastResult: state.lastResult || null, ...sizes };
+  // 列表只回字节数与修改时间，临时项目的名字与内容仍留在模块内。
+  const cleanableItems = entries.slice(0, 100).map((entry) => ({ bytes: entry.bytes, modifiedAt: entry.modifiedAt || 0 }));
+  return {
+    supported: true, retentionDays: RETENTION_DAYS, pending: state.pending, lastResult: state.lastResult || null,
+    cleanableCount: entries.length, cleanableItems, listTruncated: entries.length > cleanableItems.length, ...sizes,
+  };
 }
 
 function requestClientTempCleanup(dataDir, profile, pending, platform = process.platform) {
@@ -139,7 +144,7 @@ async function runPendingClientTempCleanup(dataDir, profile, { platform = proces
   // Another launcher must not start the client while this cleanup owns the lock.
   try { fs.writeFileSync(locations.lock, String(process.pid), { flag: 'wx', mode: 0o600 }); }
   catch (error) {
-    if (error.code === 'EEXIST') throw new Error('临时文件清理已在进行，请稍后启动');
+    if (error.code === 'EEXIST') throw new Error('临时文件清理已在进行 请稍后启动');
     throw error;
   }
   const result = { removedBytes: 0, removedEntries: 0, skippedEntries: 0, incomplete: false };
