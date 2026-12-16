@@ -189,7 +189,6 @@ jobs:
               'scripts/profiles.js',
               'scripts/update-service.js',
               'scripts/renderer-api-bridge.js',
-              'scripts/rotation-plan.js',
               'scripts/profile-id.txt',
               'scripts/runtime/node/node.exe',
               'scripts/node_modules/ws/package.json',
@@ -738,7 +737,6 @@ jobs:
             'scripts/profiles.js',
             'scripts/update-service.js',
             'scripts/renderer-api-bridge.js',
-            'scripts/rotation-plan.js',
             'scripts/runtime/node/node.exe',
             'scripts/node_modules/ws/package.json',
             'scripts/builtin/nebula/theme.json',
@@ -843,6 +841,26 @@ jobs:
             release/windows/*-Portable-*.zip
             release/windows/SHA256SUMS.txt
 
+      - name: Resolve release notes
+        id: notes
+        if: steps.plan.outputs.release == 'true'
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          # 版本说明约定放在 docs/releases/v<版本>.md：一级标题为版本号，其下依次且
+          # 仅含「更新」「修复」两个二级板块，内容只写本次变更。格式由 release-notes.js
+          # 校验，不合规即中止发布；存在且合规时作为 Release 正文，缺失或空白时回退到
+          # GitHub 自动生成的说明。Gitee 发行版沿用 GitHub 正文。
+          $bodyPath = (node scripts/release-notes.js --version $env:VERSION | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw '版本说明文件解析失败' }
+          if ($bodyPath) {
+            "body_path=$bodyPath" >> $env:GITHUB_OUTPUT
+            Write-Host "使用版本说明: $bodyPath"
+          } else {
+            Write-Host "未提供 docs/releases/v$($env:VERSION).md，使用 GitHub 自动生成说明"
+          }
+
       - name: Publish GitHub Release
         if: steps.plan.outputs.release == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -850,7 +868,8 @@ jobs:
           tag_name: ${{ steps.plan.outputs.tag }}
           target_commitish: ${{ github.sha }}
           name: WorkDaddy ${{ steps.plan.outputs.version }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: ${{ steps.notes.outputs.body_path == '' }}
           fail_on_unmatched_files: true
           overwrite_files: true
           files: |
@@ -1124,9 +1143,14 @@ jobs:
 
   smoke-portable:
     name: Portable package smoke test
-    needs: release
+    needs: [plan, release]
     # 冒烟只做探测：失败/超时记录日志即可，不能阻塞已经完成的发布。
     continue-on-error: true
+    # 同一版本已经发布时 plan 判成 already-released，release 作业的构建与上传步骤
+    # 全部跳过，不会留下任何构建产物；此时冒烟只拿到空目录，四个产品一律记成
+    # 「未找到便携包」再退出 1，把一次正常推送刷成失败。只有本次真的构建并上传了
+    # 包才冒烟。
+    if: needs.plan.outputs.release == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -1145,6 +1169,18 @@ jobs:
           pattern: WorkDaddy-Windows-*
           path: artifacts
           merge-multiple: true
+
+      - name: Check downloaded portable packages
+        shell: pwsh
+        run: |
+          # 上传遗漏、产物改名或下载模式写错，都会让后面四个产品同时退化成
+          # 「未找到便携包」。在这里先拦一次，并打出实际看到的文件名。
+          $zips = @(Get-ChildItem -LiteralPath 'artifacts' -File -Filter '*-Portable-*.zip' -ErrorAction SilentlyContinue)
+          $names = @($zips | ForEach-Object { $_.Name })
+          if ($names.Count -lt 4) {
+            throw "下载目录缺少便携包，期望至少 4 个 *-Portable-*.zip，实际 $($names.Count) 个（$($names -join ', ')）"
+          }
+          Write-Host "已下载 $($names.Count) 个便携包: $($names -join ', ')"
 
       - name: Smoke portable packages
         shell: pwsh

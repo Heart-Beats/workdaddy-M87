@@ -136,7 +136,7 @@ test('shared downloader rejects oversized content-length before writing a body',
 
 test('macOS download path reuses the bounded downloader and requires SHA-256 for every source', () => {
   assert.match(daemon, /return downloadUrlToFile\(updateState\.dmgUrl, tempTarget/);
-  assert.doesNotMatch(daemon, /Gitee 镜像未提供 SHA-256，跳过完整性校验/);
+  assert.doesNotMatch(daemon, /Gitee 镜像未提供 SHA-256 跳过完整性校验/);
   assert.match(daemon, /if \(!expectSha\) \{\s*\/\/ GitHub 与 Gitee 镜像都必须提供可信摘要/);
 });
 
@@ -269,7 +269,7 @@ test('manual Setup keeps a pre-install backup and restores it on incomplete inst
 
 // 更新完成后 daemon 会换进程，但版本号可能完全不变（同版本重建包、重发同号
 // 补丁、或本地版本已经高于远端）。旧实现只比版本号字符串，于是新 daemon 明明
-// 已经起来了，面板仍然判定「还没就绪」，一路停在「启动较慢，请稍候…」直到
+// 已经起来了，面板仍然判定「还没就绪」，一路停在「启动较慢 请稍候」直到
 // 120 秒超时——用户看到的就是「最后一步卡死，重启也一样」。
 test('重启等待用服务身份（pid/buildId）判定完成，不只比版本号', () => {
   const inject = readSource('inject.js');
@@ -411,7 +411,7 @@ test('VBS 启动失败也写统一回执，watchdog 不抢占活动更新', () =
   const watchdog = readSource('watchdog.js');
   assert.match(watchdog, /failUpdateAttempt, isUpdateAttemptActive/);
   assert.match(watchdog, /function reconcileUpdateAttempt\(/);
-  assert.match(watchdog, /更新尝试正在运行，watchdog 退出以避免旧版 daemon 抢跑/);
+  assert.match(watchdog, /更新尝试正在运行 watchdog 退出以避免旧版 daemon 抢跑/);
 });
 
 // 5.2.0.7 → 5.2.0.8 的 CodeDaddy 更新失败链：apply-update.ps1 进入 restart
@@ -422,7 +422,7 @@ test('restart/verify/rollback 阶段 watchdog 必须启动 daemon，不能继续
   const watchdog = readSource('watchdog.js');
   assert.match(watchdog, /activeAttempt\.stage === 'restart' \|\| activeAttempt\.stage === 'verify' \|\| activeAttempt\.stage === 'rollback'/);
   assert.match(watchdog, /watchdog 启动新版 daemon 供脚本校验/);
-  assert.match(watchdog, /log\('检测到活动更新尝试，watchdog 退出，等待更新脚本启动新版'\)/);
+  assert.match(watchdog, /log\('检测到活动更新尝试 watchdog 退出 等待更新脚本启动新版'\)/);
 });
 
 test('Linux 更新在新版无法启动时回滚旧文件并恢复旧版 daemon', () => {
@@ -761,7 +761,7 @@ test('daemon 重启后从磁盘恢复已下载并校验的更新包', () => {
     /if \(!updateState\.downloaded \|\| !updateState\.verified \|\| !updateState\.packagePath\) \{\n\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*restoreDownloadedUpdateState\(\);/,
     '安装入口发现内存态缺失时必须先尝试从磁盘恢复'
   );
-  assert.match(applyBlock, /尚未下载并校验更新包，请先点击「立即更新」完成下载后再安装/, '恢复失败时文案要给出可操作指引');
+  assert.match(applyBlock, /尚未下载并校验更新包 请先点击立即更新完成下载后再安装/, '恢复失败时文案要给出可操作指引');
 });
 
 // 安装脚本被安全软件拦截时 apply.log 永远不会出现，旧逻辑只能干等 30 分钟；
@@ -770,7 +770,7 @@ test('安装脚本 30 秒无回执快速失败，前端宽限与阶段回执判�
   assert.match(daemon, /const APPLY_START_GRACE_MS = 30 \* 1000;/, '启动回执宽限必须是 30 秒');
   assert.match(daemon, /function applyScriptStarted\(attemptId, startedAt, applyLogPath\)/, '必须能判断脚本是否真正启动');
   assert.match(daemon, /updateDebug\('apply-never-started'/, '快速失败要留下调试记录');
-  assert.match(daemon, /安装脚本未能启动（可能被安全软件拦截）/, '失败文案必须指向安全软件');
+  assert.match(daemon, /安装脚本未能启动 可能被安全软件拦截/, '失败文案必须指向安全软件');
   assert.match(daemon, /errorCode: 'no-receipt'/, '未启动属于需要手动处理的终态');
   const inject = readSource('inject.js');
   assert.match(inject, /Date\.now\(\) - applyRequestedAt < 30000/, '前端「未接管」宽限必须放宽到 30 秒');

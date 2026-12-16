@@ -23,8 +23,8 @@ fi
 APP="WorkDaddy.app"
 SHELL_TEMPLATE="$DIR/scripts/macos-app-shell"
 NODE_VERSION="${WORKDADDY_NODE_VERSION:-22.23.1}"
-WS_VERSION="8.18.3"
-WS_SHA256=424be604c8e7926fc29a1f067bf2dac256af3bcea62fe30395018bbaf8a9be2a
+WS_VERSION="8.21.3"
+WS_SHA256=df3454ef205791ce50b5b9241762dcf9bfe1aa9f7f01d3057229be7dac0c2dc3
 DMG_WINDOW_WIDTH=620
 DMG_WINDOW_HEIGHT=400
 DMG_ICON_SIZE=112
@@ -219,7 +219,6 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/credit-history-sync.js" \
   "$APP/Contents/Resources/scripts/credit-usage-store.js" \
   "$APP/Contents/Resources/scripts/session-owner-ledger.js" \
-  "$APP/Contents/Resources/scripts/credit-rotation.js" \
   "$APP/Contents/Resources/scripts/token-stats.js" \
   "$APP/Contents/Resources/scripts/atomic-file-write.js" \
   "$APP/Contents/Resources/scripts/ui-port.js" \

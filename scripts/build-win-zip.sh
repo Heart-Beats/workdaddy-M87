@@ -208,6 +208,15 @@ cp -R scripts "$STAGE/scripts"
 for dev_dir in test win windows-native macos-app-shell; do
   rm -rf "$STAGE/scripts/$dev_dir"
 done
+# macOS 专属图标/布局不参与 Windows 运行；但运行期面板注入无条件读取
+# assets/workdaddy-logo.svg、assets/workbuddy-buddy-mark.svg 与
+# assets/workdaddy-app-icon-source.svg，必须保留这些品牌 SVG（与 Linux/macOS
+# 打包清单一致），只能删除真正平台专属的资产。
+rm -f "$STAGE/scripts/assets"/WorkDaddy.icns \
+      "$STAGE/scripts/assets"/macos-dmg-background.svg
+rm -rf "$STAGE/scripts/assets/dmg-layout"
+rm -rf "$STAGE/scripts/builtin-overrides"
+rm -f "$STAGE/scripts"/*.miora
 rm -f "$STAGE/scripts"/build-* \
       "$STAGE/scripts"/check-* \
       "$STAGE/scripts"/clean-release.js \
@@ -221,7 +230,9 @@ rm -f "$STAGE/scripts"/build-* \
       "$STAGE/scripts"/WorkDaddyLauncher.exe 2>/dev/null || true
 # 运行期入口一个都不能少：漏删/误删会比多打包更隐蔽，这里硬校验。
 for runtime_file in daemon.js win-launcher.js watchdog.js inject.js profiles.js \
-  apply-update.ps1 apply-update.vbs windows-process-boundary.ps1 launcher.cmd; do
+  apply-update.ps1 apply-update.vbs windows-process-boundary.ps1 launcher.cmd \
+  assets/workdaddy-logo.svg assets/workbuddy-buddy-mark.svg \
+  assets/workdaddy-app-icon-source.svg; do
   if [ ! -s "$STAGE/scripts/$runtime_file" ]; then
     echo "错误：打包剔除后缺少运行期文件 scripts/${runtime_file}" >&2
     exit 2
@@ -419,7 +430,7 @@ fi
 rm -rf "$STAGE/scripts/win/probe" "$STAGE/scripts/win/probe/"* 2>/dev/null || true
 rm -f "$STAGE/scripts/Install-WorkDaddy.cmd" "$STAGE/scripts/Start-WorkDaddy.cmd" "$STAGE/scripts/Stop-WorkDaddy.cmd" "$STAGE/scripts/Uninstall-WorkDaddy.cmd" 2>/dev/null || true
 find "$STAGE" -name '*.log' -delete 2>/dev/null || true
-find "$STAGE" -name '.DS_Store' -delete 2>/dev/null || true
+find "$STAGE" -name '*.DS_Store' -delete 2>/dev/null || true
 # 3.3a) AI 包品牌化：cmd 描述/桌面图标/安装目录名跟随工包显示为 WorkDaddy AI。
 if [ "$PROFILE" = "workbuddy-ai" ]; then
   echo "==> AI 包品牌化：cmd 描述 / 桌面图标 / 安装目录名 → WorkDaddy AI"
