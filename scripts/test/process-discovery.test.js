@@ -154,3 +154,39 @@ test('同安装判定与进程名白名单接入 daemon 与启动器的校验路
   assert.ok(launcher.includes('!sameWindowsInstallPath(path.win32.dirname(item.path), path.win32.dirname(PROFILE.appPath))'),
     '启动器安装目录过滤必须接受 versions 子目录');
 });
+
+// 中文 Windows 的 WMI ObjectNotFound 只有「找不到」四个字：既没有 HRESULT 也没有
+// not found。进程在枚举途中退出时 GetOwner 回的就是这句。只匹配英文会让退出客户端、
+// 恢复共享池备份永久停在「无法确认客户端进程状态」——本机 2026-12-14 实测。
+test('中文 WMI「找不到」按进程已消失处理，路径解析失败仍算失败', () => {
+  const boundary = require('../windows-process-boundary.js');
+  assert.equal(boundary.isCimObjectMissingText('找不到'), true);
+  assert.equal(boundary.isCimObjectMissingText('找不到 '), true);
+  assert.equal(boundary.isCimObjectMissingText('System.Management.Automation.RuntimeException: 找不到'), true);
+  assert.equal(boundary.isCimObjectMissingText('Not found'), true);
+  assert.equal(boundary.isCimObjectMissingText('0x80041002'), true);
+  assert.equal(boundary.isCimObjectMissingText('找不到路径 C://workbuddy。'), false,
+    'Resolve-Path 的路径错误不能当成进程消失');
+  assert.equal(boundary.isCimObjectMissingText('CIM 进程身份字段不完整'), false);
+});
+
+test('枚举途中退出的进程行不再把整次枚举判成不完整，其他不可读行仍然失败关闭', () => {
+  const boundary = require('../windows-process-boundary.js');
+  const vanished = JSON.stringify([{
+    WorkDaddyProcessError: { Code: 'unreadable-process', Message: '找不到', ProcessId: 4242, Name: 'WorkBuddy-app.exe' },
+  }]);
+  const tolerated = boundary.parseCimProcessResultDetailed({ status: 0, stdout: vanished }, { allowTransientNotFound: true });
+  assert.equal(tolerated.complete, true, '已退出的进程行不能把退出/恢复卡在失败关闭');
+  assert.equal(tolerated.processes.length, 0);
+  assert.equal(tolerated.errors.length, 0);
+
+  const strict = boundary.parseCimProcessResultDetailed({ status: 0, stdout: vanished });
+  assert.equal(strict.complete, false, '未开启容忍时仍要按不完整处理');
+
+  const broken = JSON.stringify([{
+    WorkDaddyProcessError: { Code: 'unreadable-process', Message: '无法确认 PID 99 的进程所有者', ProcessId: 99 },
+  }]);
+  const stillBroken = boundary.parseCimProcessResultDetailed({ status: 0, stdout: broken }, { allowTransientNotFound: true });
+  assert.equal(stillBroken.complete, false, '真正的不可读行必须继续失败关闭');
+  assert.equal(stillBroken.errors.length, 1);
+});

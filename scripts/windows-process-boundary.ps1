@@ -138,8 +138,13 @@ function ConvertTo-WorkDaddyProcessRecord {
 
 function Test-CimProcessDisappearedError {
   param([Parameter(Mandatory = $true)]$ErrorRecord)
-  $text = [string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord
-  return $text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)'
+  $text = ([string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord).Trim()
+  if ($text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)') { return $true }
+  # 中文 Windows 的 WMI ObjectNotFound 文本只有「找不到」，既没有 HRESULT 也没有
+  # not found。按英文匹配会把它当成「进程行无法验证」，于是退出客户端、恢复备份
+  # 永远失败关闭在「无法确认客户端进程状态」，而进程其实已经退掉。
+  # 只认结尾的「找不到/未找到」：Resolve-Path 的「找不到路径 '...'。」不会命中。
+  return $text -match '(找不到|未找到)\s*$'
 }
 
 function ConvertTo-WorkDaddyProcessRecordIfPresent {
