@@ -18,12 +18,18 @@ function pick(startMarker, endMarker) {
 
 const mathSource = [
   pick('function usageNumber(value) {', 'function formatUsageTokens('),
+  pick('function nativeTitlebarInset() {', 'function clampUsagePopover('),
   pick('function usageScalePopoverPos(', 'function scaledUsagePopoverPos('),
   pick('function clampUsagePopover(', 'function positionUsagePopover('),
 ].join('\n');
+// 这些切片用的是纯 DOM 窗口按钮环境：没有原生标题栏行，避让带返回 0，
+// 既有落点断言保持原样；原生标题栏窗口的几何避让由 floating-overlay-layer 守卫。
+const noNativeDocument = {
+  querySelector() { return null; },
+};
 
 function sandbox(viewWidth, viewHeight) {
-  const box = { window: { innerWidth: viewWidth, innerHeight: viewHeight } };
+  const box = { window: { innerWidth: viewWidth, innerHeight: viewHeight }, document: noNativeDocument };
   vm.createContext(box);
   vm.runInContext(mathSource + '\nthis.scale = usageScalePopoverPos; this.clamp = clampUsagePopover;', box);
   return box;
@@ -138,6 +144,19 @@ test('内容顶出视口后的上移写回停靠缓存，不会下一次重定�
   const keep = pick('function keepUsagePopoverInView() {', 'function wireUsagePopoverDrag(');
   assert.match(keep, /if \(frozen && frozen\.top == null\) \{/, '只处理贴底锚点');
   assert.match(keep, /conversationUsage\.dockPlacement = \{[\s\S]{0,200}top: top,/, '改成上移后的固定位置');
+});
+
+test('调宽时主题样式面板 80ms 节流跟随，松手按最终矩形重新贴边', () => {
+  const resize = pick('function wireUsagePopoverResize(', '// 布局顺序：模块顺序与瓦片顺序各自落盘');
+  assert.match(resize, /var stylePanel = conversationUsage\.sliderConfig;/, '调宽读主题样式面板');
+  assert.match(resize, /var syncStylePanel = function \(force\) \{[\s\S]{0,140}if \(!stylePanel \|\| stylePanel\.hidden\) return;/,
+    '面板未打开时不空转');
+  assert.match(resize, /if \(!force && nowMs - stylePanelAt < 80\) return;/, '拖动过程 80ms 节流');
+  assert.match(resize, /stylePanelAt = nowMs;\s*positionUsageSliderConfig\(\);/, '跟随重排走面板定位');
+  assert.ok(resize.indexOf('syncStylePanel(true);') > 0, '按下先按当前位置摆好面板');
+  assert.match(resize, /popover\.style\.width = nextWidth \+ 'px';\s*usageSyncWidthClasses\(popover\);[\s\S]{0,220}syncStylePanel\(false\);/,
+    '每次调宽应用后跟着小窗重排面板');
+  assert.match(resize, /positionUsagePopover\(\);[\s\S]{0,160}syncStylePanel\(true\);/, '松手后按最终矩形收一次面板');
 });
 
 test('松手、调宽都记新落点，双击清空回到贴边', () => {
@@ -304,6 +323,7 @@ test('样式面板生命周期接线：切换不收起、闲置才收、收起�
 // 只停靠一次」「用户落点不受内容高度影响」「旧落点只判一次且判否就清掉」。
 const placementSource = [
   pick('function usageNumber(value) {', 'function formatUsageTokens('),
+  pick('function nativeTitlebarInset() {', 'function clampUsagePopover('),
   pick('function clampUsagePopover(', 'function usageViewportSize()'),
   pick('function usageViewportSize() {', 'function positionUsagePopover() {'),
   pick('function positionUsagePopover() {', 'function keepUsagePopoverInView()'),
@@ -313,6 +333,7 @@ function positionBox(options) {
   const state = { base: null, dock: null, corner: null, overlay: null, covers: false, cleared: 0 };
   const box = {
     window: { innerWidth: options.vw || 1440, innerHeight: options.vh || 900 },
+    document: noNativeDocument,
     conversationUsage: {
       popover: { hidden: false, offsetHeight: options.height || 360, style: {} },
       launcher: {

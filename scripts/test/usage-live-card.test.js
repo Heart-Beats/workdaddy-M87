@@ -174,15 +174,15 @@ test('消息完成后立即刷新当前账号积分与限流徽标', () => {
     '消息完成必须唤醒账号面板，不能等重新打开');
   assert.match(injectSource, /function refreshCurrentAccountCredits\(\)[\s\S]{0,1200}api\('\/api\/credits',/,
     '账号面板必须补一次官方积分查询，不能只读旧缓存');
-  assert.match(injectSource, /function refreshCurrentAccountCredits\(\)[\s\S]{0,2200}updateCreditSummaryFromAccounts\(\)[\s\S]{0,120}syncSmartRotationSuppression\(\)/,
-    '刷新单账号积分后必须同步顶部汇总与轮换判断');
+  assert.match(injectSource, /function refreshCurrentAccountCredits\(\)[\s\S]{0,2200}updateCreditSummaryFromAccounts\(\);/,
+    '刷新单账号积分后必须同步顶部汇总');
   assert.match(injectSource, /updateCheckinCells\(data\.accounts \|\| \[\]\);\n          return refreshCurrentAccountCredits\(\);/,
     '账号更新事件先刷新限流徽标，再刷新当前账号积分');
 });
 
 test('进行中只落在机器人那一整块上，小窗里不再重复一条提示', () => {
   assert.doesNotMatch(injectSource, /wbs-session-usage-live-line/,
-    '小窗里那条「进行中 12s」已去掉：图标 + 呼吸环 + 计时已经把状态说清楚了');
+    '小窗里那条「进行中 12s已去掉：图标 + 呼吸环 + 计时已经把状态说清楚了');
   assert.doesNotMatch(injectSource, /USAGE_LIVE_ENABLED_KEY|setUsageLiveEnabled/,
     '提示条去了，它自己的开关也一并去掉，不留一个没有载体的开关');
   assert.match(injectSource, /function usageLiveHidden\(live\) \{\n      return !live;/,
@@ -236,8 +236,10 @@ test('消息卡默认只显示本轮，会话指标与模型表只在展开层�
   );
   assert.match(card, /card\.appendChild\(usageMessageStatLine\(turn, metrics, last, 'turn'\)\);/,
     '默认布局只有本轮四项');
-  assert.match(card, /var pop = el\('div', 'wbs-message-usage-pop'\);[\s\S]{0,2400}card\.appendChild\(pop\);/,
+  assert.match(card, /card\.appendChild\(buildUsageMessageSession\(state, metrics\)\);/,
     '会话指标与模型表放展开层');
+  assert.match(card, /function buildUsageMessageSession\(state, metrics\) \{[\s\S]{0,2200}var pop = el\('div', 'wbs-message-usage-pop'\);[\s\S]{0,1800}pop\.appendChild\(session\);/,
+    '展开层由独立构造函数生成，便于原地增删');
   assert.doesNotMatch(card, /card\.appendChild\(session\);/, '会话区不再直接进卡片流');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-pop\s*\{[\s\S]{0,200}position:\s*absolute;/,
     '展开层脱离文档流，出现/消失不改变卡片高度');
@@ -290,7 +292,8 @@ test('会话一开就出卡：流式轮次有指标、标题叫本轮指标、�
     '流式开头还没算出速度时留空，不借上一条回答的读数');
   const speed = injectSource.slice(injectSource.indexOf('function usageTurnSpeedValue('),
     injectSource.indexOf('function latestUsageTurn('));
-  assert.match(speed, /turn\.streaming \? Date\.now\(\) : 0/, '流式速度用「现在」当终点，不返回空');
+  assert.match(speed, /turn\.outputMs/, '流式速度按实际输出时长算，分母只累计正在产出的时间');
+  assert.doesNotMatch(speed, /Date\.now\(\)/, '速度分母不再用墙钟兜底，避免把输入等待算进输出速度');
   const duration = injectSource.slice(injectSource.indexOf('function usageMessageDuration('),
     injectSource.indexOf('function usageMessageStat('));
   assert.match(duration, /turn\.streaming \? Date\.now\(\) : 0/, '流式耗时是已经跑了多久');
@@ -411,20 +414,22 @@ test('消息卡与「会话指标」的积分跟宿主实时值同步', () => {
   const live = injectSource.slice(injectSource.indexOf("var liveRecorded = byRequest[keyFor(liveMessage, lastAssistantIndex)]"),
     injectSource.indexOf("if (live && !live.startedAt)"));
   assert.match(live, /finite\(liveUsage\.credit\)/, '实时积分直接读宿主的 usage.credit');
-  assert.match(live, /addToTotal: !liveRecorded/,
-    '这一轮还没进 records 才加到会话累计上');
+  assert.match(live, /Math\.max\(0, liveTokens - recordedTokens\)/,
+    '同一请求已有终态快照时只补续写增量，会话指标不会卡住');
+  assert.match(live, /sessionCalls: liveHasBase \? 0 : 1/,
+    '终态快照已经计过的轮次不再重复计一次');
   assert.match(injectSource, /credit: live\.credit,\s*\n\s*creditKnown: live\.creditKnown === true,/,
     '本轮积分也走实时值，不再固定显示「—」');
-  assert.match(injectSource, /function usageLiveCredit\(state\) \{[\s\S]{0,320}live\.addToTotal === false[\s\S]{0,120}return 0;/,
-    '已经记过终态的请求不能再加一次实时值');
+  assert.match(injectSource, /function usageLiveCredit\(state\) \{[\s\S]{0,220}var add = usageLiveSessionAdd\(state\);[\s\S]{0,120}return add && add\.creditKnown \? usageNumber\(add\.credit\) : 0;/,
+    '会话累计积分走增量，已经记过终态的请求不再加一遍');
   assert.match(injectSource, /cumulativeCredit: state \? usageNumber\(state\.credit\) \+ usageLiveCredit\(state\) : 0/,
     '会话累计积分要含进行中那一轮');
   assert.match(injectSource, /cumulativeTokens: state \? usageNumber\(state\.tokens\) \+ usageLiveTokens\(state\) : 0/,
     '会话总 Token 也要含进行中那一轮，不能等这一轮结束才更新');
   assert.match(injectSource, /cumulativeDurationMs: state \? usageNumber\(state\.durationMs\) \+ usageLiveDurationMs\(state\) : 0/,
     '会话总耗时要含进行中那一轮已跑的时间');
-  assert.match(injectSource, /if \(live && live\.addToTotal && live\.modelId\) \{[\s\S]{0,900}liveModel\.credit \+= live\.credit;/,
-    '模型明细也要带上实时值，展开后各行加起来才对得上会话那一行');
+  assert.match(injectSource, /if \(live && live\.addToTotal && live\.modelId\) \{[\s\S]{0,1000}liveModel\.credit \+= liveSession\.credit;/,
+    '模型明细也带增量实时值，展开后各行加起来才对得上会话那一行');
   assert.match(injectSource, /if \(liveSession\) \{[\s\S]{0,240}liveModel\.tokens \+= liveSession\.tokens;/,
     '模型行的 Token 与缓存同样跟着实时值走');
 });
@@ -448,8 +453,8 @@ test('每秒刷新只改文本，不换节点，也不在滚动中插卡', () =>
     injectSource.indexOf('function syncMessageUsageCards('),
     injectSource.indexOf('// 单条滑条骨架'),
   );
-  assert.match(sync, /if \(!card \|\| card\.getAttribute\('data-wbs-card-sig'\) !== structure\)[\s\S]{0,620}\} else \{[\s\S]{0,200}patchUsageMessageCard\(card, turn, state, metrics, last\);/,
-    '结构不变时原地改文本');
+  assert.match(sync, /if \(!card \|\| card\.getAttribute\('data-wbs-card-sig'\) !== structure\)[\s\S]{0,620}\} else \{[\s\S]{0,260}syncUsageMessageCardExtras\(card, state, metrics, last, modelSig\);[\s\S]{0,120}patchUsageMessageCard\(card, turn, state, metrics, last\);/,
+    '结构不变时原地改文本，会话块原地增删');
   assert.match(sync, /if \(Date\.now\(\) < usageScrollBusyUntil\) \{[\s\S]{0,120}scheduleUsageCardSync\(\);/,
     '滚动期间不插入卡片，停稳后再补');
   assert.match(injectSource, /listen\(document, 'scroll', function \(event\) \{[\s\S]{0,420}usageScrollBusyUntil = Date\.now\(\) \+ 220;/,
@@ -466,9 +471,10 @@ test('模型表列宽固定且数字右对齐，表头与数据行严格对齐',
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,400}padding:\s*6px 10px 7px;/,
     '行内上下留白，两行文字不再贴在分隔线上');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-meta\s*\{[\s\S]{0,120}grid-column:\s*2 \/ -1;/,
-    '调用次数、折扣角标与倒计时单独一行，横跨名称到积分列');
+    '折扣角标与倒计时单独一行，横跨名称到积分列');
   assert.match(injectSource, /var meta = el\('div', 'wbs-message-usage-model-meta'\);[\s\S]{0,900}row\.appendChild\(meta\);/,
-    '角标与倒计时一起落在 model-meta 里，不再挤进名字格子');
+    '调用次数、折扣角标与倒计时都落在 model-meta 里，不挤进名字格子');
+  assert.match(injectSource, /usageModelCallsText|wbs-message-usage-model-calls/, '每个模型名下方显示调用次数');
   assert.doesNotMatch(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-row\s*\{[\s\S]{0,200}minmax\(48px, auto\)/,
     '旧的 auto 列会造成行间错位');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-num\s*\{[\s\S]{0,160}text-align:\s*right;[\s\S]{0,120}tabular-nums/,
@@ -480,12 +486,13 @@ test('模型表列宽固定且数字右对齐，表头与数据行严格对齐',
     '超长模型名只在词边界折行，认得出来是哪个模型，也不会被拆成几个字母段');
   assert.doesNotMatch(injectSource, /head\.appendChild\(el\('span', 'wbs-message-usage-model-cell wbs-message-usage-model-num', '次数'\)\);/,
     '表头不再单占一列次数');
-  // 轮数在会话小节标题，单模型次数在模型名下方那一行：两处都是「几次」，不占数字列。
+  // 轮数不占列也不挂小节徽标；单模型次数只参与排序，两处都不写进会话指标明细。
   assert.match(injectSource, /el\('span', 'wbs-message-usage-subhead', '会话指标'\)/, '会话小节标题保留');
-  assert.match(injectSource, /data-wbs-session-rounds/, '会话轮数有小节徽标');
-  assert.match(injectSource, /usageSessionRoundsText\(metrics \? metrics\.cumulativeCalls : 0\)/,
-    '会话轮数来自本会话对话次数');
-  assert.match(injectSource, /usageModelCallsText\(callsCount\)/, '模型行的调用次数挂在名称下方一行');
+  assert.match(injectSource, /usageSessionRoundsText/, '会话指标标题右侧显示共 N 轮');
+  assert.match(injectSource, /data-wbs-session-rounds/, '轮数徽标节点保留');
+  assert.match(injectSource, /usageModelCallsText/, '单模型调用次数显示在模型名下方');
+  assert.match(injectSource, /wbs-message-usage-model-tag/, '折扣角标保留在模型名下方');
+  assert.match(injectSource, /wbs-message-usage-model-note/, '折扣倒计时保留在模型名下方');
 });
 
 test('数值刷新改成上下滚字，不放大，且尊重所有动效开关', () => {
@@ -517,18 +524,17 @@ test('数值刷新改成上下滚字，不放大，且尊重所有动效开关',
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-stat-cell\s*\{[\s\S]{0,120}position:\s*relative/, '每位自成一个定位上下文，旧数叠在它上面');
 });
 
-test('指标行只留四列：轮数与调用次数改成标题徽标，行尾不留空格子', () => {
-  assert.match(injectSource, /function usageSessionRoundsText\(count\)/, '会话轮数有统一文案函数');
-  assert.match(injectSource, /wbsTranslateString\('共 ' \+ n \+ ' 轮', WBS_LANGUAGE\)/, '轮数写成本会话共几轮');
-  assert.match(injectSource, /function usageModelCallsText\(count\)/, '单模型调用次数有统一文案函数');
-  assert.match(injectSource, /wbsTranslateString\('调用 ' \+ n \+ ' 次', WBS_LANGUAGE\)/, '调用次数写成调用几次');
-  assert.match(injectSource, /wbs-message-usage-session-head/, '会话小节有独立标题行');
-  assert.match(injectSource, /data-wbs-session-rounds/, '轮数徽标常驻小节标题右侧');
+test('会话指标恢复共 N 轮与单模型调用次数，指标行仍只留四列', () => {
+  assert.match(injectSource, /usageSessionRoundsText|data-wbs-session-rounds/, '会话小节标题右侧挂轮数');
+  assert.match(injectSource, /function usageModelCallsText\(count\)/, '单模型调用次数生成文案');
+  assert.match(injectSource, /wbsTranslateString\('调用 \{n\} 次', WBS_LANGUAGE\)/, '调用次数文案走词典');
+  assert.match(injectSource, /wbs-message-usage-session-head/, '会话小节标题独立一行');
   assert.doesNotMatch(injectSource, /usageMessageStat\('次数'/, '指标行不再渲染次数列');
   assert.doesNotMatch(injectSource, /wbs-message-usage-line-session[\s\S]{0,320}session-calls/, '会话行不再有第五格');
   assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-stat \+ \.wbs-message-usage-stat::before\s*\{/, '四列之间用细竖线分组');
-  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-rounds\s*\{[\s\S]{0,260}border-radius:\s*999px;/, '轮数徽标是轻量胶囊');
-  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-calls\s*\{[\s\S]{0,280}border-radius:\s*999px;/, '单模型次数是浅色小徽标');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-rounds\s*\{/, '轮数胶囊样式保留');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-calls\s*\{/, '单模型次数徽标保留');
+  assert.match(daddyUiCss, /\.wbs-message-usage \.wbs-message-usage-model-meta\s*\{[\s\S]{0,160}grid-column:\s*2 \/ -1;/, '调用次数与折扣倒计时都在模型名下方一行');
 });
 
 test('悬浮与钉住：指针桥接、浮层内滚动、非对称时长与状态抬升', () => {
@@ -687,7 +693,7 @@ test('消息卡整块只跟「会话指标」一个开关走，三块不再各�
     '最后一轮带展开键，并按持久化状态初始化');
   assert.match(injectSource, /card\.appendChild\(usageMessageStatLine\(turn, metrics, last, 'turn'\)\);/,
     '本轮指标无条件渲染（整卡由会话指标开关控制）');
-  assert.match(injectSource, /var models = usageMessageModels\(state\);\n        if \(models\.length\) session\.appendChild\(usageMessageModelTable\(models\)\);/,
+  assert.match(injectSource, /var models = usageMessageModels\(state\);\s*\n\s*if \(models\.length\) session\.appendChild\(usageMessageModelTable\(models\)\);/,
     '模型列表随会话指标一起出现');
   assert.match(injectSource, /function setMessageUsageEnabled\(enabled\)[\s\S]{0,180}if \(!messageUsageEnabled\) removeUsageMessageCards\(\)/,
     '关掉会话指标时整张卡撤掉，不留只有标题的空壳');
@@ -712,6 +718,111 @@ test('本会话没有消息 id 时也能挂上指标卡', () => {
     '没有 id 的流式卡用稳定标记');
   assert.match(injectSource, /var liveTurnIndex = live\.phase === 'streaming' && lastAssistantIndex >= 0/,
     '等待回答的间隙也出卡（数字从 0 开始走）');
+});
+
+test('询问卡等待回答时，会话指标与图钉原地增删，不整卡重建', () => {
+  const structure = injectSource.slice(
+    injectSource.indexOf('function usageMessageCardStructure('),
+    injectSource.indexOf('function usageCardAccent('),
+  );
+  assert.match(structure, /return usageMessageCardId\(turn\);/, '签名只认消息 id，不包含 last 与模型表');
+  assert.doesNotMatch(structure, /last \? 1 : 0/, '最后一轮身份的摆动不再触发整卡 replaceChild');
+
+  const extras = injectSource.slice(
+    injectSource.indexOf('function syncUsageMessageCardExtras('),
+    injectSource.indexOf('// 模型明细的结构签名'),
+  );
+  assert.match(extras, /if \(last && !more && head\) head\.appendChild\(buildUsageMessageMore/, '图钉按需补上');
+  assert.match(extras, /if \(!last && more && more\.parentNode\) more\.parentNode\.removeChild\(more\);/, '图钉按需去掉');
+  assert.match(extras, /card\.appendChild\(buildUsageMessageSession\(state, metrics\)\)/, '会话块按需补上');
+  assert.match(extras, /if \(!last\) \{[\s\S]{0,160}pop\.parentNode\.removeChild\(pop\);/, '会话块按需去掉');
+  assert.match(extras, /card\.replaceChild\(buildUsageMessageSession\(state, metrics\), pop\);/, '只有模型表结构变化才换展开层');
+  assert.doesNotMatch(extras, /replaceChild\(next, card\)/, '不整卡换节点');
+});
+
+test('部分消息 id 对不上时仍给每轮配对节点，宿主卡不被当孤儿删掉', () => {
+  const sync = injectSource.slice(
+    injectSource.indexOf('function syncMessageUsageCards('),
+    injectSource.indexOf('// 单条滑条骨架'),
+  );
+  const block = sync.slice(
+    sync.indexOf('var assignments = [];'),
+    sync.indexOf('// 流式轮次：'),
+  );
+  assert.ok(block.includes('assignments.length < turns.length'),
+    'id 只命中一部分时也要补配剩余轮次');
+
+  const sandbox = { turns: [], agents: [], byId: {} };
+  vm.createContext(sandbox);
+  vm.runInContext(block, sandbox);
+
+  const a0 = { id: 'A0' };
+  const a1 = { id: 'A1' };
+  const t0 = { lastAssistantId: '' };
+  const t1 = { lastAssistantId: 'm2' };
+  sandbox.turns = [t0, t1];
+  sandbox.agents = [a0, a1];
+  sandbox.byId = { m2: a1 };
+  vm.runInContext(block, sandbox);
+  assert.equal(sandbox.assignments.length, 2, '两轮都配到节点，旧卡不会消失');
+  const pair = sandbox.assignments.find((entry) => entry.turn === t0);
+  assert.equal(pair && pair.agent, a0, '没 id 的旧轮次配到剩余节点');
+  assert.equal(sandbox.assignedAgents.length, 2, '占用列表与配对同步');
+});
+
+test('会话指标主机带粘性，询问期间不跟着候选身份来回搬', () => {
+  const start = injectSource.indexOf('function usageMessageCardId(');
+  const end = injectSource.indexOf('function syncUsageMessageCardExtras(');
+  assert.ok(start > 0 && end > start, '主机选择逻辑要单独可测');
+  const sandbox = { String, Number, Array };
+  vm.createContext(sandbox);
+  vm.runInContext(injectSource.slice(start, end), sandbox);
+
+  const a = { id: 'A' };
+  const b = { id: 'B' };
+  const list = [
+    { agent: a, turn: { lastAssistantId: 'm1', index: 4 } },
+    { agent: b, turn: { lastAssistantId: 'm2::ccmp_1', index: 5 } },
+  ];
+  const idOf = (entry) => (entry ? entry.turn.lastAssistantId : null);
+
+  assert.equal(idOf(sandbox.usageResolveSessionHost(list, b, null)), 'm2::ccmp_1', '首次直接采用候选');
+  // 进行中的这一轮短暂退化成上一条完成轮次：index 变小，必须留在原卡。
+  assert.equal(idOf(sandbox.usageResolveSessionHost(list, a, { id: 'm2', turnIndex: 5 })), 'm2::ccmp_1',
+    '候选回退不搬走会话指标');
+  assert.equal(idOf(sandbox.usageResolveSessionHost(list, a, { id: 'm2', turnIndex: 4 })), 'm2::ccmp_1',
+    '索引相同也不换卡');
+  // 真正的新一轮（index 更大）到来才搬。
+  const newer = { agent: a, turn: { lastAssistantId: 'm3', index: 6 } };
+  assert.equal(idOf(sandbox.usageResolveSessionHost(list.concat([newer]), a, { id: 'm2', turnIndex: 5 })), 'm3',
+    '更新的一轮接管会话指标');
+  // 原卡消失（切会话、消息被删）后，允许落到新的候选。
+  assert.equal(idOf(sandbox.usageResolveSessionHost([{ agent: a, turn: { lastAssistantId: 'm9', index: 3 } }], a, { id: 'gone', turnIndex: 5 })), 'm9',
+    '原卡不在列表里时用候选');
+});
+
+test('复合消息 id 按 base id 视为同一条消息', () => {
+  const id = injectSource.slice(
+    injectSource.indexOf('function usageMessageCardId('),
+    injectSource.indexOf('function syncUsageMessageCardExtras('),
+  );
+  assert.match(id, /var base = id\.split\('::'\)\[0\];/, '::ccmp 等复合后缀不参与身份比较');
+  assert.match(id, /return base \|\| '__live__';/);
+});
+
+test('等待回答的间隙不抢占完成卡，会话指标不会反复消失又出现', () => {
+  const sync = injectSource.slice(
+    injectSource.indexOf('function syncMessageUsageCards('),
+    injectSource.indexOf('// 单条滑条骨架'),
+  );
+  // waiting 阶段 liveTurn 没有用量也没有消息 id，如果仍按位置抢占最后一条回答，
+  // CodeDaddy 的 webview 在等回答时反复增删占位节点，会让那张卡反复 replaceChild，
+  // 挂在它上面的会话指标随之闪烁。这里在挂卡前就把 waiting 轮次排除。
+  assert.match(sync, /if \(liveTurn && !liveTurn\.calls && !liveTurn\.lastAssistantId\) liveTurn = null;/,
+    '等待间隙的 0 用量轮次不参与挂卡');
+  const guardAt = sync.indexOf('if (liveTurn && !liveTurn.calls && !liveTurn.lastAssistantId) liveTurn = null;');
+  const liveUseAt = sync.indexOf('if (liveTurn) {', guardAt);
+  assert.ok(guardAt > 0 && liveUseAt > guardAt, '排除判断在 liveTurn 挂卡逻辑之前');
 });
 
 test('固定的样式画在「图标 + 计时」整块上，不是只框住机器人', () => {

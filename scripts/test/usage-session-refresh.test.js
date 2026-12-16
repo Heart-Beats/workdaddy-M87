@@ -54,10 +54,15 @@ test('打开小窗就现读：作废官方缓存、重取消息、整窗重画',
 
 test('切换会话立刻作废官方缓存，并在官方读数挂稳前多补几拍', () => {
   const sync = slice('function syncConversationUsage(force) {', 'function setConversationUsageEnabled(enabled) {');
-  assert.match(sync, /conversationUsage\.officialCacheAt = 0;[\s\S]{0,160}conversationUsage\.metricsDirty = true;/,
-    '切会话第一帧不能画上一个会话的窗口与模型');
+  // 只清官方读数快照不够：providerSubtree / domContextWindows / limitCache /
+  // modelState 都按 DOM 落点缓存，输入区被宿主复用时不会自己失效，必须一起清。
+  assert.match(sync, /resetUsageProviderCaches\(\);/, '切会话要把所有落点缓存一起作废');
+  assert.match(sync, /setBuildTimeout\(repaintAfterSwitch, 180\);/, '切会话后立刻补一拍并强制重画');
+  assert.match(sync, /conversationUsage\.lastSig = '';/, '强制重画要放过签名门槛');
+  assert.match(sync, /renderConversationUsage\(conversationUsage\.state\);[\s\S]{0,120}syncMessageUsageCards\(conversationUsage\.state\);/,
+    '补拍要同时重画小窗与消息卡');
   for (const delay of [180, 360, 700, 1200, 2000]) {
-    assert.match(sync, new RegExp(`setBuildTimeout\\(function \\(\\) \\{ syncConversationUsage\\(true\\); \\}, ${delay}\\);`),
+    assert.match(sync, new RegExp(`setBuildTimeout\\(repaintAfterSwitch, ${delay}\\);`),
       `切会话后 ${delay}ms 补一拍，新会话输入区挂载慢也不会停在空态`);
   }
 });

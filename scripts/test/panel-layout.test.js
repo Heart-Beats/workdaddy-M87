@@ -40,7 +40,8 @@ test('摘要行的模型名超长必须省略号截断而不是溢出', () => {
   assert.match(model, /overflow:hidden/, '溢出必须裁剪');
   assert.match(model, /text-overflow:ellipsis/, '超长模型名必须显示省略号');
   assert.match(model, /white-space:nowrap/, '模型名不能换行撑高卡片');
-  assert.match(injectSource, /class="wbs-model-rate-limit-model" title="' \+ escAttr\(name\)/, '截断后要保留完整名称的 title（属性必须转义）');
+  // 模型限制浮层本身就是悬浮弹出来的，内容里再挂原生提示会多出一个气泡抢视线。
+  assert.doesNotMatch(injectSource, /class="wbs-model-rate-limit-model" title=/, '悬浮浮层内容不挂原生提示');
 });
 
 test('单账号弹层的模型名同样不能撑破五列网格', () => {
