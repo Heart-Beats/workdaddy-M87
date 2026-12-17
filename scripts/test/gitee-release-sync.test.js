@@ -552,62 +552,26 @@ test('匿名校验要求资产公开可读且下载地址逐字一致', async ()
   );
 });
 
-test('工作流把 Gitee 同步接进发布链路并保持非强制推送', () => {
+test('CI 发布链不再同步 Gitee，改由本地脚本上传', () => {
   const workflow = readSource('.github/workflows/release-windows.yml');
-  assert.match(workflow, /gitee-gate:/, '必须先用 gate 判断令牌是否配置');
-  assert.match(workflow, /secrets\.GITEE_TOKEN/, '令牌只能从仓库 Secrets 读取');
-  assert.match(workflow, /mirror-gitee-refs:/);
-  assert.match(workflow, /publish-gitee:/);
-  assert.match(workflow, /scripts\/gitee-release-sync\.js/, '发布作业必须调用同步脚本');
-  assert.match(workflow, /--platforms windows,macos/, 'Gitee 社区版配额只够 Windows 加 macOS');
-  // Linux 8 个 deb 共 282MB，加上现有 741MB 就越过 1GB，不能在流水线里被拉进来。
-  assert.doesNotMatch(workflow, /--pattern '\*_amd64\.deb'/, 'Linux 资产不能进 Gitee 链路');
-  assert.doesNotMatch(workflow, /--pattern '\*_arm64\.deb'/);
-  assert.doesNotMatch(workflow, /--platforms windows,linux/);
-  assert.match(workflow, /--pattern '\*\.dmg'/, 'macOS dmg 必须跟着下载');
-  // 同版本 force_release 重建后，Gitee 上的同名附件是旧的；必须带 --replace-existing
-  // 删了重传，否则站点上留着旧包和旧 SHA256SUMS。
-  assert.match(workflow, /--replace-existing/, '同版本重建必须覆盖 Gitee 附件');
-  assert.match(workflow, /FORCE_RELEASE: \$\{\{ inputs\.force_release/, '覆盖开关必须取自 force_release');
-  assert.match(workflow, /--keep 1/);
-  assert.match(workflow, /gitee_backfill/, '首次补发需要手动入口');
-  assert.match(workflow, /gh release download "\$TAG"/, '资产必须取自已发布的 GitHub Release');
+  for (const job of ['gitee-gate', 'mirror-gitee-refs', 'publish-gitee']) {
+    assert.doesNotMatch(workflow, new RegExp('^ {2}' + job + ':$', 'm'), 'CI 不能继续运行 ' + job);
+  }
+  assert.doesNotMatch(workflow, /secrets\.GITEE_TOKEN/, 'CI 不能再读取 Gitee 令牌');
+  assert.doesNotMatch(workflow, /scripts\/gitee-release-sync\.js/, 'CI 不能再调用 Gitee 上传脚本');
+  assert.doesNotMatch(workflow, /gitee_backfill/, 'Gitee 补发入口已移出 CI');
   // workflow_dispatch 必须挂在 on: 下面。掉到顶层时 GitHub 不报错，
-  // 只是界面里既没有 Run workflow 按钮也没有输入项，补发入口静默消失。
+  // 只是界面里既没有 Run workflow 按钮也没有输入项，手动入口静默消失。
   assert.match(workflow, /^ {2}workflow_dispatch:$/m, 'workflow_dispatch 必须缩进挂在 on 下');
   assert.doesNotMatch(workflow, /^workflow_dispatch:$/m, 'workflow_dispatch 掉到顶层会让手动入口消失');
-  assert.match(workflow, /^ {6}gitee_backfill:$/m, 'gitee_backfill 输入必须位于 workflow_dispatch.inputs 下');
+  assert.match(workflow, /^ {6}force_release:$/m, 'force_release 输入必须位于 workflow_dispatch.inputs 下');
 
-  const mirror = workflow.slice(workflow.indexOf('mirror-gitee-refs:'), workflow.indexOf('publish-gitee:'));
-  // Gitee 的 Basic 认证用户名必须是令牌属主的登录名，写死 x-access-token
-  // 这类 GitHub 占位会被判成 The token username invalid，推送直接 403。
-  // 注释里会提到这个错误写法，所以只在非注释行里查。
-  const workflowCode = workflow.split('\n')
-    .filter((line) => !/^\s*#/.test(line))
-    .join('\n');
-  assert.doesNotMatch(workflowCode, /x-access-token/, '不能写死 GitHub 风格的令牌用户名');
-  assert.match(workflow, /api\/v5\/user\?access_token=/, 'gate 必须校验令牌并取属主');
-  assert.match(workflow, /echo "login=\$login" >> "\$GITHUB_OUTPUT"/, 'gate 必须输出令牌属主');
-  assert.match(workflow, /^ {6}login: \$\{\{ steps\.gate\.outputs\.login \}\}$/m, '属主必须作为 job 输出传递');
-  assert.match(mirror, /GITEE_USER: \$\{\{ needs\.gitee-gate\.outputs\.login \}\}/, '镜像作业必须取 gate 查到的属主');
-  assert.match(mirror, /printf '%s:%s' "\$GITEE_USER" "\$GITEE_TOKEN"/, 'Basic 认证用户名必须是令牌属主');
-  assert.match(mirror, /http\.extraheader=Authorization: Basic \$auth/, '令牌不能写进 .git/config');
-  assert.match(mirror, /push "\$repo_url" "\$\{refspecs\[@\]\}"/);
-  assert.doesNotMatch(mirror, /--force(?!-with-lease)/, '分叉时必须失败，不能强制覆盖');
-  // Gitee 上的 tag 常常是轻量 tag，GitHub 上是附注 tag，同一个提交也会被
-  // already exists 拒绝；必须先 ls-remote 比对解引用后的提交，相同就跳过。
-  assert.match(mirror, /git "\$\{git_auth\[@\]\}" ls-remote --tags/, '必须先读远端 tag 再决定推不推');
-  assert.match(mirror, /rev-parse "\$tag\^\{\}"/, '必须按解引用后的提交比对');
-  assert.match(mirror, /拒绝覆盖/, '不同提交必须直接失败');
-
-  // GitHub 已发布（plan=already-released）时 release 作业被跳过，但 Gitee 仍可能
-  // 缺附件；发布作业必须进入只读判定，再决定是否下载并上传。
-  const publish = workflow.slice(workflow.indexOf('publish-gitee:'), workflow.indexOf('smoke-portable:'));
-  assert.match(publish, /Check Gitee release assets/, '必须先只读判定 Gitee 是否需要同步');
-  assert.match(publish, /--check/, '判定必须复用同步脚本的只读模式');
-  assert.match(publish, /steps\.sync-check\.outputs\.needed == 'true'/, '下载和上传都要按判定结果执行');
-  assert.doesNotMatch(publish, /needs\.plan\.outputs\.release == 'true'/, '不能再让 already-released 跳过 Gitee 补发');
-  assert.match(publish, /needs\.release\.result == 'skipped'/, '必须允许已发布版本的跳过态');
+  const local = readSource('scripts/gitee-publish-local.js');
+  assert.match(local, /require\('\.\/gitee-release-sync\.js'\)/, '本地发布脚本必须复用同步脚本');
+  assert.match(local, /DEFAULT_PLATFORMS/, '默认平台必须沿用 Windows 加 macOS 的配额取舍');
+  assert.match(local, /--replace-existing/, '同版本重建必须覆盖 Gitee 附件');
+  assert.match(local, /'gitee-token\.txt'/, '令牌必须支持放在已忽略的 release 缓存目录');
+  assert.match(readSource('Publish-Gitee.cmd'), /scripts\\gitee-publish-local\.js/, '本地发布入口必须调用发布脚本');
 });
 
 test('脚本默认值说明配额取舍', () => {

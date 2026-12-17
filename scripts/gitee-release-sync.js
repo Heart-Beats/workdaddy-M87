@@ -8,7 +8,11 @@
 // `https://gitee.com/<owner>/<repo>/releases/latest` 与
 // `https://gitee.com/<owner>/<repo>/releases/download/<tag>/<file>`。
 // 源上只有代码没有发行版时接口返回 404，daemon 会静默冷却该源，用户在国内
-// 永远拿不到更新提示。所以发布流水线必须自己调用 Gitee API 建发行版并上传附件。
+// 永远拿不到更新提示。
+//
+// CI 不再同步 Gitee：GitHub 托管 runner 跨境直传实测只有约 50KB/s，741MB
+// 资产要一个多小时并会撞上作业超时。版本在 GitHub 发布完成后，由本地脚本
+// `node scripts/gitee-publish-local.js --version <版本>` 调用本文件上传。
 //
 // 配额事实（Gitee 社区版，2026-12 官方帮助中心）：
 //   - 单附件上限 100MB
@@ -18,7 +22,7 @@
 // Linux 的 8 个 deb 只在 GitHub 发布；并默认只保留最新一个发行版，
 // 旧版本整条删除，配额与下载入口都不留垃圾。
 //
-// 用法：
+// 用法（本地发布请用 scripts/gitee-publish-local.js，它会准备资产与令牌）：
 //   GITEE_TOKEN=xxx node scripts/gitee-release-sync.js \
 //     --repo M87monster/workdaddy-M87 --tag v5.2.0.10 --version 5.2.0.10 \
 //     --asset-dir release --platforms windows,macos --keep 1
@@ -42,8 +46,8 @@ const HARD_ATTACH_LIMIT_BYTES = 1024 * 1024 * 1024;
 const SINGLE_ASSET_LIMIT_BYTES = 100 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 30000;
 // 上传走独立的流式 HTTP 请求：Node 内置 fetch（undici）默认 headersTimeout/bodyTimeout
-// 只有 5 分钟，40MB 以上的包从 GitHub Runner 跨境传到 Gitee 时会在 300 秒整被掐断，
-// 表现为反复的「fetch failed: 第 1/2 次上传失败」。这里改成直接写 multipart 流，
+// 只有 5 分钟，40MB 以上的包上传时会在 300 秒整被掐断，表现为反复的
+// 「fetch failed: 第 1/2 次上传失败」。这里改成直接写 multipart 流，
 // 用「总时长 + 连接无进展」两个超时控制，既不误杀慢速上传，也能在真正卡死时退出。
 const UPLOAD_TIMEOUT_MS = 20 * 60 * 1000;
 const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
@@ -858,6 +862,7 @@ async function main(argv = process.argv.slice(2)) {
 }
 
 module.exports = {
+  DEFAULT_API,
   DEFAULT_REPO,
   DEFAULT_PLATFORMS,
   DEFAULT_MAX_BYTES,
