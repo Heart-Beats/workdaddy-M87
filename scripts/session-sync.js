@@ -846,75 +846,116 @@ async function removeSyncBackupAsync(backup) {
   try { await fs.promises.rm(backup, { recursive: true, force: true }); } catch (_) {}
 }
 
-// Successful and fully rolled-back syncs have no remaining reader for their
-// snapshots. Keep only recovery-needed backups, and age out crash leftovers
-// when the daemon starts so old versions cannot grow the data directory forever.
-function pruneSyncBackups(backupRoot, options = {}) {
+function measureSyncBackupTree(root) {
+  const walk = (file) => {
+    let info;
+    try { info = fs.lstatSync(file); } catch (_) { return { bytes: 0, files: 0 }; }
+    if (info.isSymbolicLink()) return { bytes: 0, files: 0 };
+    if (info.isFile()) return { bytes: info.size, files: 1 };
+    if (!info.isDirectory()) return { bytes: 0, files: 0 };
+    let bytes = 0;
+    let files = 0;
+    let children;
+    try { children = fs.readdirSync(file); } catch (_) { return { bytes: 0, files: 0 }; }
+    for (const child of children) {
+      const part = walk(path.join(file, child));
+      bytes += part.bytes;
+      files += part.files;
+    }
+    return { bytes, files };
+  };
+  return walk(root);
+}
+
+// Shared plan for both preview and execution. Successful and fully rolled-back
+// syncs have no remaining reader for their snapshots, so they are always
+// removable. Recovery-needed/committing backups stay untouched. Prepared or
+// status-less crash leftovers are removed by age or beyond the retained count.
+function planSyncBackupCleanup(backupRoot, options = {}) {
   const now = Number.isFinite(options.now) ? options.now : Date.now();
-  const maxAgeMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0
-    ? options.maxAgeMs : DEFAULT_SYNC_BACKUP_MAX_AGE_MS;
-  const result = { removed: 0, retainedRecovery: 0 };
+  const hasMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs >= 0;
+  const hasDays = Number.isFinite(options.maxAgeDays) && options.maxAgeDays >= 0;
+  const maxAgeMs = hasMs ? options.maxAgeMs : hasDays ? options.maxAgeDays * 86400000 : DEFAULT_SYNC_BACKUP_MAX_AGE_MS;
+  const keepCount = Number.isInteger(options.keepCount) && options.keepCount >= 0 ? options.keepCount : null;
+  const measureBytes = options.measureBytes !== false;
+  const result = {
+    items: [], recoveryItems: [], retainedRecovery: 0, retainedRecoveryBytes: 0, retainedRecoveryFiles: 0,
+    recoveryBytes: 0, pendingCount: 0, totalCount: 0, totalBytes: 0, totalFiles: 0,
+    removableCount: 0, removableBytes: 0, removableFiles: 0, maxAgeMs, keepCount,
+  };
   let entries;
   try { entries = fs.readdirSync(backupRoot, { withFileTypes: true }); }
   catch (_) { return result; }
+  const list = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || !SYNC_BACKUP_DIR.test(entry.name)) continue;
-    const backup = path.join(backupRoot, entry.name);
+    const dir = path.join(backupRoot, entry.name);
     let status = '';
     try {
-      const journal = JSON.parse(fs.readFileSync(path.join(backup, 'journal.json'), 'utf8'));
+      const journal = JSON.parse(fs.readFileSync(path.join(dir, 'journal.json'), 'utf8'));
       status = typeof journal.status === 'string' ? journal.status : '';
     } catch (_) {}
-    if (status === 'recovery-needed' || status === 'committing') { result.retainedRecovery++; continue; }
-    let ageMs = 0;
-    try { ageMs = Math.max(0, now - fs.statSync(backup).mtimeMs); } catch (_) { continue; }
-    const remove = status === 'committed' || status === 'rolled-back' ||
-      (ageMs >= maxAgeMs && (status === 'prepared' || !status));
-    if (!remove) continue;
-    try { fs.rmSync(backup, { recursive: true, force: true }); result.removed++; } catch (_) {}
+    let mtimeMs = 0;
+    try { mtimeMs = fs.statSync(dir).mtimeMs; } catch (_) { continue; }
+    const size = measureBytes ? measureSyncBackupTree(dir) : { bytes: 0, files: 0 };
+    list.push({ name: entry.name, dir, status, mtimeMs, bytes: size.bytes, files: size.files });
   }
+  list.sort((a, b) => b.mtimeMs - a.mtimeMs || (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+  const recovery = [];
+  const pending = [];
+  const completed = [];
+  for (const item of list) {
+    result.totalCount++;
+    result.totalBytes += item.bytes;
+    result.totalFiles += item.files;
+    if (item.status === 'recovery-needed' || item.status === 'committing') recovery.push(item);
+    else if (item.status === 'committed' || item.status === 'rolled-back') completed.push(item);
+    else if (item.status === 'prepared' || !item.status) pending.push(item);
+  }
+  result.retainedRecovery = recovery.length;
+  result.retainedRecoveryBytes = recovery.reduce((sum, item) => sum + item.bytes, 0);
+  result.retainedRecoveryFiles = recovery.reduce((sum, item) => sum + item.files, 0);
+  result.recoveryBytes = result.retainedRecoveryBytes;
+  result.recoveryItems = recovery.map((item) => ({ ...item, modifiedAt: Math.round(item.mtimeMs) }));
+  result.pendingCount = pending.length;
+  const removable = [];
+  for (let index = 0; index < pending.length; index++) {
+    const item = pending[index];
+    const ageMs = Math.max(0, now - item.mtimeMs);
+    const expired = ageMs >= maxAgeMs;
+    const overLimit = keepCount !== null && index >= keepCount;
+    if (!expired && !overLimit) continue;
+    removable.push({ ...item, reason: expired ? 'expired' : 'over-limit' });
+  }
+  for (const item of completed) removable.push({ ...item, reason: 'completed' });
+  result.items = removable.map((item) => ({ ...item, modifiedAt: Math.round(item.mtimeMs) }));
+  result.removableCount = removable.length;
+  result.removableBytes = removable.reduce((sum, item) => sum + item.bytes, 0);
+  result.removableFiles = removable.reduce((sum, item) => sum + item.files, 0);
   return result;
+}
+
+function pruneSyncBackups(backupRoot, options = {}) {
+  const plan = planSyncBackupCleanup(backupRoot, { ...options, measureBytes: false });
+  let removed = 0;
+  for (const item of plan.items) {
+    try { fs.rmSync(item.dir, { recursive: true, force: true }); removed++; } catch (_) {}
+  }
+  return { removed, retainedRecovery: plan.retainedRecovery };
 }
 
 // Return lightweight operational metadata for the local rollback area. This
 // deliberately reads directory entries and stat metadata only; backup
 // contents never leave the machine and are never included in the response.
 function inspectSyncBackups(backupRoot) {
-  const result = { count: 0, totalBytes: 0, recoveryCount: 0, recoveryBytes: 0, pendingCount: 0 };
-  let entries;
-  try { entries = fs.readdirSync(backupRoot, { withFileTypes: true }); }
-  catch (_) { return result; }
-  const sizeOf = (file) => {
-    let info;
-    try { info = fs.lstatSync(file); } catch (_) { return 0; }
-    if (info.isSymbolicLink()) return 0;
-    if (info.isFile()) return info.size;
-    if (!info.isDirectory()) return 0;
-    let total = 0;
-    let children;
-    try { children = fs.readdirSync(file); } catch (_) { return 0; }
-    for (const child of children) total += sizeOf(path.join(file, child));
-    return total;
+  const plan = planSyncBackupCleanup(backupRoot, { measureBytes: true });
+  return {
+    count: plan.totalCount,
+    totalBytes: plan.totalBytes,
+    recoveryCount: plan.retainedRecovery,
+    recoveryBytes: plan.retainedRecoveryBytes,
+    pendingCount: plan.pendingCount,
   };
-  for (const entry of entries) {
-    if (!entry.isDirectory() || !SYNC_BACKUP_DIR.test(entry.name)) continue;
-    const backup = path.join(backupRoot, entry.name);
-    let status = '';
-    try {
-      const journal = JSON.parse(fs.readFileSync(path.join(backup, 'journal.json'), 'utf8'));
-      status = typeof journal.status === 'string' ? journal.status : '';
-    } catch (_) {}
-    const bytes = sizeOf(backup);
-    result.count++;
-    result.totalBytes += bytes;
-    if (status === 'recovery-needed' || status === 'committing') {
-      result.recoveryCount++;
-      result.recoveryBytes += bytes;
-    } else if (status === 'prepared' || !status) {
-      result.pendingCount++;
-    }
-  }
-  return result;
 }
 
 function targetRelative(logical, id) {
@@ -1485,6 +1526,6 @@ async function repairRuntimeIdentity(snapshot, options) {
 
 module.exports = {
   readSessionSizes, readSnapshot, readSnapshotAsync, readSessionFingerprintAsync, readSessionQuickFingerprintAsync, compareSnapshots, selectTargetSnapshot,
-  applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, recoverSyncBackups, inspectSyncBackups,
+  applySnapshot, applySnapshotAsync, repairRuntimeIdentity, pruneSyncBackups, planSyncBackupCleanup, recoverSyncBackups, inspectSyncBackups,
   hashWorkerTimeoutMs, hashWorkerLimit,
 };

@@ -376,7 +376,7 @@ function Get-AuthenticatedWorkDaddyStatus {
       -UseBasicParsing `
       -Uri ("http://127.0.0.1:$Port/api/status") `
       -Headers @{ 'X-WorkDaddy-Token' = $token } `
-      -TimeoutSec 3 `
+      -TimeoutSec 8 `
       -ErrorAction Stop
     $status = $response.Content | ConvertFrom-Json -ErrorAction Stop
   } catch {
@@ -570,13 +570,20 @@ function Assert-DaemonStatusIdentity {
     [Parameter(Mandatory = $true)][string]$ExpectedProfile,
     [Parameter(Mandatory = $true)][ValidateScript({ -not [string]::IsNullOrWhiteSpace($_) })][string]$ExpectedVersion,
     [Parameter(Mandatory = $true)][string]$ExpectedDaemonScript,
-    [string]$ExpectedBuildId = ''
+    [string]$ExpectedBuildId = '',
+    [bool]$TokenAvailable = $true,
+    [string]$TokenFile = '.api-token'
   )
   $statusPid = 0
   if ($null -eq $Status -or
       (($Status.pid -isnot [int]) -and ($Status.pid -isnot [long])) -or
-      [int64]$Status.pid -le 0 -or [int64]$Status.pid -gt [int]::MaxValue -or
-      (@('standard', 'elevated') -notcontains [string]$Status.privilege) -or
+      [int64]$Status.pid -le 0 -or [int64]$Status.pid -gt [int]::MaxValue) {
+    if (-not $TokenAvailable) {
+      throw "未读到 .api-token，无法验证 daemon 身份（$TokenFile）"
+    }
+    throw 'daemon 状态身份字段无效'
+  }
+  if ((@('standard', 'elevated') -notcontains [string]$Status.privilege) -or
       [string]$Status.profile.id -cne $ExpectedProfile) {
     throw 'daemon 状态身份字段无效'
   }

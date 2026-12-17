@@ -1,15 +1,52 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { replaceFileWithRetry } = require('./atomic-file-write');
 const RETENTION_DAYS = 7;
-const MAX_ENTRIES = 30000;
-const SCAN_TIMEOUT_MS = 10000;
+const MAX_DEPTH = 64;
+const SCAN_CONCURRENCY = 16;
+
+const CLIENT_TEMP_PROFILES = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
+// 客户端未通过启动器隔离临时目录时（手工启动或旧版启动器），临时项目落在系统临时目录，
+// 按产品真实前缀区分归属：WorkBuddy 写 workbuddy-*，CodeBuddy 系写 codebuddy-*。
+const PRODUCT_TEMP_PREFIXES = {
+  workbuddy: /^workbuddy-/i,
+  codebuddy: /^codebuddy-/i,
+};
+
+function isClientTempSupported(profile, platform) {
+  const info = profile || {};
+  return platform === 'win32' && !info.customTarget && CLIENT_TEMP_PROFILES.includes(info.id) &&
+    (!info.capabilities || info.capabilities.clientTempCleanup !== false);
+}
 
 function supported(profile, platform) {
-  return platform === 'win32' && !profile.customTarget && ['workbuddy-cn', 'workbuddy-ai'].includes(profile.id);
+  return isClientTempSupported(profile, platform);
+}
+
+function tempPrefix(profile) {
+  const info = profile || {};
+  const kind = String(info.kind || info.id || '').toLowerCase();
+  if (kind.startsWith('codebuddy')) return PRODUCT_TEMP_PREFIXES.codebuddy;
+  if (kind.startsWith('workbuddy')) return PRODUCT_TEMP_PREFIXES.workbuddy;
+  return null;
+}
+
+function samePath(left, right) {
+  const a = path.resolve(left);
+  const b = path.resolve(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function resolveSystemTempDir(options) {
+  const explicit = options && typeof options.systemTempDir === 'string' ? options.systemTempDir : '';
+  if (explicit) return path.isAbsolute(explicit) ? path.resolve(explicit) : '';
+  let dir = '';
+  try { dir = os.tmpdir(); } catch (_) { dir = ''; }
+  return dir && path.isAbsolute(dir) ? path.resolve(dir) : '';
 }
 
 function paths(dataDir, profile) {
@@ -20,6 +57,18 @@ function paths(dataDir, profile) {
     state: path.join(dataDir, `client-temp-cleanup-${profile.id}.json`),
     lock: path.join(dataDir, `.client-temp-cleanup-${profile.id}.lock`),
   };
+}
+
+function tempRoots(dataDir, profile, options) {
+  const locations = paths(dataDir, profile);
+  const roots = [{ kind: 'isolated', path: locations.root, filter: null }];
+  const filter = tempPrefix(profile);
+  const systemDir = resolveSystemTempDir(options);
+  if (filter && systemDir && !samePath(systemDir, locations.root) &&
+      !samePath(systemDir, locations.parent) && !samePath(systemDir, dataDir)) {
+    roots.push({ kind: 'system', path: systemDir, filter: filter });
+  }
+  return { locations, roots };
 }
 
 function readState(file) {
@@ -72,48 +121,100 @@ async function assertRoot(locations) {
 
 // No file contents or names leave this module. Never follow links or remove
 // updater caches: cached Setup.exe may be a pending official client update.
-async function scanEntry(file, cutoff, budget, depth = 0) {
-  if (++budget.count > MAX_ENTRIES || Date.now() > budget.deadline || depth > 64) throw new Error('临时文件统计未完成 请稍后重试');
+// The scan intentionally has no entry count or wall-clock truncation: the
+// caller runs it in the background and caches the result.
+async function scanEntry(file, cutoff, depth = 0) {
+  if (depth > MAX_DEPTH) throw new Error('临时文件目录层级过深');
   const stat = await fs.promises.lstat(file);
-  let safe = !stat.isSymbolicLink() && !/^workbuddy-update(?:-|$)/i.test(path.basename(file));
+  let safe = !stat.isSymbolicLink() && !/^(?:workbuddy|codebuddy)-update(?:-|$)/i.test(path.basename(file));
   let bytes = stat.isFile() ? stat.size : 0;
+  let files = stat.isFile() ? 1 : 0;
   let old = stat.mtimeMs < cutoff;
   const digest = crypto.createHash('sha256').update([stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeMs, stat.ctimeMs].join(':'));
   if (stat.isDirectory() && !stat.isSymbolicLink()) {
-    for (const name of (await fs.promises.readdir(file)).sort()) {
-      const child = await scanEntry(path.join(file, name), cutoff, budget, depth + 1);
-      bytes += child.bytes;
-      old = old && child.old;
-      safe = safe && child.safe;
-      digest.update(JSON.stringify([name, child.signature]));
+    const names = (await fs.promises.readdir(file)).sort();
+    for (let offset = 0; offset < names.length; offset += SCAN_CONCURRENCY) {
+      const batch = names.slice(offset, offset + SCAN_CONCURRENCY);
+      const children = await Promise.all(batch.map((name) => scanEntry(path.join(file, name), cutoff, depth + 1)));
+      for (let i = 0; i < batch.length; i++) {
+        const child = children[i];
+        bytes += child.bytes;
+        files += child.files;
+        old = old && child.old;
+        safe = safe && child.safe;
+        digest.update(JSON.stringify([batch[i], child.signature]));
+      }
     }
   } else if (!stat.isFile() || stat.nlink !== 1) safe = false;
-  return { bytes, old, safe, modifiedAt: Math.round(Number(stat.mtimeMs) || 0), signature: digest.digest('hex') };
+  return { bytes, files, old, safe, modifiedAt: Math.round(Number(stat.mtimeMs) || 0), signature: digest.digest('hex') };
 }
 
-async function scan(locations, cutoff) {
-  const result = { bytes: 0, cleanableBytes: 0, incomplete: false, entries: [] };
-  if (!await assertRoot(locations)) return result;
-  const budget = { count: 0, deadline: Date.now() + SCAN_TIMEOUT_MS };
-  for (const name of await fs.promises.readdir(locations.root)) {
-    try {
-      const entry = await scanEntry(path.join(locations.root, name), cutoff, budget);
-      result.bytes += entry.bytes;
-      if (entry.safe && entry.old) {
-        result.cleanableBytes += entry.bytes;
-        result.entries.push({ name, ...entry });
+async function assertSystemRoot(rootPath) {
+  try {
+    const stat = await fs.promises.lstat(rootPath);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    return false;
+  }
+}
+
+async function scan(locations, roots, cutoff) {
+  const result = { bytes: 0, files: 0, cleanableBytes: 0, cleanableFiles: 0, incomplete: false, entries: [] };
+  for (const root of roots) {
+    let available = false;
+    if (root.kind === 'isolated') {
+      available = await assertRoot(locations);
+    } else {
+      const ready = await assertSystemRoot(root.path);
+      if (ready === null) continue;
+      if (!ready) { result.incomplete = true; continue; }
+      available = true;
+    }
+    if (!available) continue;
+    let names;
+    try { names = (await fs.promises.readdir(root.path)).sort(); }
+    catch (_) { result.incomplete = true; continue; }
+    names = names.filter((name) => !root.filter || root.filter.test(name));
+    for (let offset = 0; offset < names.length; offset += SCAN_CONCURRENCY) {
+      const batch = names.slice(offset, offset + SCAN_CONCURRENCY);
+      const entries = await Promise.all(batch.map(async (name) => {
+        try { return { name, entry: await scanEntry(path.join(root.path, name), cutoff) }; }
+        catch (_) { return { name, error: true }; }
+      }));
+      for (const item of entries) {
+        if (item.error) { result.incomplete = true; continue; }
+        const entry = item.entry;
+        result.bytes += entry.bytes;
+        result.files += entry.files;
+        if (entry.safe && entry.old) {
+          result.cleanableBytes += entry.bytes;
+          result.cleanableFiles += entry.files;
+          result.entries.push({ name: item.name, root: root.path, kind: root.kind, filter: root.filter, ...entry });
+        }
       }
-    } catch (_) { result.incomplete = true; }
-    if (budget.count > MAX_ENTRIES || Date.now() > budget.deadline) break;
+    }
   }
   return result;
 }
 
-async function inspectClientTemp(dataDir, profile, platform = process.platform) {
+function readClientTempSettings(dataDir, profile, platform = process.platform) {
   if (!supported(profile, platform)) return { supported: false };
   const locations = paths(dataDir, profile);
   const state = readState(locations.state);
-  const { entries, ...sizes } = await scan(locations, (state.pending ? state.requestedAt : Date.now()) - RETENTION_DAYS * 86400000);
+  return {
+    supported: true,
+    retentionDays: RETENTION_DAYS,
+    pending: state.pending === true,
+    lastResult: state.lastResult || null,
+  };
+}
+
+async function inspectClientTemp(dataDir, profile, platform = process.platform, options = {}) {
+  if (!supported(profile, platform)) return { supported: false };
+  const { locations, roots } = tempRoots(dataDir, profile, options);
+  const state = readState(locations.state);
+  const { entries, ...sizes } = await scan(locations, roots, (state.pending ? state.requestedAt : Date.now()) - RETENTION_DAYS * 86400000);
   // 列表只回字节数与修改时间，临时项目的名字与内容仍留在模块内。
   const cleanableItems = entries.slice(0, 100).map((entry) => ({ bytes: entry.bytes, modifiedAt: entry.modifiedAt || 0 }));
   return {
@@ -123,7 +224,7 @@ async function inspectClientTemp(dataDir, profile, platform = process.platform) 
 }
 
 function requestClientTempCleanup(dataDir, profile, pending, platform = process.platform) {
-  if (!supported(profile, platform) || typeof pending !== 'boolean') throw new Error('仅 Windows WorkBuddy 支持布尔值清理请求');
+  if (!supported(profile, platform) || typeof pending !== 'boolean') throw new Error('仅 Windows 支持布尔值清理请求');
   const locations = paths(dataDir, profile);
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const old = readState(locations.state);
@@ -131,9 +232,11 @@ function requestClientTempCleanup(dataDir, profile, pending, platform = process.
   return { supported: true, pending };
 }
 
-async function runPendingClientTempCleanup(dataDir, profile, { platform = process.platform, isStopped } = {}) {
+async function runPendingClientTempCleanup(dataDir, profile, { platform = process.platform, isStopped, deleteBudgetMs, clock, systemTempDir } = {}) {
   if (!supported(profile, platform)) return { skipped: 'unsupported' };
-  const locations = paths(dataDir, profile);
+  const { locations, roots } = tempRoots(dataDir, profile, { systemTempDir });
+  const now = typeof clock === 'function' ? clock : () => Date.now();
+  const budgetMs = Number.isFinite(deleteBudgetMs) && deleteBudgetMs >= 0 ? deleteBudgetMs : 30000;
   // Even a cancelled request must not allow another launcher past an active cleanup.
   checkCleanupLock(locations.lock);
   let state;
@@ -150,35 +253,60 @@ async function runPendingClientTempCleanup(dataDir, profile, { platform = proces
   const result = { removedBytes: 0, removedEntries: 0, skippedEntries: 0, incomplete: false };
   try {
     const cutoff = state.requestedAt - RETENTION_DAYS * 86400000;
-    const planned = await scan(locations, cutoff);
+    const planned = await scan(locations, roots, cutoff);
     result.incomplete = planned.incomplete;
+    // 大目录优先清理，让一次启动的预算尽量释放更多空间。
+    const ordered = planned.entries.slice().sort((a, b) =>
+      b.bytes - a.bytes || a.name.localeCompare(b.name) || a.root.localeCompare(b.root));
     let lastProcessCheck = 0;
-    const deadline = Date.now() + 30000;
-    for (const entry of planned.entries) {
-      if (Date.now() > deadline) { result.incomplete = true; break; }
+    const deadline = now() + budgetMs;
+    let processed = 0;
+    let failedEntries = 0;
+    for (const entry of ordered) {
+      if (now() > deadline) { result.incomplete = true; break; }
       const current = readState(locations.state);
       if (!current.pending || current.id !== state.id) return { ...result, skipped: 'cancelled' };
-      if (Date.now() - lastProcessCheck > 2000) {
+      if (now() - lastProcessCheck > 2000) {
         if (!await stopped()) return { ...result, skipped: 'client-running' };
-        lastProcessCheck = Date.now();
+        lastProcessCheck = now();
       }
+      processed++;
       try {
-        if (!await assertRoot(locations)) break;
-        const target = path.join(locations.root, entry.name);
-        const fresh = await scanEntry(target, cutoff, { count: 0, deadline: Date.now() + SCAN_TIMEOUT_MS });
+        const isolated = entry.kind === 'isolated';
+        if (isolated) {
+          if (!await assertRoot(locations)) { failedEntries++; continue; }
+        } else {
+          if (!entry.filter || !entry.filter.test(entry.name)) { result.skippedEntries++; continue; }
+          if (await assertSystemRoot(entry.root) !== true) { failedEntries++; continue; }
+        }
+        const target = path.join(entry.root, entry.name);
+        const fresh = await scanEntry(target, cutoff);
         if (!fresh.safe || !fresh.old || fresh.signature !== entry.signature) { result.skippedEntries++; continue; }
-        if (!await assertRoot(locations)) break;
+        if (isolated ? !await assertRoot(locations) : await assertSystemRoot(entry.root) !== true) { failedEntries++; continue; }
         await fs.promises.rm(target, { recursive: true, force: false, maxRetries: 0 });
         result.removedBytes += entry.bytes;
         result.removedEntries++;
-      } catch (_) { result.skippedEntries++; }
+      } catch (_) { result.skippedEntries++; failedEntries++; }
     }
+    const remaining = ordered.length - processed;
+    const pendingRemaining = remaining + failedEntries;
     const current = readState(locations.state);
-    if (current.id === state.id) saveState(locations.state, { pending: false, lastResult: { ...result, finishedAt: Date.now() } });
-    return result;
+    if (current.id === state.id) {
+      if (pendingRemaining > 0) {
+        // 未处理完或存在暂时删不掉的项：保持已安排状态，下次启动继续清理。
+        result.incomplete = true;
+        saveState(locations.state, {
+          pending: true, id: state.id, requestedAt: state.requestedAt,
+          lastResult: { ...result, remaining: pendingRemaining, finishedAt: 0 },
+        });
+      } else {
+        saveState(locations.state, { pending: false, lastResult: { ...result, remaining: 0, finishedAt: now() } });
+      }
+    }
+    return pendingRemaining > 0 ? { ...result, remaining: pendingRemaining } : result;
   } catch (_) {
     return { ...result, skipped: 'scan-failed' };
   } finally { fs.unlinkSync(locations.lock); }
 }
 
-module.exports = { inspectClientTemp, requestClientTempCleanup, runPendingClientTempCleanup };
+module.exports = { inspectClientTemp, readClientTempSettings, requestClientTempCleanup, runPendingClientTempCleanup, isClientTempSupported };

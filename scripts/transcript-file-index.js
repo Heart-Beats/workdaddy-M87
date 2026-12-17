@@ -20,6 +20,10 @@ function recoverableDirError(error) {
 // symlinks, concurrent deletion and size changes keep their existing semantics.
 async function buildTranscriptFileIndex(dataRoot, options = {}) {
   const empty = new Map();
+  const markPartial = (map) => {
+    try { Object.defineProperty(map, 'partial', { value: true, enumerable: false }); } catch (_) {}
+    return map;
+  };
   let hadError = false;
   const report = (message, error) => {
     hadError = true;
@@ -33,7 +37,7 @@ async function buildTranscriptFileIndex(dataRoot, options = {}) {
   try { root = await fs.promises.realpath(path.resolve(rawRoot)); }
   catch (error) {
     if (error && error.code === 'ENOENT') return empty;
-    if (recoverableDirError(error)) { report('解析会话数据根失败', error); return empty; }
+    if (recoverableDirError(error)) { report('解析会话数据根失败', error); return markPartial(empty); }
     throw error;
   }
   const projects = path.join(root, 'projects');
@@ -41,7 +45,7 @@ async function buildTranscriptFileIndex(dataRoot, options = {}) {
   try { projectsStat = await fs.promises.lstat(projects); }
   catch (error) {
     if (error && error.code === 'ENOENT') return empty;
-    if (recoverableDirError(error)) { report('读取会话项目根目录失败', error); return empty; }
+    if (recoverableDirError(error)) { report('读取会话项目根目录失败', error); return markPartial(empty); }
     throw error;
   }
   if (!projectsStat.isDirectory() || projectsStat.isSymbolicLink()) return empty;
@@ -50,7 +54,7 @@ async function buildTranscriptFileIndex(dataRoot, options = {}) {
   try { projectsEntries = await fs.promises.readdir(projects, { withFileTypes: true }); }
   catch (error) {
     if (error && error.code === 'ENOENT') return empty;
-    if (recoverableDirError(error)) { report('读取会话项目目录列表失败', error); return empty; }
+    if (recoverableDirError(error)) { report('读取会话项目目录列表失败', error); return markPartial(empty); }
     throw error;
   }
   // Directory mtime/size/ctime changes when a transcript is added, removed or
@@ -125,6 +129,9 @@ async function buildTranscriptFileIndex(dataRoot, options = {}) {
     }
   }
   Object.defineProperty(index, 'directories', { value: directoriesById, enumerable: false });
+  // 目录读取有可恢复错误时索引可能不完整：调用方不能把「索引里没有」
+  // 当成「会话没有转录文件」而清理真实会话。
+  Object.defineProperty(index, 'partial', { value: hadError, enumerable: false });
   if (!hadError) {
     indexCache.set(root, { key, index, at: Date.now() });
     while (indexCache.size > MAX_CACHED_ROOTS) indexCache.delete(indexCache.keys().next().value);

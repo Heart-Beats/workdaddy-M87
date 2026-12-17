@@ -269,12 +269,11 @@ test('切号后同时刷新 IDE 与面板页，并复核渲染账号', () => {
 
 test('CodeDaddy 宿主差异必须逐项登记能力矩阵', () => {
   // 未登记差异会被 inject.js 里的身份判断静默实现（死入口、少卡片），
-  // 因此这里把五个差异项的取值锁死，任何一侧调整都必须同时改矩阵与实现。
+  // 因此这里把四个差异项的取值锁死，任何一侧调整都必须同时改矩阵与实现。
   const expectations = {
     sessionFork: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
     sidebarGroups: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
     softwareRendering: { 'workbuddy-cn': false, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
-    clientTempCleanup: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
     glassRobot: { 'workbuddy-cn': true, 'workbuddy-ai': true, 'codebuddy-cn': false, 'codebuddy-intl': false },
   };
   for (const [key, values] of Object.entries(expectations)) {
@@ -292,6 +291,12 @@ test('CodeDaddy 宿主差异必须逐项登记能力矩阵', () => {
   }
   // 改名后不能再有旧键：留着会让人以为图标卡还受它控制。
   assert.equal(CAPABILITY_MATRIX.differences.avatarLibrary, undefined, 'avatarLibrary 已拆成 programIcon 与 glassRobot');
+  // 客户端临时文件四产品同源（Windows 生效），不能再登记成差异项。
+  assert.equal(CAPABILITY_MATRIX.differences.clientTempCleanup, undefined, '客户端临时文件四产品一致，不能登记成差异项');
+  assert.equal(CAPABILITY_MATRIX.shared.clientTempCleanup, true, '客户端临时文件能力必须登记在 shared');
+  for (const id of Object.keys(PROFILES)) {
+    assert.equal(PROFILES[id].capabilities.clientTempCleanup, true, `${id} 必须支持客户端临时文件清理`);
+  }
 
   // robotStyle 四产品同值，必须留在 shared，不能继续谎称是差异。
   assert.equal(CAPABILITY_MATRIX.differences.robotStyle, undefined, 'robotStyle 不能继续登记为差异项');
