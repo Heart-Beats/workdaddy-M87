@@ -278,8 +278,8 @@ test('会话一开就出卡：流式轮次有指标、标题叫本轮指标、�
     '流式中单独造一份 liveTurn，不进 records');
   assert.match(injectSource, /liveTurn: liveTurn,/, 'liveTurn 随状态一起返回');
   assert.match(injectSource, /var liveTurn = state\.liveTurn \|\| null;/, '流式轮次直接进卡片同步');
-  assert.match(injectSource, /liveTurn\.lastAssistantId \? byId\[liveTurn\.lastAssistantId\] : null/,
-    '流式消息有 id 时按 id 对齐，没有 id 时按位置对齐，所以回答一开始就有卡片');
+  assert.match(injectSource, /var liveGroup = byBase\[baseIdOf\(liveTurn\.lastAssistantId\)\][\s\S]{0,220}liveGroup\[liveGroup\.length - 1\]/,
+    '流式消息按同一请求回答链的最后一条节点对齐，没有 id 时再按位置对齐，所以回答一开始就有卡片');
   // 进行中直接看消息本身：不必等上一拍先把 live 识别出来，流式刚开始的那一秒就进签名。
   assert.match(injectSource, /var liveActive = !!\(conversationUsage\.state && conversationUsage\.state\.live\) \|\|[\s\S]{0,160}lastRole === 'user'[\s\S]{0,160}lastRole === 'assistant' && last\.complete !== true/,
     '末条是用户消息或回答还没终态时都算进行中');
@@ -695,7 +695,7 @@ test('消息卡整块只跟「会话指标」一个开关走，三块不再各�
     '本轮指标无条件渲染（整卡由会话指标开关控制）');
   assert.match(injectSource, /var models = usageMessageModels\(state\);\s*\n\s*if \(models\.length\) session\.appendChild\(usageMessageModelTable\(models\)\);/,
     '模型列表随会话指标一起出现');
-  assert.match(injectSource, /function setMessageUsageEnabled\(enabled\)[\s\S]{0,180}if \(!messageUsageEnabled\) removeUsageMessageCards\(\)/,
+  assert.match(injectSource, /function setMessageUsageEnabled\(enabled\)[\s\S]{0,220}if \(!messageUsageEnabled\) \{\s*removeUsageMessageCards\(\)/,
     '关掉会话指标时整张卡撤掉，不留只有标题的空壳');
 });
 
@@ -740,34 +740,93 @@ test('询问卡等待回答时，会话指标与图钉原地增删，不整卡�
   assert.doesNotMatch(extras, /replaceChild\(next, card\)/, '不整卡换节点');
 });
 
-test('部分消息 id 对不上时仍给每轮配对节点，宿主卡不被当孤儿删掉', () => {
+function cardSyncSandbox(state, agents) {
   const sync = injectSource.slice(
     injectSource.indexOf('function syncMessageUsageCards('),
     injectSource.indexOf('// 单条滑条骨架'),
   );
   const block = sync.slice(
-    sync.indexOf('var assignments = [];'),
-    sync.indexOf('// 流式轮次：'),
+    sync.indexOf('var liveTurn = state.liveTurn || null;'),
+    sync.indexOf('var lastAgent = null;'),
   );
-  assert.ok(block.includes('assignments.length < turns.length'),
-    'id 只命中一部分时也要补配剩余轮次');
-
-  const sandbox = { turns: [], agents: [], byId: {} };
+  assert.ok(block.includes('assignments.length < turns.length'), 'id 只命中一部分时也要补配剩余轮次');
+  const sandbox = {
+    state, turns: (state.turns || []).filter(Boolean), agents,
+    Math, Number, String, Object, Array,
+  };
   vm.createContext(sandbox);
   vm.runInContext(block, sandbox);
+  return sandbox;
+}
 
-  const a0 = { id: 'A0' };
-  const a1 = { id: 'A1' };
+test('部分消息 id 对不上时仍给每轮配对节点，宿主卡不被当孤儿删掉', () => {
+  const node = (id) => ({ id, getAttribute(name) { return name === 'data-message-id' ? id : null; } });
+  const a0 = node(null);
+  const a1 = node('m2');
   const t0 = { lastAssistantId: '' };
   const t1 = { lastAssistantId: 'm2' };
-  sandbox.turns = [t0, t1];
-  sandbox.agents = [a0, a1];
-  sandbox.byId = { m2: a1 };
-  vm.runInContext(block, sandbox);
+  const sandbox = cardSyncSandbox({ liveTurn: null, turns: [t0, t1] }, [a0, a1]);
   assert.equal(sandbox.assignments.length, 2, '两轮都配到节点，旧卡不会消失');
   const pair = sandbox.assignments.find((entry) => entry.turn === t0);
   assert.equal(pair && pair.agent, a0, '没 id 的旧轮次配到剩余节点');
   assert.equal(sandbox.assignedAgents.length, 2, '占用列表与配对同步');
+});
+
+// 复制 CodeDaddy 实机结构：一个请求在上下文压缩后投影成 base 与多段 ::ccmp_ 续写节点。
+function codeDaddyCardAgents() {
+  const node = (id) => ({ id, getAttribute(name) { return name === 'data-discussion-message-id' ? id : null; } });
+  const ids = [
+    'acp-asst-t3',
+    'acp-asst-t4', 'acp-asst-t4::ccmp_740', 'acp-asst-t4::ccmp_5e03', 'acp-asst-t4::ccmp_5e54',
+    'acp-asst-t5', 'acp-asst-t5::ccmp_423',
+    'acp-asst-t6', 'acp-asst-t6::ccmp_5c92',
+  ];
+  return { ids, agents: ids.map(node) };
+}
+
+test('CodeDaddy 压缩续写只给每轮最终节点挂卡，流式续写不重复挂在压缩前的旧节点上', () => {
+  const turns = [
+    { index: 1, lastAssistantId: 'acp-asst-t0', completed: true },
+    { index: 2, lastAssistantId: 'acp-asst-t1', completed: true },
+    { index: 3, lastAssistantId: 'acp-asst-t3', completed: true },
+    { index: 4, lastAssistantId: 'acp-asst-t4::ccmp_5e54', completed: true },
+    { index: 5, lastAssistantId: 'acp-asst-t5::ccmp_423', completed: true },
+    { index: 6, lastAssistantId: 'acp-asst-t6', completed: true },
+  ];
+  const { agents } = codeDaddyCardAgents();
+  const liveTurn = { index: 6, lastAssistantId: 'acp-asst-t6::ccmp_5c92', streaming: true, calls: 1, tokens: 100 };
+  const sandbox = cardSyncSandbox({ turns, liveTurn }, agents);
+  const byAgent = {};
+  for (const entry of sandbox.assignments) {
+    const id = entry.agent.getAttribute('data-discussion-message-id');
+    byAgent[id] = entry.turn;
+  }
+  assert.deepEqual(Object.keys(byAgent).sort(), [
+    'acp-asst-t3',
+    'acp-asst-t4::ccmp_5e54',
+    'acp-asst-t5::ccmp_423',
+    'acp-asst-t6::ccmp_5c92',
+  ], '旧轮次不补配到其它轮次的压缩链节点，base 与中间续写都不挂卡');
+  assert.equal(byAgent['acp-asst-t3'].lastAssistantId, 'acp-asst-t3');
+  assert.equal(byAgent['acp-asst-t4::ccmp_5e54'].lastAssistantId, 'acp-asst-t4::ccmp_5e54');
+  assert.equal(byAgent['acp-asst-t5::ccmp_423'].lastAssistantId, 'acp-asst-t5::ccmp_423');
+  assert.equal(byAgent['acp-asst-t6::ccmp_5c92'], liveTurn, '流式续写接管同一轮的卡片');
+  assert.equal(sandbox.turns.some((turn) => turn.index === 6), false, '同轮已完成快照不再单独出卡');
+});
+
+test('CodeDaddy 压缩后流式续写节点还没渲染时，卡片暂挂 base 且只保留一张', () => {
+  const turns = [
+    { index: 4, lastAssistantId: 'acp-asst-t4::ccmp_5e54', completed: true },
+    { index: 6, lastAssistantId: 'acp-asst-t6', completed: true },
+  ];
+  const ids = ['acp-asst-t4', 'acp-asst-t4::ccmp_5e54', 'acp-asst-t6'];
+  const agents = ids.map((id) => ({ id, getAttribute(name) { return name === 'data-discussion-message-id' ? id : null; } }));
+  const liveTurn = { index: 6, lastAssistantId: 'acp-asst-t6', streaming: true, calls: 1, tokens: 50 };
+  const sandbox = cardSyncSandbox({ turns, liveTurn }, agents);
+  const hosted = Array.from(sandbox.assignments, (entry) =>
+    entry.agent.getAttribute('data-discussion-message-id'));
+  assert.deepEqual(hosted, ['acp-asst-t4::ccmp_5e54', 'acp-asst-t6'], '同一轮只挂一张卡，不叠加 base 与续写两张');
+  assert.equal(sandbox.assignments[1].turn, liveTurn);
 });
 
 test('会话指标主机带粘性，询问期间不跟着候选身份来回搬', () => {
@@ -840,4 +899,62 @@ test('固定的样式画在「图标 + 计时」整块上，不是只框住机�
     'inject.js 里那条写死颜色的图标级钉住规则已删除');
   assert.match(injectSource, /conversationUsage\.launcherUnit\.classList\.toggle\('is-pinned', !!conversationUsage\.pinned\);/,
     '重绘时整块容器也要跟着切钉住态');
+});
+
+test('关掉 daddy小窗 不会顺带关掉会话指标，两者各走各的开关', () => {
+  const start = injectSource.indexOf('function renderConversationUsage(state) {');
+  const end = injectSource.indexOf('// 本轮生成速度：', start);
+  assert.ok(start > 0 && end > start, 'renderConversationUsage 必须可独立切片');
+  const counts = { startTicker: 0, stopTicker: 0, removeCards: 0 };
+  const makeBox = (hidden) => ({ hidden: !!hidden, classList: { toggle() {}, remove() {}, add() {} } });
+  const sandbox = {
+    conversationUsage: {
+      state: null,
+      metrics: null,
+      metricsState: null,
+      pinned: false,
+      popover: makeBox(false),
+      launcher: makeBox(true),
+      launcherUnit: makeBox(true),
+    },
+    conversationUsageEnabled: false,
+    messageUsageEnabled: true,
+    buildUsageMetrics: () => ({ live: true, official: null }),
+    usageOfficialContextCached: () => null,
+    applyUsageSliderStyle() {},
+    ensureUsageLauncher: () => false,
+    setUsageDetailOpen() {},
+    stopUsageTicker() { counts.stopTicker++; },
+    startUsageTicker() { counts.startTicker++; },
+    removeUsageMessageCards() { counts.removeCards++; },
+    usageModelPrefAlign() {},
+    renderUsageOverlaySections() {},
+    ensureUsageLauncherLiveState() {},
+    applyI18n() {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(injectSource.slice(start, end), sandbox);
+  const state = { turns: [], liveTurn: { streaming: true } };
+  sandbox.__state = state;
+  vm.runInContext('renderConversationUsage(__state)', sandbox);
+  assert.equal(counts.removeCards, 0, '小窗关掉时不能清空消息卡');
+  assert.equal(counts.stopTicker, 0, '会话指标还开着时不能停秒表');
+  assert.equal(counts.startTicker, 1, '流式消息卡仍要由秒表推进耗时');
+  assert.equal(sandbox.conversationUsage.launcher.hidden, true, '小窗入口按要求收起');
+  assert.equal(sandbox.conversationUsage.state, state, '状态仍交给消息卡使用');
+
+  sandbox.messageUsageEnabled = false;
+  counts.startTicker = 0;
+  vm.runInContext('renderConversationUsage(__state)', sandbox);
+  assert.equal(counts.stopTicker, 1, '两个开关都关才停秒表');
+
+  const sync = injectSource.slice(
+    injectSource.indexOf('function syncConversationUsage(force) {'),
+    injectSource.indexOf('function setConversationUsageEnabled(enabled) {'),
+  );
+  const stopAt = sync.indexOf('if (!conversationUsageEnabled && !messageUsageEnabled) {');
+  assert.ok(stopAt > 0, '同步只在小窗与会话指标都关闭时才早退');
+  assert.ok(sync.indexOf('syncMessageUsageCards(conversationUsage.state);') > stopAt,
+    '任一个开关开着都要继续补消息卡');
+  assert.doesNotMatch(sync.slice(0, stopAt), /removeUsageMessageCards\(\);/, '停链路之前不能清理消息卡');
 });

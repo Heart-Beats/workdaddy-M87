@@ -97,7 +97,8 @@ const {
 } = require('./wallpaper-video');
 const { readClientLaunchSettings, setClientLaunchSettings, getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
-const { inspectClientTemp, requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
+const { requestClientTempCleanup, runPendingClientTempCleanup } = require('./client-temp.js');
+const { createStorageUsageService } = require('./storage-usage.js');
 const PROBE_CLIENT_RUNNING = process.argv.includes('--probe-client-running');
 const daemonExitIntent = require('./daemon-exit.js');
 const {
@@ -348,6 +349,9 @@ const { createAutomationDiscovery } = require('./automation-discovery.js');
 const { createAutomationLikesClient } = require('./automation-likes.js');
 const { createOfficialAutomationSync } = require('./official-automation-sync.js');
 const automationSessionRetention = require('./automation-session-retention.js');
+const automationFailure = require('./automation-failure.js');
+const { buildTranscriptFileIndex } = require('./transcript-file-index.js');
+const readline = require('node:readline');
 
 const { createAutomationNotifier } = require('./toast-options.js');
 const { runCompletionReport, probeAccountCompletion } = require('./completion-report.js');
@@ -396,6 +400,12 @@ if (DETECTED_WORKBUDDY_ROOT && DETECTED_WORKBUDDY_ROOT !== PROFILE.dataRoot) {
   pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置 已切换: ' + PROFILE.sessionDb + ' 原配置: ' + path.join(configuredRoot, 'workbuddy.db');
 }
 const DATA_DIR = defaultDataDir();
+const storageUsage = createStorageUsageService({
+  dataDir: DATA_DIR,
+  profile: PROFILE,
+  platform: process.platform,
+  sharedDataDir: () => sharedDataDir(),
+});
 // 自定义头像 → 程序图标：产物落 DATA_DIR/avatar-icon，只改 ico/icns、快捷方式与 .desktop
 const AVATAR_ICON = createAvatarIcon({
   dataDir: DATA_DIR,
@@ -2738,6 +2748,9 @@ async function applyUpdateWindowsInternal() {
     scriptPath,
     '-SrcPackage', packagePath,
     '-AppDir', WORKDADDY_DIR_WIN,
+    // 显式传数据目录：脚本按 profile 自行推算的目录一旦与 daemon（自定义
+    // WBSWITCH_DATA_DIR / 便携实例）不一致，就读不到 .api-token，verify 拿不到 pid。
+    '-DataDir', DATA_DIR,
     '-Port', String(ACTUAL_PORT),
     '-Profile', PROFILE.id,
     '-AttemptId', attempt.id,
@@ -6866,7 +6879,7 @@ async function automationHttpRequest(request, account) {
     return { ok: response.ok, status: response.status, headers: { 'content-type': response.headers.get('content-type') || '' }, text, json: jsonBody };
   } catch (e) { if (request.isCancelled && request.isCancelled()) throw new Error('任务已停止'); if (e && e.name === 'AbortError') throw new Error('HTTP 请求超时'); throw new Error(e && e.message === 'HTTP 响应超过 1 MiB' ? e.message : 'HTTP 请求失败'); } finally { clearTimeout(timer); clearInterval(cancelTimer); }
 }
-function automationPublicRun(run) { return { id: run.id, taskId: run.taskId, status: run.status, phase: run.phase || 'executing', sync: run.sync || null, stopRequested: !!run.stopRequested, startedAt: run.startedAt, finishedAt: run.finishedAt || 0, error: run.error || '', logs: run.logs, result: run.result || null }; }
+function automationPublicRun(run) { return { id: run.id, taskId: run.taskId, status: run.status, phase: run.phase || 'executing', sync: run.sync || null, stopRequested: !!run.stopRequested, startedAt: run.startedAt, finishedAt: run.finishedAt || 0, error: run.error || '', failureStage: run.failureStage || '', failureReason: run.failureReason || '', logs: run.logs, result: run.result || null }; }
 
 // 自动化运行前收拢 WorkDaddy 面板「窗口」，避免其 contenteditable/悬浮层与 WorkBuddy 原生
 // composer 抢焦点或遮挡，导致任务把提示词键入到 WorkDaddy 面板输入框 / 点不到官方发送按钮
@@ -7225,6 +7238,11 @@ async function softDeleteAutomationSessions(ids, reason) {
   // 以真实影响行数为准：查询到 UPDATE 之间可能有别的清理路径先删掉了同一行。
   const changed = updateResult && updateResult.changes != null ? Number(updateResult.changes) : targetIds.length;
   const deleted = Number.isFinite(changed) ? changed : targetIds.length;
+  try {
+    if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(targetIds);
+  } catch (error) {
+    log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
+  }
   log('[automation-retention] 已清理 ' + deleted + ' 个会话 ' + reason);
   return { deleted, ids: targetIds, missing };
 }
@@ -7435,25 +7453,105 @@ async function purgeSoftDeletedSessions(ids, reason) {
   return { purged, filesRemoved, skipped: skippedIds.length, failed: failedIds.length };
 }
 
-// 空壳会话：没有标题、正文明确 0 字节。用于面板上的「清理空壳会话」。
+// 空壳会话：没有标题、去掉 session-meta 行后没有任何实际对话消息（或无转录文件）。
+// 只对 SQL 筛出的候选逐个读取转录，读到第一行实际消息立即停止；读不出来按非空壳保留。
+async function transcriptFileState(file) {
+  try {
+    const info = await fs.promises.lstat(file);
+    if (info.isSymbolicLink() || !info.isFile()) return 'unreadable';
+  } catch (error) {
+    return error && error.code === 'ENOENT' ? 'missing' : 'unreadable';
+  }
+  let stream;
+  let reader;
+  try {
+    stream = fs.createReadStream(file, { encoding: 'utf8' });
+    reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    for await (const line of reader) {
+      if (!line.trim()) continue;
+      let parsed = null;
+      try { parsed = JSON.parse(line); } catch (_) { parsed = null; }
+      if (parsed && typeof parsed === 'object' && parsed.type === 'session-meta') continue;
+      return 'content';
+    }
+    return 'empty';
+  } catch (_) {
+    return 'unreadable';
+  } finally {
+    try { if (reader) reader.close(); } catch (_) {}
+    try { if (stream) stream.destroy(); } catch (_) {}
+  }
+}
+
+async function sessionTranscriptState(id, transcriptIndex) {
+  const files = transcriptIndex && typeof transcriptIndex.get === 'function'
+    ? (transcriptIndex.get(id) || []).slice()
+    : [];
+  if (codeBuddyFiles && !files.length) {
+    let located;
+    try { located = codeBuddyFiles.locateSessionRecordFiles(id); }
+    catch (error) {
+      if (error && error.code === 'ENOENT') return 'empty';
+      return 'unreadable';
+    }
+    const locatedFiles = located && Array.isArray(located.files) ? located.files : [];
+    const legacyMessages = locatedFiles.filter(item => item && item.role === 'legacy-message');
+    const locatedTranscripts = (located && Array.isArray(located.transcripts) ? located.transcripts : [])
+      .map(item => item && item.source).filter(Boolean);
+    files.push(...locatedTranscripts);
+    if (!files.length) {
+      // 旧版 CodeDaddy 的 index.json 只是消息索引，实际消息在 messages/*.json。
+      if (legacyMessages.length) {
+        files.push(...legacyMessages.map(item => item && item.source).filter(Boolean));
+      } else {
+        // 会话未登记到旧版工作区时无法确认旧树里有没有正文，按读不出处理。
+        if (located && located.registered === false) return 'unreadable';
+        const legacyIndex = locatedFiles.find(item => item && item.role === 'legacy-index');
+        if (legacyIndex && legacyIndex.source) {
+          let raw;
+          try { raw = await fs.promises.readFile(legacyIndex.source, 'utf8'); }
+          catch (_) { return 'unreadable'; }
+          let parsed = null;
+          try { parsed = JSON.parse(raw); } catch (_) { return 'unreadable'; }
+          if (!parsed || typeof parsed !== 'object') return 'unreadable';
+          // 索引里列了消息但消息文件都不在，无法确认是否空壳，宁可留着。
+          if (Array.isArray(parsed.messages) && parsed.messages.length) return 'unreadable';
+        }
+        return 'empty';
+      }
+    }
+  }
+  if (!files.length) return 'empty';
+  for (const file of files) {
+    const state = await transcriptFileState(file);
+    if (state === 'unreadable') return 'unreadable';
+    if (state === 'content') return 'content';
+  }
+  return 'empty';
+}
+
 async function findShellSessionIds(rows) {
   if (!rows.length) return [];
-  const ids = rows.map(row => String(row.id || '')).filter(Boolean);
-  let sizes = null;
+  let transcriptIndex;
   try {
-    sizes = codeBuddyFiles
-      ? await codeBuddyFiles.sessionSizes(ids)
-      : await readSessionSizesCached(ids);
+    transcriptIndex = await buildTranscriptFileIndex(PROFILE.dataRoot);
   } catch (error) {
-    log('[sessions-cleanup-empty] 读取会话体积失败: ' + error.message);
+    log('[sessions-cleanup-empty] 读取会话转录索引失败: ' + error.message);
     return [];
   }
+  const partial = !!(transcriptIndex && transcriptIndex.partial === true);
   const now = Date.now();
-  return rows.filter((row) => {
+  const shells = [];
+  for (const row of rows) {
     const id = String(row.id || '');
-    const bytes = sizes && typeof sizes.get === 'function' ? sizes.get(id) : null;
-    return automationSessionRetention.isEmptyShellSession(row, bytes, now);
-  }).map(row => String(row.id));
+    if (!id) continue;
+    let state;
+    try { state = await sessionTranscriptState(id, transcriptIndex); }
+    catch (_) { state = 'unreadable'; }
+    if (state === 'empty' && partial && !(transcriptIndex && transcriptIndex.has(id))) state = 'unreadable';
+    if (automationSessionRetention.isEmptyShellSession(row, state, now)) shells.push(id);
+  }
+  return shells;
 }
 
 function startAutomationRun(task, event = null) {
@@ -7465,7 +7563,7 @@ function startAutomationRun(task, event = null) {
     }
   }
   const id = 'run_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex');
-  const run = { id, taskId: task.id, status: 'running', startedAt: Date.now(), finishedAt: 0, error: '', logs: [], result: null, navigationSerial: event && event.navigationSerial, pageSessionId: event && event.pageSessionId };
+  const run = { id, taskId: task.id, status: 'running', startedAt: Date.now(), finishedAt: 0, error: '', failureStage: '', failureReason: '', logs: [], result: null, navigationSerial: event && event.navigationSerial, pageSessionId: event && event.pageSessionId };
   const isCancelled = () => run.stopRequested === true || run.status === 'cancelled' || run.superseded === true ||
     (task.trigger.restartOnNavigation && event && (event.navigationSerial !== mainFrameNavigationSerial || event.pageSessionId !== cdpPageSessionId));
   log('[automation-focus-diagnostics] automation:start ' + JSON.stringify({ runId: id, taskId: task.id, source: event && event.source || '', account: event && event.account || null, cdpTargetUrl: cdp.targetUrl, cdpTargetTitle: cdp.targetTitle }));
@@ -7491,7 +7589,7 @@ function startAutomationRun(task, event = null) {
       return result;
     });
     return undefined;
-  });
+  }).catch((error) => { throw automationFailure.tagFailureStage(error, 'prepare_session'); });
   const scopedState = createTaskState(task.id, readAutomationState, writeAutomationState);
   const runScopedState = scopedState.get, setRunState = scopedState.set;
   const withInput = async (fn, restoring = false) => {
@@ -7685,6 +7783,7 @@ function startAutomationRun(task, event = null) {
                 runId: id,
                 sessionId: snapshot.conversationId,
                 accountUid,
+                status: 'running',
                 at: Date.now(),
               });
               if (tracked && tracked.ok === false) appendRunLog('session:tracked-skipped');
@@ -7786,14 +7885,35 @@ function startAutomationRun(task, event = null) {
   run.completion = panelPrepare
     .then(() => executeTask(task, { ...runDeps, profileId: PROFILE.id }))
     .then(async (result) => { if (isCancelled()) throw new Error('任务已停止'); if (run.wasPanelOpen) await automationPanelSetOpen(true); if (run.status === 'running') { run.status = 'success'; run.result = result; run.finishedAt = Date.now(); } log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
-    .catch(async (error) => { if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true); run.status = isCancelled() ? 'cancelled' : 'failed'; run.error = run.superseded ? '页面已切换 重新检测新页面' : String(error && error.message || error); run.finishedAt = Date.now(); appendRunLog(run.error); log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error })); })
+    .catch(async (error) => {
+      if (run.wasPanelOpen && !run.superseded && (!task.trigger.restartOnNavigation || !event || event.navigationSerial === mainFrameNavigationSerial && event.pageSessionId === cdpPageSessionId)) await automationPanelSetOpen(true);
+      run.status = isCancelled() ? 'cancelled' : 'failed';
+      run.error = run.superseded ? '页面已切换 重新检测新页面' : String(error && error.message || error);
+      if (run.status === 'failed') {
+        const reasonSource = run.superseded ? automationFailure.tagFailureStage(new Error(run.error), 'execute_task') : error;
+        run.failureStage = automationFailure.failureStageOf(reasonSource, 'execute_task');
+        run.failureReason = automationFailure.readableFailureReason(reasonSource, { stage: run.failureStage });
+      } else {
+        run.failureStage = '';
+        run.failureReason = '';
+      }
+      run.finishedAt = Date.now();
+      appendRunLog(run.error);
+      log('[automation-focus-diagnostics] automation:finish ' + JSON.stringify({ runId: id, status: run.status, error: run.error, stage: run.failureStage }));
+    })
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
       // earlier account snapshot cannot leave the open panel with stale badges.
       if (task.id === 'daily-account-checkin') notifyAccountsUpdated();
       // 运行结束时才收敛：任务刚创建会话时还要用 session.wait 等回复，边跑边删
-      // 会把正在用的会话删掉。档位为 0 时这就是「跑完即清」。
+      // 会把正在用的会话删掉。先把本次结果回写到保留记录（失败/停止的会话受保护），
+      // 再按档位清理；档位为 0 时只清成功且非最近一次的旧会话。
       try {
+        try {
+          automationSessionRetention.markRunResult(DATA_DIR, { taskId: task.id, runId: id, status: run.status });
+        } catch (error) {
+          log('[automation-retention] 更新运行结果失败: ' + error.message);
+        }
         const retention = await pruneAutomationSessionsForTask(task.id, '任务结束');
         if (retention.deleted) {
           appendRunLog('session:retention-pruned:' + retention.deleted);
@@ -11089,6 +11209,16 @@ async function reconcileOfficialSessionDeletions() {
       deletionCursor = nextCursor;
       if (pageRows.length < DELETION_PAGE_SIZE) break;
     }
+    if (deletedRows.length) {
+      // 官方侧只写 deleted_at 的会话同样视为已删除：按会话 id 全局清掉对应灵感。
+      try {
+        if (typeof deleteInspirationsForConversations === 'function') {
+          deleteInspirationsForConversations(deletedRows.map((row) => String(row && row.id || '')));
+        }
+      } catch (error) {
+        log('[inspiration] 官方删除清理灵感失败: ' + String(error && error.message || error));
+      }
+    }
     const cascadeIds = new Set();
     const cascadeLineages = new Set();   // 仍需写「已删除」排除的 lineage
     const cleanupIds = new Set();        // 需要清掉残留活副本的全部成员（含已登记的）
@@ -12454,6 +12584,11 @@ async function enableSharedSessionPool(options = {}) {
             }
           }
           await sqliteRun('DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(chunk) + ');', chunk);
+        }
+        try {
+          if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(removeIds);
+        } catch (error) {
+          log('[inspiration] 清理共享池去重会话灵感失败: ' + String(error && error.message || error));
         }
         advanceJournal(DATA_DIR, 'DB_COMMITTED');
         let deleteFailure = null;
@@ -15149,6 +15284,111 @@ function deleteStashRecord(key) {
   return deleted;
 }
 
+/* ================= 灵感暂存（inspiration）=================
+ * 与旧 stash 完全隔离：独立索引、独立 key 前缀；uid 不入键 → 按会话隔离、跨账号可见。
+ * 每会话最多 5 条；每条含原文 original 与增强文 enhanced 两态，display 指向当前展示态。
+ * 旧 stash 的队列镜像、自动化草稿继续走原路径，互不干扰。
+ */
+function inspirationIndexPath() {
+  return path.join(DATA_DIR, 'inspiration-index.json');
+}
+const MAX_INSPIRATIONS_PER_CONV = 5;
+
+function readInspirations() {
+  try {
+    const arr = JSON.parse(fs.readFileSync(inspirationIndexPath(), 'utf8'));
+    return Array.isArray(arr) ? arr : [];
+  } catch (_) {
+    return [];
+  }
+}
+function writeInspirations(list) {
+  const file = inspirationIndexPath();
+  const payload = JSON.stringify(list, null, 2);
+  if (typeof replaceFileWithRetry === 'function') {
+    replaceFileWithRetry(file, payload);
+    return;
+  }
+  const tmp = file + '.tmp';
+  fs.writeFileSync(tmp, payload);
+  fs.renameSync(tmp, file);
+}
+function normalizeInspirationContent(incoming) {
+  const c = incoming && typeof incoming === 'object' ? incoming : {};
+  const items = Array.isArray(c.items) ? c.items.filter((it) => it && typeof it === 'object') : [];
+  const text = c.text == null ? '' : String(c.text);
+  const orderedBlocks = Array.isArray(c.orderedBlocks) ? c.orderedBlocks : [];
+  return {
+    text,
+    textLen: text.replace(/[\uFEFF\u200B]/g, '').trim().length,
+    items,
+    orderedBlocks,
+    capturedAt: c.capturedAt || new Date().toISOString(),
+  };
+}
+function inspirationSummary(content) {
+  return {
+    textLen: content.textLen,
+    itemCount: content.items.length,
+    itemTypes: Array.from(new Set(content.items.map((it) => it && it.type))),
+  };
+}
+function validateInspirationKey(key) {
+  const raw = typeof key === 'string' ? key.trim() : '';
+  if (!raw || raw.length > 220 || !/^[A-Za-z0-9_-]+$/.test(raw)) {
+    const error = new Error('非法灵感 key');
+    error.code = 'INVALID_INSPIRATION_KEY';
+    error.status = 400;
+    throw error;
+  }
+  return raw;
+}
+function listInspirationRecords(conversationId) {
+  return readInspirations()
+    .filter((r) => r && conversationId != null && String(r.conversationId || '') === String(conversationId))
+    .sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+}
+/** 会话删除时按 conversationId 全局清理灵感：不分账号/同步来源，只要会话一致就一起删。 */
+function deleteInspirationsForConversations(conversationIds) {
+  const wanted = new Set((Array.isArray(conversationIds) ? conversationIds : [conversationIds])
+    .map((id) => String(id == null ? '' : id).trim())
+    .filter(Boolean));
+  if (!wanted.size) return 0;
+  const list = readInspirations();
+  if (!list.length) return 0;
+  const next = list.filter((r) => !(r && wanted.has(String(r.conversationId || '').trim())));
+  const removed = list.length - next.length;
+  if (!removed) return 0;
+  writeInspirations(next);
+  const sample = Array.from(wanted).slice(0, 5)
+    .map((id) => String(id).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32)).join(',');
+  log(`[inspiration] 会话删除清理 ${removed} 条灵感 (conversations=${sample})`);
+  return removed;
+}
+function readInspirationRecord(key) {
+  const valid = validateInspirationKey(key);
+  const rec = readInspirations().find((r) => r && r.key === valid);
+  if (!rec) {
+    const error = new Error('灵感记录不存在');
+    error.code = 'INSPIRATION_NOT_FOUND';
+    error.status = 404;
+    throw error;
+  }
+  return rec;
+}
+function persistInspirationRecord(record) {
+  const list = readInspirations();
+  const at = list.findIndex((r) => r && r.key === record.key);
+  if (at >= 0) list[at] = record;
+  else list.push(record);
+  writeInspirations(list);
+}
+function displayInspirationContent(record) {
+  if (!record) return null;
+  if (record.display === 'enhanced' && record.enhanced) return record.enhanced;
+  return record.original || null;
+}
+
 /**
  * 检测 WorkBuddy 当前是否在回复中（AI 生成消息）。
  * 回复中输入框状态异常，回填图片/文字容易失败，且此时发送会进入 WorkBuddy 的消息队列等回复完成后自动发送——
@@ -16823,11 +17063,18 @@ async function sendStashToComposer(record) {
     String(error && error.message || error),
   );
   log('[quick-phrase-diagnostics] composer:start ' + JSON.stringify({ targetUrl: cdp.targetUrl, itemCount: record && record.content && Array.isArray(record.content.items) ? record.content.items.length : 0 }));
-  // 等待 AI 空闲：若正在回复，最多等 60 秒；期间前端会提示"等待空闲"
-  const idle = await waitAiIdle(60000, record.isCancelled ? 100 : 500, record.isCancelled);
+  // 等待 AI 空闲：若正在回复，最多等 60 秒；期间前端会提示"等待空闲"。
+  // 仅填入输入框（noSend / skipIdle）是无副作用的准备草稿动作，不点击发送，绝不能被
+  // 「回复中」或误判的「停止」按钮状态阻塞（旧实现实测要空等 60 秒才失败）；只有真正
+  // 点击发送的路径才等待空闲。
+  const skipIdle = !!(record.noSend || record.skipIdle);
+  let idle = true;
+  if (!skipIdle) {
+    idle = await waitAiIdle(60000, record.isCancelled ? 100 : 500, record.isCancelled);
+    if (!idle) throw new Error('对话持续回复中 等待 60 秒仍未空闲 已取消发送 请稍后再试');
+  }
   if (record.guard) await record.guard();
   const guardedSend = async (method, params) => { if (record.guard) await record.guard(); return cdpSend(method, params); };
-  if (!idle) throw new Error('对话持续回复中 等待 60 秒仍未空闲 已取消发送 请稍后再试');
   const content = record.content || {};
   const allItems = (content.items || []).filter((it) => it && typeof it === 'object');
   const imageItems = allItems.filter((it) => it.type === 'image' && (it.imageBase64 || (typeof it.data === 'string' && it.data)));
@@ -16849,7 +17096,7 @@ async function sendStashToComposer(record) {
   }
   // 规整：折叠连续空行（保留至多 2 行）、去掉零宽字符与首尾空白
   text = text.replace(/\n{3,}/g, '\n\n').replace(/[\uFEFF\u200B]+/g, '').replace(/\s+$/g, '').trimStart();
-  if (!text && !allItems.length) throw new Error('暂存内容为空');
+  if (!text && !allItems.length && !record.allowEmpty) throw new Error('暂存内容为空');
 
   const focusExpr = `(function(){
     try {
@@ -16893,7 +17140,13 @@ async function sendStashToComposer(record) {
         var sel = window.getSelection();
         if (sel && sel.selectAllChildren) { sel.selectAllChildren(ed); sel.collapseToEnd(); }
       } catch (_) {}
-      return { ok: true };
+      // 同一次 CDP 调用顺带判断是否已有内容：省掉一次独立 Runtime.evaluate 往返，
+      // 空输入框直接进入键入阶段，填入体感更快。
+      var clone = ed.cloneNode(true);
+      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
+      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
+      var hasContent = String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0 || !!ed.querySelector('[data-contentblock]');
+      return { ok: true, hasContent: hasContent };
     } catch (e) { return { ok: false, error: String(e) }; }
   })()`;
   const fr = await guardedSend('Runtime.evaluate', { expression: focusExpr, returnByValue: true });
@@ -16904,6 +17157,7 @@ async function sendStashToComposer(record) {
   // 关键：不能用 document.execCommand('delete') —— execCommand 绕过 Slate 的 model 同步，
   // 会破坏编辑器内部 selection 状态，导致之后「退格/全选失效、只能追加文字」。
   // 使用 CDP 编辑命令全选 + 真实 Backspace 删除，让 Slate 感知 selection / beforeinput。
+  // 清空后轮询复用的只读探测表达式（只读，不修改输入框内容）。
   const clearExpr = `(function(){
     try {
       var mic = document.querySelector('.voice-mic-wrap');
@@ -16921,7 +17175,6 @@ async function sendStashToComposer(record) {
         ed = best;
       }
       if (!ed) return { ok: false, error: 'no editor' };
-      ed.focus();
       // Slate renders its placeholder inside the editor. It is not a draft;
       // inspect a detached clone so the live editor and its selection stay intact.
       var clone = ed.cloneNode(true);
@@ -16930,10 +17183,7 @@ async function sendStashToComposer(record) {
       return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
     } catch (e) { return { ok: false, error: String(e) }; }
   })()`;
-  const clr = await guardedSend('Runtime.evaluate', { expression: clearExpr, returnByValue: true });
-  const clrV = clr.result && clr.result.value;
-  if (!clrV || !clrV.ok) throw new Error((clrV && clrV.error) || '无法聚焦输入框');
-  if (record.requireEmpty && clrV.hasContent) throw new Error('会话输入框非空 未覆盖草稿 未发送');
+  if (record.requireEmpty && fv.hasContent) throw new Error('会话输入框非空 未覆盖草稿 未发送');
   // CodeBuddy's Slate editor must be changed through its imperative ref. CDP
   // Input events can update the rendered DOM while leaving the Slate model
   // empty, which greys out Send and makes Backspace appear ineffective.
@@ -16965,15 +17215,22 @@ async function sendStashToComposer(record) {
     if (!nv || !nv.ok) throw new Error((nv && nv.error) || 'CodeBuddy 输入框同步失败');
     nativeTextInserted = true;
   }
-  if (!nativeTextInserted && clrV.hasContent) {
+  if (!nativeTextInserted && fv.hasContent) {
     // 直接执行 renderer 编辑命令，不经过 macOS 原生菜单快捷键。
     // 旧 Cmd+A 把 Windows 的 65 当作 macOS 原生键码，会误弹“关于 WorkBuddy”并阻塞 CDP。
     await guardedSend('Input.dispatchKeyEvent', { type: 'rawKeyDown', commands: ['selectAll'] });
     await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp' });
-    await new Promise((r) => setTimeout(r, 120));
+    // 等一帧让 Slate 处理全选（旧实现固定 120ms），退格后轮询确认清空（旧实现固定 300ms）：
+    // 填入延迟主要来自这两段固定等待，改为按实际清空结果自适应，通常 30ms 内完成。
+    await new Promise((r) => setTimeout(r, 16));
     await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
     await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8 });
-    await new Promise((r) => setTimeout(r, 300));
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+      const er = await guardedSend('Runtime.evaluate', { expression: clearExpr, returnByValue: true });
+      const evv = er.result && er.result.value;
+      if (!evv || evv.ok === false || !evv.hasContent) break;
+    }
   }
 
   // 真实键入文本：逐行 insertText，行间 Shift+Enter 换行（trusted 键盘事件，Slate 生成段落；
@@ -17087,6 +17344,14 @@ async function sendStashToComposer(record) {
   }
   if (blockText) text = text ? text + '\n' + blockText : blockText;
   blocksFailed = blockItems.length;
+
+  // 只填入、不发送：灵感的「发送」（仅填入输入框交由用户确认）与增强前置填入共用。
+  // 文本与块已全部还原到输入框，直接返回统计，跳过发送按钮探测与点击。
+  if (record.noSend) {
+    const filled = { sent: false, filled: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };
+    log('[inspiration] 仅填入输入框 ' + JSON.stringify({ textLen: filled.textLen, itemCount: filled.itemCount }));
+    return filled;
+  }
 
   const sendExpr = `(function(){
     try {
@@ -17261,6 +17526,159 @@ async function sendStashToComposer(record) {
   const result = { sent: true, textLen: text.length, itemCount: allItems.length, imagesRestored, imagesFailed, blocksRestored, blocksFailed };
   log('[quick-phrase-diagnostics] composer:finish ' + JSON.stringify({ ok: true, result: { sent: result.sent, textLen: result.textLen, itemCount: result.itemCount } }));
   return result;
+}
+
+// 读取当前会话输入框纯文本（去掉 Slate 占位符/零宽字符），供增强读回结果。
+function readComposerTextExpr() {
+  return `(function(){
+    function vis(el){if(!el||el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&r.bottom>0&&s.display!=='none'&&s.visibility!=='hidden'}
+    var mic=document.querySelector('.voice-mic-wrap'),ed=null;
+    if(mic){var p=mic.parentElement;for(var up=0;up<6&&p;up++){var e=p.querySelector('[contenteditable="true"],textarea');if(vis(e)){ed=e;break}p=p.parentElement}}
+    if(!ed){var all=Array.from(document.querySelectorAll('[contenteditable="true"],textarea')).filter(vis);
+      if(mic&&all.length){var mr=mic.getBoundingClientRect(),best=null,bd=Infinity;
+        for(var i=0;i<all.length;i++){var r=all[i].getBoundingClientRect();if(r.bottom<=mr.top+40&&mr.top-r.bottom>=0&&mr.top-r.bottom<bd){bd=mr.top-r.bottom;best=all[i]}}
+        if(best)ed=best;
+      }
+      if(!ed&&all.length)ed=all.find(function(e){return !!e.closest('.cr-input-box,.wb-home-composer')})||all[all.length-1];
+    }
+    if(!ed)return {ok:false,text:'',error:'未找到输入框'};
+    var clone=ed.cloneNode(true);
+    clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(n){n.remove()});
+    var text=ed.tagName==='TEXTAREA'?String(ed.value||''):String(clone.innerText||clone.textContent||'');
+    return {ok:true,text:text.replace(/[\\uFEFF\\u200B\\u00A0]/g,'').trim()};
+  })()`;
+}
+
+// 真实点击宿主的「增强提示词」按钮，返回点击是否发生。官方拒绝 isTrusted=false，
+// 因此走 cdpMouseClick（CDP Input 真实鼠标事件）。selector 与主题补丁保持一致。
+async function clickHostEnhanceButton() {
+  if (!cdp.connected) throw new Error('CDP 未连接 无法增强');
+  const locateExpr = `(function(){
+    function vis(el){if(!el||el.closest&&el.closest('.wbs-root'))return false;var r=el.getBoundingClientRect(),s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'}
+    // 5.13.1 起官方「增强提示词」是带 aria-label 的 button（旧版是 cr-enhance-button-tooltip 包裹层）；
+    // 精确选择器优先，旧选择器保留兼容。
+    var sels=[
+      'button[aria-label="增强提示词"]',
+      '[aria-label="增强提示词"]',
+      'button[title="增强提示词"]',
+      '[title="增强提示词"]',
+      '.teams-container .cr-input-toolbar__right > span.cr-enhance-button-tooltip',
+      '.cr-input-toolbar__right > span.cr-enhance-button-tooltip',
+      '[class*="cr-enhance-button"]'
+    ];
+    for(var i=0;i<sels.length;i++){
+      var nodes=[];
+      try { nodes=Array.from(document.querySelectorAll(sels[i])).filter(vis); } catch(_) { nodes=[]; }
+      for(var j=0;j<nodes.length;j++){
+        var el=nodes[j],r=el.getBoundingClientRect();
+        var label=(el.getAttribute('aria-label')||el.getAttribute('title')||el.innerText||'').trim();
+        return {ok:true,x:r.left+r.width/2,y:r.top+r.height/2,label:label.slice(0,40)};
+      }
+    }
+    // 兜底：可见按钮文案/aria-label 含「增强提示词」或「增强」。
+    var btns=Array.from(document.querySelectorAll('button,[role="button"]')).filter(vis);
+    for(var k=0;k<btns.length;k++){
+      var b=btns[k];
+      var txt=(b.getAttribute('aria-label')||b.getAttribute('title')||b.innerText||'').trim();
+      if(/增强提示词/.test(txt)||(txt.length<=12&&/增强|enhance/i.test(txt))){
+        var br=b.getBoundingClientRect();
+        return {ok:true,x:br.left+br.width/2,y:br.top+br.height/2,label:txt.slice(0,40)};
+      }
+    }
+    return {ok:false,error:'未找到官方增强按钮'};
+  })()`;
+  const r = await cdpSend('Runtime.evaluate', { expression: locateExpr, returnByValue: true });
+  const v = r && r.result && r.result.value;
+  if (!v || !v.ok) throw new Error((v && v.error) || '未找到官方增强按钮');
+  await cdpMouseClick('inspiration:enhance', v.x, v.y);
+  return { x: v.x, y: v.y, label: v.label || '' };
+}
+
+// 读取当前会话输入框纯文本；失败返回空串（仅供增强前记录草稿 / 轮询使用）。
+async function readComposerTextNow() {
+  try {
+    const rr = await cdpSend('Runtime.evaluate', { expression: readComposerTextExpr(), returnByValue: true });
+    const rv = rr && rr.result && rr.result.value;
+    return rv && rv.ok ? String(rv.text || '') : '';
+  } catch (_) { return ''; }
+}
+
+// 恢复增强前的输入框原草稿：非空回填文本，空草稿则清空（复用 sendStashToComposer 的 allowEmpty 分支）。
+async function restoreComposerDraft(text) {
+  const draft = String(text == null ? '' : text);
+  try {
+    const r = await sendStashToComposer({ content: { text: draft, items: [] }, noSend: true, allowEmpty: true });
+    return !!(r && r.filled);
+  } catch (e) {
+    log('[inspiration] 草稿恢复失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
+    return false;
+  }
+}
+
+/**
+ * 对一条灵感执行增强：把展示态文本填入输入框 → 真实点击官方增强按钮 →
+ * 等待输入框文本变化 → 读回作为增强文（原文始终保留，撤回可回到原文反复增强）。
+ * 增强前记住输入框原草稿，成功或失败后都恢复；增强结果只写回灵感条目，不占用输入框。
+ * 失败时保留原文不写入增强文，由调用方提示用户。
+ */
+async function enhanceInspiration(key) {
+  if (!cdp.connected) throw new Error('CDP 未连接 无法增强');
+  const rec = readInspirationRecord(key);
+  const shown = displayInspirationContent(rec) || {};
+  const text = String(shown.text || '').trim();
+  if (!text) throw new Error('灵感内容为空 无法增强');
+  // 0) 先记住输入框原草稿；增强链路无论成功失败，finally 阶段都恢复它。
+  const savedDraft = await readComposerTextNow();
+  let outcome = null;
+  let failure = null;
+  try {
+    // 1) 增强只操纵输入框与官方增强按钮，不发送消息：不再等 AI 空闲。
+    //    （宿主发送按钮在部分状态下长期显示「停止」，等空闲会把增强卡死 60 秒；若宿主确实
+    //    禁用增强按钮，clickHostEnhanceButton 会直接快速失败并把错误提示给用户。）
+    // 2) 用既有的信任输入链路把文本填入输入框（不发送）。
+    const filled = await sendStashToComposer({ content: { text, items: [] }, noSend: true });
+    if (!filled || !filled.filled) throw new Error('填入输入框失败');
+    // 3) 真实点击官方增强按钮。
+    await clickHostEnhanceButton();
+    // 4) 等待输入框文本变化（增强会就地替换文本）。最多 45 秒，期间每 400ms 读一次。
+    const deadline = Date.now() + 45000;
+    let enhancedText = '';
+    let last = text;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      let cur = '';
+      try {
+        const rr = await cdpSend('Runtime.evaluate', { expression: readComposerTextExpr(), returnByValue: true });
+        const rv = rr && rr.result && rr.result.value;
+        if (rv && rv.ok) cur = String(rv.text || '').trim();
+      } catch (_) { /* 增强中 DOM 可能短暂重建，忽略 */ }
+      if (cur && cur !== text && cur !== last) {
+        // 连续两次读到同样的新文本才认为稳定，避免抓到流式中间态。
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        const confirm = await readComposerTextNow();
+        if (confirm === cur) { enhancedText = cur; break; }
+      }
+      last = cur || last;
+    }
+    if (!enhancedText) throw new Error('未读到增强结果 请确认官方增强是否生效后重试');
+    // 5) 写入增强文（原文保留），展示态切到增强文。
+    const content = normalizeInspirationContent({ text: enhancedText });
+    rec.enhanced = content;
+    rec.display = 'enhanced';
+    rec.updatedAt = new Date().toISOString();
+    rec.summary = inspirationSummary(content);
+    persistInspirationRecord(rec);
+    outcome = { key, enhanced: content, textLen: content.textLen, draftRestored: false };
+  } catch (e) {
+    failure = e;
+  }
+  // 6) 无论成功失败都恢复原草稿（空草稿 → 清空输入框）；增强结果只写回灵感条目。
+  const restored = await restoreComposerDraft(savedDraft);
+  if (outcome) {
+    outcome.draftRestored = restored;
+    return outcome;
+  }
+  throw failure || new Error('增强失败');
 }
 
 /**
@@ -18774,7 +19192,7 @@ function readBuiltinAutomationMarkers() {
 function automationStateSignature(tasks, runs, markers, accountContext) {
   const payload = JSON.stringify([
     tasks.map((task) => [task.id, task.enabled, task.updatedAt, task.revision, task.name, task.description, task.schedule, task.trigger]),
-    runs.map((run) => [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.stopRequested, run.logs ? run.logs.length : 0]),
+    runs.map((run) => [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.failureStage, run.failureReason, run.stopRequested, run.logs ? run.logs.length : 0]),
     markers || {},
     accountContext || null,
   ]);
@@ -19053,6 +19471,11 @@ async function deleteSessionCopiesTransactional(rows) {
       log('[sessions-delete] 提交日志写入未完成 操作=' + String(committed.id || '')
         + ' 警告=' + String((Array.isArray(committed.warnings) ? committed.warnings : []).join(' | ') || 'none'));
     }
+    try {
+      if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(ids);
+    } catch (error) {
+      log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
+    }
     return { deleted: ids.length, filesRemoved, rulesRemoved };
   } catch (error) {
     const result = await op.rollback(handlers);
@@ -19089,6 +19512,11 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
     filesRemoved = await codeBuddyFiles.deleteSessions(ids, removeRecords);
     if (record) recordSessionDeletion(DATA_DIR, rows);
     ids.forEach((id) => invalidateSessionSize(id));
+    try {
+      if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(ids);
+    } catch (error) {
+      log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
+    }
     return { deleted: ids.length, filesRemoved, rulesRemoved };
   }
   for (const id of ids) filesRemoved += deleteSessionFiles(wbHome, id);
@@ -19097,6 +19525,11 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
   // 清理并记录家族关系后才能让后续同步看到完整的「已删除」语义。
   if (record) recordSessionDeletion(DATA_DIR, rows);
   ids.forEach((id) => invalidateSessionSize(id));
+  try {
+    if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(ids);
+  } catch (error) {
+    log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
+  }
   return { deleted: ids.length, filesRemoved, rulesRemoved };
 }
 
@@ -19446,7 +19879,7 @@ function handleApi(req, res) {
       if (!groupId) return json(res, 400, { ok: false, error: '缺少定时任务分组' });
       const result = await officialAutomationSyncEngine.runNow(groupId, activeAccountUid());
       return json(res, 200, { ok: true, ...result });
-    }).catch((error) => json(res, 400, { ok: false, error: error.message }));
+    }).catch((error) => json(res, error && error.code === 'WBS_RERUN_ALREADY_DONE' ? 409 : 400, { ok: false, error: error.message }));
   }
   if (req.method === 'GET' && p === '/api/official-automations') {
     if (!officialAutomationSyncEngine || typeof officialAutomationSyncEngine.list !== 'function') {
@@ -20176,8 +20609,15 @@ function handleApi(req, res) {
     if (!PROFILE.capabilities.clientTempCleanup) {
       return json(res, 400, { ok: false, error: '当前客户端不支持清理客户端临时文件' });
     }
-    return inspectClientTemp(DATA_DIR, PROFILE).then(data => json(res, 200, { ok: true, ...data }))
-      .catch(() => json(res, 500, { ok: false, error: '无法统计临时文件 请检查目录权限后重试' }));
+    try {
+      const data = storageUsage.getClientTemp({ refresh: url.searchParams.get('refresh') === '1' });
+      if (data.error && !data.updatedAt) {
+        return json(res, 500, { ok: false, error: '无法统计临时文件 请检查目录权限后重试' });
+      }
+      return json(res, 200, { ok: true, ...data });
+    } catch (_) {
+      return json(res, 500, { ok: false, error: '无法统计临时文件 请检查目录权限后重试' });
+    }
   }
   if (req.method === 'POST' && p === '/api/client-temp') {
     return readBody(req).then(body => {
@@ -20189,6 +20629,54 @@ function handleApi(req, res) {
         return json(res, 200, { ok: true, ...requestClientTempCleanup(DATA_DIR, PROFILE, body.pending) });
       } catch (_) { return json(res, 500, { ok: false, error: '保存清理请求失败 请重试' }); }
     });
+  }
+
+  if (req.method === 'GET' && p === '/api/storage/overview') {
+    try {
+      const data = storageUsage.getOverview({ refresh: url.searchParams.get('refresh') === '1' });
+      return json(res, 200, { ok: true, ...data });
+    } catch (error) {
+      return json(res, 500, { ok: false, error: error && error.message || '读取存储占用失败 请重试' });
+    }
+  }
+  if (req.method === 'POST' && p === '/api/storage/logs/cleanup') {
+    return readBody(req).then((body) => {
+      if (!body || (body.preview !== true && body.confirm !== true)) {
+        return json(res, 400, { ok: false, error: '清理请求无效' });
+      }
+      if (body.preview === true) return json(res, 200, { ok: true, preview: true, ...storageUsage.previewLogCleanup() });
+      return json(res, 200, { ok: true, ...storageUsage.runLogCleanup() });
+    }).catch((error) => json(res, 500, { ok: false, error: error && error.message || '清理旧日志失败 请重试' }));
+  }
+  if (req.method === 'POST' && p === '/api/storage/backups/cleanup') {
+    return readBody(req).then((body) => {
+      if (!body || (body.preview !== true && body.confirm !== true)) {
+        return json(res, 400, { ok: false, error: '清理请求无效' });
+      }
+      const cleanupOptions = {};
+      if (body.keepCount !== undefined) {
+        const rawKeepCount = body.keepCount;
+        if (rawKeepCount === null || rawKeepCount === '' || typeof rawKeepCount === 'boolean') {
+          return json(res, 400, { ok: false, error: '保留份数必须是 0 到 100 的整数' });
+        }
+        const keepCount = Number(rawKeepCount);
+        if (!Number.isInteger(keepCount) || keepCount < 0 || keepCount > 100) {
+          return json(res, 400, { ok: false, error: '保留份数必须是 0 到 100 的整数' });
+        }
+        cleanupOptions.keepCount = keepCount;
+      }
+      if (body.maxAgeDays !== undefined) {
+        const maxAgeDays = Number(body.maxAgeDays);
+        if (!Number.isFinite(maxAgeDays) || maxAgeDays < 1 || maxAgeDays > 365) {
+          return json(res, 400, { ok: false, error: '保留天数必须在 1 到 365 之间' });
+        }
+        cleanupOptions.maxAgeDays = maxAgeDays;
+      }
+      if (body.preview === true) {
+        return json(res, 200, { ok: true, preview: true, ...storageUsage.previewSyncBackupCleanup(cleanupOptions) });
+      }
+      return json(res, 200, { ok: true, ...storageUsage.runSyncBackupCleanup(cleanupOptions) });
+    }).catch((error) => json(res, 500, { ok: false, error: error && error.message || '清理旧备份失败 请重试' }));
   }
 
   if (req.method === 'GET' && p === '/api/client-launch-settings') {
@@ -23275,6 +23763,11 @@ function handleApi(req, res) {
             'DELETE FROM sessions WHERE id IN (' + sqlPlaceholders(deleteIds) + ');',
             deleteIds
           );
+          try {
+            if (typeof deleteInspirationsForConversations === 'function') deleteInspirationsForConversations(deleteIds);
+          } catch (error) {
+            log('[inspiration] 清理已删除会话灵感失败: ' + String(error && error.message || error));
+          }
           // 硬删成功后按会话表收敛一次同步元数据：只保留删除排除（上面那次
           // preserveMembers）会让血缘成员与复制账本一直指向已不存在的会话，
           // 面板就会长期列出失效项。墓碑仍在，恢复入口照样能按 lineage 解除排除。
@@ -23975,6 +24468,212 @@ function handleApi(req, res) {
           blocksFailed: sent.blocksFailed,
         });
       } catch (e) {
+        return json(res, 500, { ok: false, error: e.message });
+      }
+    });
+  }
+
+  /* ===== 灵感暂存（inspiration）API ===== */
+
+  // 列表：GET /api/inspiration-list?conversationId=xxx（单会话）或 ?scope=all（全部会话聚合）
+  // uid 不入键 → 同一会话跨账号可见；scope=all 让切会话/新建对话后仍能找回并操作之前的灵感。
+  if (req.method === 'GET' && p === '/api/inspiration-list') {
+    try {
+      const scope = (url.searchParams.get('scope') || '').trim();
+      const conv = (url.searchParams.get('conversationId') || '').trim();
+      const all = scope === 'all';
+      if (!all && !conv) return json(res, 400, { ok: false, error: '缺少会话 id' });
+      const recs = all
+        ? readInspirations().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+        : listInspirationRecords(conv);
+      const records = recs.map((r) => {
+        const shown = displayInspirationContent(r) || {};
+        const text = String(shown.text || '');
+        return {
+          key: r.key,
+          conversationId: r.conversationId,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+          display: r.display || 'original',
+          hasEnhanced: !!(r.enhanced && r.enhanced.text),
+          enhancedAt: r.enhancedAt || null,
+          preview: text.slice(0, 140),
+          textLen: text.length,
+          summary: r.summary || null,
+        };
+      });
+      return json(res, 200, { ok: true, scope: all ? 'all' : 'current', conversationId: conv, limit: MAX_INSPIRATIONS_PER_CONV, records });
+    } catch (e) {
+      return json(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  // 详情：GET /api/inspiration-get?key=xxx（含原文与增强文两态）
+  if (req.method === 'GET' && p === '/api/inspiration-get') {
+    try {
+      const key = (url.searchParams.get('key') || '').trim();
+      if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+      const rec = readInspirationRecord(key);
+      return json(res, 200, { ok: true, key, record: rec });
+    } catch (e) {
+      const status = Number(e && e.status) || 404;
+      return json(res, status, { ok: false, error: e.message });
+    }
+  }
+
+  // 新增：POST /api/inspiration-add { conversationId, content }；满 5 条拒绝。
+  if (req.method === 'POST' && p === '/api/inspiration-add') {
+    return readBody(req).then((body) => {
+      try {
+        const conv = String((body && body.conversationId) || '').trim();
+        if (!conv) return json(res, 400, { ok: false, error: '缺少会话 id' });
+        const content = normalizeInspirationContent(body && body.content);
+        if (!content.text.trim() && !content.items.length) return json(res, 400, { ok: false, error: '灵感内容为空' });
+        const list = readInspirations();
+        const existing = list.filter((r) => r && String(r.conversationId || '') === conv);
+        if (existing.length >= MAX_INSPIRATIONS_PER_CONV) {
+          return json(res, 409, { ok: false, error: `每个会话最多 ${MAX_INSPIRATIONS_PER_CONV} 条灵感 请先删除`, limit: MAX_INSPIRATIONS_PER_CONV });
+        }
+        const now = new Date().toISOString();
+        const key = 'i__' + safeKey(conv) + '__' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+        const record = {
+          key,
+          conversationId: conv,
+          createdAt: now,
+          updatedAt: now,
+          original: content,
+          enhanced: null,
+          display: 'original',
+          enhancedAt: null,
+          summary: inspirationSummary(content),
+        };
+        list.push(record);
+        writeInspirations(list);
+        log('[inspiration] 新增 -> ' + key + ' (conv=' + safeKey(conv) + ', len=' + content.textLen + ')');
+        return json(res, 200, { ok: true, key, record, count: existing.length + 1, limit: MAX_INSPIRATIONS_PER_CONV });
+      } catch (e) {
+        const status = Number(e && e.status) || 500;
+        return json(res, status, { ok: false, error: e.message });
+      }
+    });
+  }
+
+  // 编辑：POST /api/inspiration-update { key, content }；实时保存到当前展示态，原文/增强文两态都不改归属。
+  if (req.method === 'POST' && p === '/api/inspiration-update') {
+    return readBody(req).then((body) => {
+      try {
+        const key = String((body && body.key) || '').trim();
+        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+        let rec;
+        try { rec = readInspirationRecord(key); }
+        catch (error) {
+          if (error && (error.code === 'INSPIRATION_NOT_FOUND' || error.status === 404)) {
+            return json(res, 404, { ok: false, error: '灵感记录不存在' });
+          }
+          throw error;
+        }
+        const content = normalizeInspirationContent(body && body.content);
+        if (!content.text.trim() && !content.items.length) return json(res, 400, { ok: false, error: '灵感内容为空' });
+        if (rec.display === 'enhanced' && rec.enhanced) rec.enhanced = content;
+        else rec.original = content;
+        rec.updatedAt = new Date().toISOString();
+        rec.summary = inspirationSummary(content);
+        persistInspirationRecord(rec);
+        return json(res, 200, { ok: true, key, record: rec });
+      } catch (e) {
+        const status = Number(e && e.status) || 500;
+        log('[inspiration] 更新失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
+        return json(res, status, { ok: false, error: '灵感更新失败' });
+      }
+    });
+  }
+
+  // 删除：POST /api/inspiration-delete { key }
+  if (req.method === 'POST' && p === '/api/inspiration-delete') {
+    return readBody(req).then((body) => {
+      try {
+        const key = validateInspirationKey((body && body.key) || '');
+        const list = readInspirations();
+        const next = list.filter((r) => !(r && r.key === key));
+        const deleted = next.length !== list.length;
+        if (deleted) writeInspirations(next);
+        log('[inspiration] 删除 -> ' + key + ' (deleted=' + deleted + ')');
+        return json(res, 200, { ok: true, key, deleted });
+      } catch (e) {
+        const status = Number(e && e.status) || 500;
+        return json(res, status, { ok: false, error: e.message });
+      }
+    });
+  }
+
+  // 撤回：POST /api/inspiration-revert { key } → 展示态回到原文（增强文保留，可再次增强覆盖）。
+  if (req.method === 'POST' && p === '/api/inspiration-revert') {
+    return readBody(req).then((body) => {
+      try {
+        const key = String((body && body.key) || '').trim();
+        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+        let rec;
+        try { rec = readInspirationRecord(key); }
+        catch (error) {
+          if (error && (error.code === 'INSPIRATION_NOT_FOUND' || error.status === 404)) {
+            return json(res, 404, { ok: false, error: '灵感记录不存在' });
+          }
+          throw error;
+        }
+        rec.display = 'original';
+        rec.updatedAt = new Date().toISOString();
+        rec.summary = inspirationSummary(rec.original || { text: '', textLen: 0, items: [] });
+        persistInspirationRecord(rec);
+        return json(res, 200, { ok: true, key, display: 'original', record: rec });
+      } catch (e) {
+        const status = Number(e && e.status) || 500;
+        return json(res, status, { ok: false, error: e.message });
+      }
+    });
+  }
+
+  // 发送：POST /api/inspiration-send { key, send? }
+  //  - 默认仅填入输入框（noSend，不自动发送、不删除记录）
+  //  - send:true 为「直接发送」：走真实发送链路，发送成功后自动删除该条灵感
+  if (req.method === 'POST' && p === '/api/inspiration-send') {
+    return readBody(req).then(async (body) => {
+      try {
+        const key = String((body && body.key) || '').trim();
+        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+        const wantSend = !!(body && body.send);
+        const rec = readInspirationRecord(key);
+        const content = displayInspirationContent(rec) || {};
+        if (wantSend) {
+          const sent = await sendStashToComposer({ content });
+          if (!sent || !sent.sent) return json(res, 500, { ok: false, error: '发送未确认' });
+          // 发送成功后自动删除（失败不删，保留供重试）。
+          const list = readInspirations();
+          const next = list.filter((r) => !(r && r.key === key));
+          const deleted = next.length !== list.length;
+          if (deleted) writeInspirations(next);
+          log(`[inspiration] 直接发送并删除 -> ${key} (textLen=${sent.textLen}, deleted=${deleted})`);
+          return json(res, 200, { ok: true, key, sent: true, deleted, textLen: sent.textLen });
+        }
+        const filled = await sendStashToComposer({ content, noSend: true });
+        log(`[inspiration] 填入输入框 -> ${key} (textLen=${filled.textLen})`);
+        return json(res, 200, { ok: true, key, filled: true, textLen: filled.textLen });
+      } catch (e) {
+        return json(res, 500, { ok: false, error: e.message });
+      }
+    });
+  }
+
+  // 增强：POST /api/inspiration-enhance { key } → 操纵宿主增强按钮，读回写为增强文。
+  if (req.method === 'POST' && p === '/api/inspiration-enhance') {
+    return readBody(req).then(async (body) => {
+      try {
+        const key = String((body && body.key) || '').trim();
+        if (!key) return json(res, 400, { ok: false, error: '缺少 key' });
+        const result = await enhanceInspiration(key);
+        log(`[inspiration] 增强 -> ${key} (textLen=${result.textLen})`);
+        return json(res, 200, { ok: true, ...result });
+      } catch (e) {
+        log('[inspiration] 增强失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
         return json(res, 500, { ok: false, error: e.message });
       }
     });
@@ -24860,6 +25559,14 @@ if (process.env.WORKDADDY_REPAIR_MISSING_SESSION_WORKSPACES === '1') {
   sessionCwdRepairTimer.unref && sessionCwdRepairTimer.unref();
 }
 log('WorkBuddy 多账号切换器启动 (CDP 模式)');
+// 上次 daemon 退出时还没写完结果的 running 记录已经失去运行进程：启动时标记为失败，
+// 避免被保留策略当成运行中永久保护。
+try {
+  const reconciled = automationSessionRetention.reconcileRunning(DATA_DIR);
+  if (reconciled.updated) log('[automation-retention] 启动修正未结束的运行记录 ' + reconciled.updated + ' 条');
+} catch (error) {
+  log('[automation-retention] 启动修正在途记录失败: ' + error.message);
+}
 // 自动化会话在回收站只保留 7 天：启动 90 秒后跑一次，之后每 6 小时一次。
 // 延迟启动避免和启动时的会话同步抢锁；定时器 unref，不阻止进程退出。
 const automationRetiredPurgeTimer = setInterval(() => {

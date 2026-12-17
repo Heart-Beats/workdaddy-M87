@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { validateRequirements, assessRequirements } = require('./automation-compatibility');
 const { normalizeToastOptions } = require('./toast-options.js');
 const { normalizeAutomationModelId } = require('./automation-model.js');
+const { stageForOperation, tagFailureStage } = require('./automation-failure.js');
 const { PROFILES } = require('./profiles.js');
 
 // 产品显示名的唯一来源是 profiles.js 的 PROFILES[id].appName（WorkDaddy / WorkDaddy AI /
@@ -1045,7 +1046,7 @@ async function executeTask(taskInput, options = {}) {
         log('step:complete:' + serial + ':' + op);
       } catch (error) {
         log('step:error:' + serial + ':' + op + ':' + String(error && error.message || error).slice(0, 300));
-        throw error;
+        throw tagFailureStage(error, stageForOperation(op));
       }
       ctx.step = last == null ? {} : last;
     }

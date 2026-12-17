@@ -70,15 +70,51 @@ test('记录同一会话只留最新一条，并按时间排序', () => {
   assert.equal(list[1].at, 3000, '重复记录以最新时间为准');
 });
 
-test('保留最近 N 次只丢弃更早的，0 次表示跑完即清', () => {
+test('保留最近 N 次只丢弃更早的，0 次只清成功且非最近一次的旧会话', () => {
   const entries = [
-    { sessionId: 's1', at: 1000 },
-    { sessionId: 's2', at: 2000 },
-    { sessionId: 's3', at: 3000 },
+    { sessionId: 's1', status: 'success', at: 1000 },
+    { sessionId: 's2', status: 'success', at: 2000 },
+    { sessionId: 's3', status: 'success', at: 3000 },
   ];
   assert.deepEqual(retention.planPrune(entries, 2), { drop: ['s1'], kept: ['s2', 's3'] });
-  assert.deepEqual(retention.planPrune(entries, 0), { drop: ['s1', 's2', 's3'], kept: [] });
+  assert.deepEqual(retention.planPrune(entries, 0), { drop: ['s1', 's2'], kept: ['s3'] }, '保留 0 次时最近一次仍要保留');
   assert.deepEqual(retention.planPrune(entries, 5), { drop: [], kept: ['s1', 's2', 's3'] });
+});
+
+test('运行中与最近 5 条失败会话受保护，不占保留配额', () => {
+  const entries = [
+    { sessionId: 'ok1', status: 'success', at: 1000 },
+    { sessionId: 'run', status: 'running', at: 2000 },
+    { sessionId: 'fail1', status: 'failed', at: 3000 },
+    { sessionId: 'cancel1', status: 'cancelled', at: 4000 },
+    { sessionId: 'ok2', status: 'success', at: 5000 },
+    { sessionId: 'ok3', status: 'success', at: 6000 },
+  ];
+  const plan = retention.planPrune(entries, 1);
+  assert.deepEqual(plan.drop, ['ok1', 'ok2'], '只保留最近 1 次成功的旧会话');
+  assert.deepEqual(plan.kept, ['run', 'fail1', 'cancel1', 'ok3'], '运行中、失败、停止与最近一次成功都留下');
+  const zero = retention.planPrune(entries, 0);
+  assert.deepEqual(zero.drop, ['ok1', 'ok2'], '0 次仍保留运行中、失败、停止与最近一次');
+  assert.deepEqual(zero.kept, ['run', 'fail1', 'cancel1', 'ok3']);
+
+  const seven = Array.from({ length: 7 }, (_, index) => ({ sessionId: 'f' + index, status: 'failed', at: 1000 + index }));
+  const capped = retention.planPrune(seven, 3);
+  assert.deepEqual(capped.drop, ['f0', 'f1'], '失败会话最多保护最近 5 条，更早的清理');
+  assert.equal(capped.kept.length, 5);
+});
+
+test('运行结束后回写会话状态，重启时把遗留运行中记录收敛为失败', () => {
+  const dir = tempDir();
+  retention.recordSession(dir, { taskId: 'task-a', sessionId: 's1', runId: 'run1', status: 'running', at: 1000 });
+  retention.recordSession(dir, { taskId: 'task-a', sessionId: 's2', runId: 'run2', status: 'running', at: 2000 });
+  assert.equal(retention.readTracking(dir).sessions['task-a'][0].status, 'running');
+  assert.deepEqual(retention.markRunResult(dir, { taskId: 'task-a', runId: 'run1', status: 'failed' }), { updated: 1 });
+  assert.equal(retention.readTracking(dir).sessions['task-a'][0].status, 'failed');
+  assert.equal(retention.readTracking(dir).sessions['task-a'][1].status, 'running', '未结束的运行保持 running');
+  assert.deepEqual(retention.reconcileRunning(dir), { updated: 1 });
+  assert.equal(retention.readTracking(dir).sessions['task-a'][1].status, 'failed', '重启后遗留运行中记录按失败保护');
+  assert.equal(retention.markRunResult(dir, { taskId: 'task-a', runId: 'run1', status: 'running' }).updated, 0,
+    '运行中不是终态，不能被回写成 running');
 });
 
 test('每个任务各自计算保留次数，互不连带', () => {
@@ -110,17 +146,33 @@ test('记录有上限，长期运行的任务不会把文件越写越大', () =>
   assert.equal(list[list.length - 1].sessionId, 's69', '保留最新的记录');
 });
 
-test('空壳会话必须无标题、无正文且不是刚创建的新会话', () => {
-  const now = 10 * 60 * 1000;
-  const base = { id: 's1', title: '', custom_title: '', created_at: 1000, updated_at: 1000, is_background_automation: 0, deleted_at: null };
-  assert.equal(retention.isEmptyShellSession(base, 0, now), true);
-  assert.equal(retention.isEmptyShellSession(base, null, now), false, '读不出体积时不能当成空会话');
-  assert.equal(retention.isEmptyShellSession(base, 12, now), false);
-  assert.equal(retention.isEmptyShellSession({ ...base, title: '帮我查天气' }, 0, now), false);
-  assert.equal(retention.isEmptyShellSession({ ...base, custom_title: '重命名过' }, 0, now), false);
-  assert.equal(retention.isEmptyShellSession({ ...base, is_background_automation: 1 }, 0, now), false);
-  assert.equal(retention.isEmptyShellSession({ ...base, deleted_at: 123 }, 0, now), false);
-  assert.equal(retention.isEmptyShellSession({ ...base, created_at: now - 1000, updated_at: now - 1000 }, 0, now), false, '一分钟内新建的不参与清理');
+test('转录文本按实际消息行判定，忽略空行与 session-meta 行', () => {
+  assert.equal(retention.classifyTranscriptText(''), 'empty');
+  assert.equal(retention.classifyTranscriptText('  \n\r\n'), 'empty');
+  assert.equal(retention.classifyTranscriptText('{"type":"session-meta","id":"s1"}\n'), 'empty');
+  assert.equal(retention.classifyTranscriptText('\n{"type":"session-meta"}\n\n'), 'empty');
+  assert.equal(retention.classifyTranscriptText('{"type":"user","content":"hi"}\n'), 'content');
+  assert.equal(retention.classifyTranscriptText('{"type":"session-meta"}\n{"type":"assistant"}\n'), 'content');
+  assert.equal(retention.classifyTranscriptText('not-json\n'), 'content', '解析不了的行也算剩余行，宁可留着');
+  assert.equal(retention.classifyTranscriptText(null), 'unreadable');
+  assert.equal(retention.classifyTranscriptText(undefined), 'unreadable');
+});
+
+test('空壳会话必须无标题、无实际消息、创建超过 24 小时且未删除', () => {
+  const hour = 60 * 60 * 1000;
+  const now = 30 * hour;
+  const base = { id: 's1', title: '', custom_title: '', created_at: now - 25 * hour, updated_at: now - 25 * hour, is_background_automation: 0, deleted_at: null };
+  assert.equal(retention.isEmptyShellSession(base, 'empty', now), true);
+  assert.equal(retention.isEmptyShellSession(base, 'unreadable', now), false, '读不出内容时不能当成空会话');
+  assert.equal(retention.isEmptyShellSession(base, 'content', now), false);
+  assert.equal(retention.isEmptyShellSession(base, 'missing', now), false, '缺失状态由调用方归一为 empty 后再判定');
+  assert.equal(retention.isEmptyShellSession({ ...base, title: '帮我查天气' }, 'empty', now), false);
+  assert.equal(retention.isEmptyShellSession({ ...base, custom_title: '重命名过' }, 'empty', now), false);
+  assert.equal(retention.isEmptyShellSession({ ...base, is_background_automation: 1 }, 'empty', now), false);
+  assert.equal(retention.isEmptyShellSession({ ...base, deleted_at: 123 }, 'empty', now), false);
+  const young = { ...base, created_at: now - 23 * hour, updated_at: now - 23 * hour };
+  assert.equal(retention.isEmptyShellSession(young, 'empty', now), false, '创建不到 24 小时不参与清理');
+  assert.equal(retention.SHELL_MIN_AGE_MS, 24 * hour);
 });
 
 test('软删的会话登记进回收站账本，满 7 天才永久删除', () => {
@@ -199,10 +251,18 @@ test('daemon 提供保留设置与空壳清理两个接口，并与切号互斥'
   assert.doesNotMatch(softBlock, /DELETE FROM sessions/, '保留设置触发的清理不能硬删会话行');
   assert.match(daemonSource, /function findShellSessionIds/, '缺少空壳会话判定入口');
   const findAt = daemonSource.indexOf('function findShellSessionIds');
-  const findBlock = daemonSource.slice(findAt, findAt + 800);
-  assert.match(findBlock, /codeBuddyFiles[\s\S]{0,120}sessionSizes/, 'CodeDaddy 走自己的正文体积来源');
-  assert.match(findBlock, /readSessionSizesCached/, 'WorkBuddy 走会话体积缓存');
-  assert.match(findBlock, /isEmptyShellSession\(row, bytes, now\)/, '空壳判定必须用副作用为零的纯函数');
+  const findBlock = daemonSource.slice(findAt, findAt + 900);
+  assert.match(findBlock, /buildTranscriptFileIndex\(PROFILE\.dataRoot\)/, '按当前产品数据根建转录索引');
+  assert.match(findBlock, /sessionTranscriptState\(id, transcriptIndex\)/, '只对候选读取转录内容判定');
+  assert.match(findBlock, /isEmptyShellSession\(row, state, now\)/, '空壳判定必须用副作用为零的纯函数');
+  assert.match(findBlock, /partial[\s\S]{0,160}unreadable/, '索引不完整时不能把未索引会话当成空壳');
+  const stateAt = daemonSource.indexOf('async function sessionTranscriptState');
+  const stateBlock = daemonSource.slice(stateAt, stateAt + 2000);
+  assert.match(stateBlock, /transcriptFileState\(file\)/, '逐文件读取实际消息行');
+  assert.match(stateBlock, /legacy-message/, 'CodeDaddy 旧版实际消息在 messages 文件');
+  assert.match(stateBlock, /registered === false[\s\S]{0,80}unreadable/, '无法定位旧版会话时按读不出保留');
+  assert.match(daemonSource, /markRunResult\(DATA_DIR, \{ taskId: task\.id, runId: id, status: run\.status \}\)/, '运行结束回写会话状态');
+  assert.match(daemonSource, /reconcileRunning\(DATA_DIR\)/, '启动时把遗留运行中记录收敛为失败');
 });
 
 test('自动化面板有保留档位下拉与清理空壳会话按钮，且文案有英文译文', () => {
@@ -218,12 +278,19 @@ test('自动化面板有保留档位下拉与清理空壳会话按钮，且文�
   const end = injectSource.indexOf('function wbsTranslateString');
   assert.ok(start > 0 && end > start, '找不到词典');
   const dictionary = injectSource.slice(start, end);
-  for (const key of ['自动化会话', '自动化会话保留次数', '不自动清理', '清理空壳会话', '清理没有标题也没有正文的会话']) {
+  for (const key of [
+    '自动化会话', '自动化会话保留次数', '不自动清理', '清理空壳会话',
+    '只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后先进入回收站 7 天后永久删除',
+    '只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后无法恢复',
+    '清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话',
+  ]) {
     assert.ok(dictionary.includes("'" + key + "'"), '缺少 i18n 文案: ' + key);
   }
   // 界面必须说清软删不是终点：留在回收站 7 天后永久删除，否则用户会以为会一直占空间。
   assert.match(injectSource, /7 天后永久删除/, '保留档位提示要说明回收站保留期限');
   assert.match(dictionary, /移到回收站 7 天后永久删除/, '英文文案同样要写清保留期限');
+  assert.match(dictionary, /保留 0 次时只清理成功且非最近一次的旧会话/, '0 次档位要有英文说明');
+  assert.match(dictionary, /失败会话最多保留最近 5 条/, '失败保护要有英文说明');
 });
 
 // 把 /api/sessions/cleanup-empty 的处理器原样放进沙箱，验证只读预览与真实清理分叉。
@@ -436,7 +503,7 @@ test('自动化会话保留 UI：先预览再确认，取消恢复原档，确�
   const confirm = h.calls.confirms[0];
   assert.equal(confirm.title, '调整自动化会话保留');
   assert.equal(confirm.okText, '清理并保存');
-  assert.ok(confirm.lines.includes('自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除'));
+  assert.ok(confirm.lines.includes('自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条'));
   assert.ok(confirm.lines.includes('将清理 12 个旧会话'));
   assert.equal(confirm.list.length, 2);
   assert.equal(confirm.list[0].title, '自动化任务会话 s1');
@@ -641,4 +708,102 @@ test('自绘确认框先执行回调恢复控件再归还焦点，异步确认�
   await flush();
   await flush();
   assert.deepEqual(focusLog, [{ disabled: false }], '异步确认落定并恢复控件后才归还焦点');
+});
+
+// 把 daemon 的转录判定函数放进沙箱，用真实临时文件验证 #68 的判定口径。
+function transcriptStateSandbox(options = {}) {
+  const start = daemonSource.indexOf('async function transcriptFileState(file) {');
+  const end = daemonSource.indexOf('function startAutomationRun(task, event = null) {', start);
+  assert.ok(start > 0 && end > start, '转录判定函数必须可定位');
+  const slice = daemonSource.slice(start, end);
+  const sandbox = {
+    fs: fs,
+    readline: require('node:readline'),
+    codeBuddyFiles: options.codeBuddyFiles || null,
+    PROFILE: { dataRoot: options.dataRoot || '/nonexistent' },
+    log: () => {},
+    automationSessionRetention: retention,
+    buildTranscriptFileIndex: options.buildTranscriptFileIndex || (async () => new Map()),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(slice + '\nthis.__api = { transcriptFileState, sessionTranscriptState, findShellSessionIds };', sandbox, { filename: 'daemon-transcript-state.js' });
+  return sandbox.__api;
+}
+
+test('空壳会话按实际消息行判定：只有 session-meta 算空壳，缺失转录算空壳，读不出保留', async () => {
+  const dir = tempDir();
+  const root = path.join(dir, 'data');
+  const project = path.join(root, 'projects', 'p1');
+  fs.mkdirSync(project, { recursive: true });
+  const metaOnly = path.join(project, 'meta-only.jsonl');
+  fs.writeFileSync(metaOnly, '\n{"type":"session-meta","id":"meta-only"}\n\n', 'utf8');
+  const real = path.join(project, 'real.jsonl');
+  fs.writeFileSync(real, '{"type":"session-meta"}\n{"type":"user","content":"hi"}\n', 'utf8');
+  const malformed = path.join(project, 'malformed.jsonl');
+  fs.writeFileSync(malformed, 'not-json\n', 'utf8');
+  const dirAsFile = path.join(project, 'dir.jsonl');
+  fs.mkdirSync(dirAsFile);
+  const api = transcriptStateSandbox();
+  const index = new Map([
+    ['meta-only', [metaOnly]],
+    ['real', [real]],
+    ['malformed', [malformed]],
+    ['dir', [dirAsFile]],
+  ]);
+  assert.equal(await api.sessionTranscriptState('meta-only', index), 'empty');
+  assert.equal(await api.sessionTranscriptState('real', index), 'content');
+  assert.equal(await api.sessionTranscriptState('malformed', index), 'content');
+  assert.equal(await api.sessionTranscriptState('dir', index), 'unreadable', '目录或符号链接不能当转录读取');
+  assert.equal(await api.sessionTranscriptState('missing', index), 'empty', '没有转录文件按无正文处理');
+  assert.equal(await api.sessionTranscriptState('gone', new Map([['gone', [path.join(project, 'nope.jsonl')]]])), 'empty', '转录文件已消失按无正文处理');
+});
+
+test('CodeDaddy 旧版索引只算元数据，实际消息看 messages 文件', async () => {
+  const dir = tempDir();
+  const legacyBase = path.join(dir, 'legacy');
+  fs.mkdirSync(path.join(legacyBase, 'messages'), { recursive: true });
+  const indexPath = path.join(legacyBase, 'index.json');
+  fs.writeFileSync(indexPath, JSON.stringify({ messages: [] }), 'utf8');
+  const messagePath = path.join(legacyBase, 'messages', 'm1.json');
+  fs.writeFileSync(messagePath, JSON.stringify({ id: 'm1', type: 'user', content: 'hi' }), 'utf8');
+  let located = {
+    registered: true,
+    files: [{ source: indexPath, role: 'legacy-index' }],
+    transcripts: [],
+  };
+  const api = transcriptStateSandbox({ codeBuddyFiles: { locateSessionRecordFiles: () => located } });
+  assert.equal(await api.sessionTranscriptState('legacy-empty', new Map()), 'empty', '只有空消息索引的旧会话算空壳');
+  fs.writeFileSync(indexPath, JSON.stringify({ messages: [{ id: 'm1' }] }), 'utf8');
+  assert.equal(await api.sessionTranscriptState('legacy-dangling', new Map()), 'unreadable', '索引里列有消息但消息文件缺失时保留');
+  located = {
+    registered: true,
+    files: [{ source: indexPath, role: 'legacy-index' }, { source: messagePath, role: 'legacy-message' }],
+    transcripts: [],
+  };
+  assert.equal(await api.sessionTranscriptState('legacy-content', new Map()), 'content', '有实际消息文件不能算空壳');
+  located = { registered: false, files: [], transcripts: [] };
+  assert.equal(await api.sessionTranscriptState('legacy-unregistered', new Map()), 'unreadable', '未登记工作区无法定位旧版会话时保留');
+});
+
+test('空壳清理：索引不完整时跳过未索引会话，完整索引下缺失转录仍按空壳', async () => {
+  const dir = tempDir();
+  const project = path.join(dir, 'data', 'projects', 'p1');
+  fs.mkdirSync(project, { recursive: true });
+  const metaFile = path.join(project, 'shell.jsonl');
+  fs.writeFileSync(metaFile, '{"type":"session-meta"}\n', 'utf8');
+  const contentFile = path.join(project, 'busy.jsonl');
+  fs.writeFileSync(contentFile, '{"type":"assistant","text":"ok"}\n', 'utf8');
+  const old = Date.now() - retention.SHELL_MIN_AGE_MS - 60 * 1000;
+  const rows = [
+    { id: 'shell', title: '', custom_title: '', created_at: old, updated_at: old, is_background_automation: 0, deleted_at: null },
+    { id: 'busy', title: '', custom_title: '', created_at: old, updated_at: old, is_background_automation: 0, deleted_at: null },
+    { id: 'unindexed', title: '', custom_title: '', created_at: old, updated_at: old, is_background_automation: 0, deleted_at: null },
+  ];
+  const complete = new Map([['shell', [metaFile]], ['busy', [contentFile]]]);
+  const full = transcriptStateSandbox({ buildTranscriptFileIndex: async () => complete });
+  assert.deepEqual(Array.from(await full.findShellSessionIds(rows)), ['shell', 'unindexed'], '完整索引下缺失转录文件也算空壳');
+  const partial = new Map([['shell', [metaFile]], ['busy', [contentFile]]]);
+  Object.defineProperty(partial, 'partial', { value: true, enumerable: false });
+  const partialApi = transcriptStateSandbox({ buildTranscriptFileIndex: async () => partial });
+  assert.deepEqual(Array.from(await partialApi.findShellSessionIds(rows)), ['shell'], '索引不完整时未索引会话不能当空壳删掉');
 });

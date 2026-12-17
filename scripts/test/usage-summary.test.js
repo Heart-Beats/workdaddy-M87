@@ -549,6 +549,78 @@ test('CodeBuddy CN 的分隔符本身不是回答，不参与轮次起点与调�
   assert.equal(state.turns[0].finishedAt - state.turns[0].userStartedAt, 3000);
 });
 
+test('CodeDaddy 压缩分隔符与 ::ccmp_ 续写归同一轮，内部摘要和自动续写用户消息不切轮', () => {
+  const api = usageApi();
+  const base = 1797220000000;
+  const state = api.collectConversationUsage([
+    { id: 'user-1', messageType: 'user', complete: true, createTime: base,
+      requestId: 'r1', conversationRequestId: 'r1', extra: { submissionRequestId: 's1' } },
+    { id: 'acp-asst-r1', messageType: 'assistant', complete: true, createTime: base + 100, finishTime: base + 2000,
+      requestId: 'r1', conversationRequestId: 'r1', usage: { inputTokens: 1000, outputTokens: 100 } },
+    { id: 'compact-divider-cmp_1', messageType: 'system', complete: true, content: '',
+      createTime: base + 2100, requestId: 'r1', conversationRequestId: 'r1',
+      extra: { isCompactDivider: true, compactStatus: 'completed' } },
+    { id: 'cmp_1', messageType: 'user', complete: true, createTime: base + 2200, requestId: 'r1',
+      providerData: { isSummary: true, isCompacted: true, isCompactInternal: true, compactionId: 'cmp_1' } },
+    { id: 'user-auto-1', messageType: 'user', complete: true, createTime: base + 2300, requestId: 'r1',
+      providerData: { isCompactInternal: true, isCompactContinue: true, compactionId: 'cmp_1' } },
+    { id: 'acp-asst-r1::ccmp_740', messageType: 'assistant', complete: true, createTime: base + 3000, finishTime: base + 5000,
+      requestId: 'r1', conversationRequestId: 'r1', usage: { inputTokens: 2000, outputTokens: 300 } },
+    { id: 'compact-divider-cmp_2', messageType: 'system', complete: true, content: '',
+      createTime: base + 5100, requestId: 'r1', conversationRequestId: 'r1',
+      extra: { isCompactDivider: true, compactStatus: 'completed' } },
+    { id: 'acp-asst-r1::ccmp_5e54', messageType: 'assistant', complete: true, createTime: base + 6000, finishTime: base + 9000,
+      requestId: 'r1', conversationRequestId: 'r1', usage: { inputTokens: 3000, outputTokens: 400 } },
+    { id: 'user-2', messageType: 'user', complete: true, createTime: base + 20000,
+      requestId: 'r2', conversationRequestId: 'r2', extra: { submissionRequestId: 's2' } },
+    { id: 'acp-asst-r2', messageType: 'assistant', complete: true, createTime: base + 20100, finishTime: base + 22000,
+      requestId: 'r2', conversationRequestId: 'r2', usage: { inputTokens: 500, outputTokens: 50 } },
+  ]);
+  assert.equal(state.rounds, 2, '两次压缩都不算轮，只有两条真人用户消息各开一轮');
+  assert.equal(state.turns.length, 2);
+  assert.equal(state.turns[0].userIndex, 0, '轮次起点仍是最初的真人用户消息');
+  assert.equal(state.turns[0].userStartedAt, base);
+  assert.equal(state.turns[0].lastAssistantId, 'acp-asst-r1::ccmp_5e54', '本轮卡片挂在压缩后的最终续写回答上');
+  assert.equal(state.turns[1].lastAssistantId, 'acp-asst-r2');
+  assert.equal(state.calls, 2, '同一请求的压缩续写只算一次调用');
+  assert.equal(state.tokens, 3400 + 550, '同一请求的续写按最终快照计一次，不重复累加');
+});
+
+test('CodeDaddy 压缩后续写落终态但没有用量时，回答 id 仍指向最终续写节点', () => {
+  const api = usageApi();
+  const base = 1797220000000;
+  const state = api.collectConversationUsage([
+    { id: 'user-1', messageType: 'user', complete: true, createTime: base, requestId: 'r1' },
+    { id: 'acp-asst-r1', messageType: 'assistant', complete: true, createTime: base + 100, finishTime: base + 2000,
+      requestId: 'r1', usage: { inputTokens: 800, outputTokens: 80 } },
+    { id: 'compact-divider-cmp_1', messageType: 'system', complete: true, content: '',
+      createTime: base + 2100, requestId: 'r1', extra: { isCompactDivider: true, compactStatus: 'completed' } },
+    { id: 'acp-asst-r1::ccmp_done', messageType: 'assistant', complete: true, isCancelled: true,
+      createTime: base + 3000, finishTime: base + 3200, requestId: 'r1', content: [{ type: 'text', text: '已停止' }] },
+  ]);
+  assert.equal(state.rounds, 1);
+  assert.equal(state.turns.length, 1);
+  assert.equal(state.turns[0].lastAssistantId, 'acp-asst-r1::ccmp_done', '没有用量的终态续写不能被旧快照 id 覆盖');
+});
+
+test('CodeDaddy 压缩后流式续写与已完成快照属于同一轮', () => {
+  const api = usageApi();
+  const now = Date.now();
+  const state = api.collectConversationUsage([
+    { id: 'user-1', messageType: 'user', complete: true, createTime: now - 30000, requestId: 'r1' },
+    { id: 'acp-asst-r1', messageType: 'assistant', complete: true, createTime: now - 28000, finishTime: now - 10000,
+      requestId: 'r1', usage: { inputTokens: 1000, outputTokens: 100 } },
+    { id: 'compact-divider-cmp_1', messageType: 'system', complete: true, content: '',
+      createTime: now - 9000, requestId: 'r1', extra: { isCompactDivider: true, compactStatus: 'completed' } },
+    { id: 'acp-asst-r1::ccmp_live', messageType: 'assistant', complete: false,
+      createTime: now - 2000, requestId: 'r1', usage: { inputTokens: 2000, outputTokens: 50 } },
+  ]);
+  assert.equal(state.rounds, 1);
+  assert.equal(state.turns.length, 1);
+  assert.equal(state.turns[0].index, state.liveTurn.index, '终态快照与流式续写共用同一轮次下标');
+  assert.equal(state.liveTurn.lastAssistantId, 'acp-asst-r1::ccmp_live');
+});
+
 test('缓存命中整项移除：宿主没有可信的命中率，就不留这个指标', () => {
   // 宿主只回报缓存读取/写入的 Token 数，命中率是本地算出来的，官方面板里没有这项。
   // 以前它只是一个永远不可见的设置项（行节点从来没被创建过），现在连开关一起删掉。
@@ -567,7 +639,7 @@ test('指标显隐集中在主题 Tab，打开方式是两段切换', () => {
   for (const key of keys) {
     assert.ok(injectSource.includes(`  ${key}Place: { store: 'wbs-usage-place-`), `${key} 缺少显隐登记`);
   }
-  assert.match(injectSource, /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ usageCard \+ panelCard \+ liteCard/);
+  assert.match(injectSource, /themePane\.innerHTML = avatarCard \+ fabCard \+ themeCard \+ wallpaperCard \+ usageCard \+ messageUsageCard \+ panelCard \+ liteCard/);
   assert.match(injectSource, /data-usage-transfer-root="1"/, '显示内容只保留一处双框列表');
   // 打开方式沿用「悬浮机器人」外观那套 chip 分段控件，默认悬浮。
   assert.match(injectSource, /wbs-theme-seg wbs-usage-mode-seg[\s\S]{0,240}data-usage-open-mode="hover"[\s\S]{0,120}悬浮</, '打开方式用 chip 分段，默认悬浮');
@@ -1066,7 +1138,8 @@ test('指标搬到每条回答末尾：每轮四项，最后一轮才带会话�
   assert.match(injectSource, /'本轮指标'/, '卡片标题是「本轮指标」而不是「本轮用量」');
   assert.doesNotMatch(injectSource, /'本轮用量'|'会话总计'/, '旧的「用量 / 总计」叫法全部换掉');
   assert.match(injectSource, /var liveTurn = state\.liveTurn \|\| null;/, '流式中的这一轮也出卡');
-  assert.match(injectSource, /liveTurn\.lastAssistantId \? byId\[liveTurn\.lastAssistantId\] : null/, '流式消息有 id 就按 id 对齐');
+  assert.match(injectSource, /var liveGroup = byBase\[baseIdOf\(liveTurn\.lastAssistantId\)\][\s\S]{0,220}liveGroup\[liveGroup\.length - 1\]/,
+    '流式消息按同一请求回答链的最后一条节点对齐');
   assert.match(injectSource, /if \(!liveAgent\) \{[\s\S]{0,260}agents\.length \? agents\[agents\.length - 1\] : null/, '流式消息还没 id 时挂到最后一条回答，本会话也能出卡');
   assert.match(injectSource, /if \(models\.length\) session\.appendChild\(usageMessageModelTable\(models\)\)/, '模型表只挂在最后一轮');
   assert.match(injectSource, /syncMessageUsageCards\(conversationUsage\.state\)/, '消息卡随每拍同步');
@@ -1429,7 +1502,8 @@ test('机器人入口只依赖输入工具条，空会话与固定状态都保�
   assert.equal(state.launcher.hidden, false, '固定时入口仍可见');
   const ready = injectSource.match(/var ready = conversationUsageEnabled && ensureUsageLauncher\(\);/);
   assert.ok(ready, '显隐只认功能开关与输入工具条，不拿输入区或会话作前提');
-  assert.match(injectSource, /if \(!conversationUsageEnabled \|\| !ensureUsageLauncher\(\)\)/, '同步入口不依赖选中会话');
+  assert.match(injectSource, /var windowReady = false;\s*if \(conversationUsageEnabled\) windowReady = ensureUsageLauncher\(\);/,
+    '同步入口不依赖选中会话，且小窗关闭不阻断消息卡链路');
   assert.match(injectSource, /\.wbs-usage-launcher\{[^']*visibility:visible;opacity:1/, '固定与悬浮状态都不能隐藏图标');
 });
 
@@ -1613,8 +1687,14 @@ test('打开方式复用悬浮机器人外观那套 chip 分段', () => {
 });
 
 test('会话指标是一个拨动开关，消息卡整卡跟随它', () => {
-  assert.match(injectSource, /<label class="wbs-ask-label" for="wbs-message-usage-enabled">会话指标<\/label>[\s\S]{0,200}<label class="wbs-switch"/,
-    '用开关而不是分段按钮');
+  const usageCardStart = injectSource.indexOf('var usageCard =');
+  const messageCardStart = injectSource.indexOf('var messageUsageCard =');
+  const panelCardStart = injectSource.indexOf('var panelCard =', messageCardStart);
+  const usageCardBlock = injectSource.slice(usageCardStart, messageCardStart);
+  const messageCardBlock = injectSource.slice(messageCardStart, panelCardStart);
+  assert.doesNotMatch(usageCardBlock, /wbs-message-usage-enabled/, '小窗卡片里不再混放会话指标开关');
+  assert.match(messageCardBlock, /wbs-pcard-title wbs-usage-card-head"><span>会话指标<\/span>[\s\S]{0,260}id="wbs-message-usage-enabled"/,
+    '会话指标在设置里是独立卡片标题，不是小窗卡片的附属行');
   assert.match(injectSource, /if \(!input \|\| input\.id !== 'wbs-message-usage-enabled'\) return;/, 'change 只认这一个开关');
   assert.match(injectSource, /setMessageUsageEnabled\(!!input\.checked\);/, '勾选直接落盘并重渲卡片');
   assert.match(injectSource, /if \(cardSwitch\) cardSwitch\.checked = !!messageUsageEnabled;/, '重开面板回填当前状态');

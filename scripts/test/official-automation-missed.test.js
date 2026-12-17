@@ -379,3 +379,68 @@ test('事务失败时不提前持久化漏跑台账，下次核对仍会重试',
   cleanup(fixture);
 });
 
+
+test('同一分组同一错过槽位只补跑一次，重复补跑被拒绝且不改库', async () => {
+  const fixture = openDatabase({ runtimeTable: true });
+  insert(fixture.raw, row({
+    next_run_at: new Date(2026, 11, 16, 9, 0, 0, 0).getTime(),
+    rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
+  }));
+  fixture.raw.prepare('INSERT INTO automation_runtime_state (automation_id, running, last_run_at) VALUES (?, 0, ?)')
+    .run('task-a', YESTERDAY_SLOT);
+  const engine = engineFor(fixture, { accounts: [UID_A] });
+  const listed = await engine.list(UID_A);
+  assert.equal(listed.groups[0].missed, true, '跳过今天的槽位要标已错过');
+  const groupId = listed.groups[0].id;
+  const first = await engine.runNow(groupId, UID_A);
+  assert.equal(first.manualRerun, true);
+  assert.equal(first.missedSlot, TODAY_SLOT);
+  assert.equal(first.manualRerunAt, NOW);
+  const after = await engine.list(UID_A);
+  assert.equal(after.groups[0].manualRerunAt, NOW, '补跑后列表要带补跑标记');
+  assert.equal(after.groups[0].missed, true, '宿主还没跑时本次槽位仍算错过');
+  assert.equal(after.groups[0].rerunBlocked, true, '同一槽位已补跑，按钮要拦住');
+  await assert.rejects(
+    () => engine.runNow(groupId, UID_A),
+    (error) => {
+      assert.equal(error.code, 'WBS_RERUN_ALREADY_DONE');
+      assert.match(error.message, /同一周期只补跑一次/);
+      return true;
+    }
+  );
+  const pushed = fixture.raw.prepare('SELECT next_run_at FROM automations WHERE id = ?').get('task-a');
+  assert.equal(pushed.next_run_at, NOW, '重复补跑不能再次改库');
+  const mappingFile = path.join(fixture.dir, 'official-automation-sync.json');
+  const saved = JSON.parse(fs.readFileSync(mappingFile, 'utf8'));
+  assert.equal(saved.__syncState.manualReruns[groupId].slot, TODAY_SLOT, '补跑记录要按分组与槽位持久化');
+  cleanup(fixture);
+});
+
+test('补跑事务失败时不持久化补跑标记，下一次还能重试', async () => {
+  const fixture = openDatabase({ runtimeTable: true });
+  insert(fixture.raw, row({
+    next_run_at: new Date(2026, 11, 16, 9, 0, 0, 0).getTime(),
+    rrule: 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0',
+  }));
+  fixture.raw.prepare('INSERT INTO automation_runtime_state (automation_id, running, last_run_at) VALUES (?, 0, ?)')
+    .run('task-a', YESTERDAY_SLOT);
+  const engine = engineFor(fixture, { accounts: [UID_A] });
+  const listed = await engine.list(UID_A);
+  const groupId = listed.groups[0].id;
+  const original = fixture.db.transaction;
+  fixture.db.transaction = async () => { throw new Error('写库失败'); };
+  await assert.rejects(() => engine.runNow(groupId, UID_A), /写库失败/);
+  fixture.db.transaction = original;
+  const mappingFile = path.join(fixture.dir, 'official-automation-sync.json');
+  const saved = JSON.parse(fs.readFileSync(mappingFile, 'utf8'));
+  const reruns = (saved.__syncState && saved.__syncState.manualReruns) || {};
+  assert.equal(reruns[groupId], undefined, '事务失败不能留下已补跑记录');
+  const retried = await engine.runNow(groupId, UID_A);
+  assert.equal(retried.manualRerun, true);
+  cleanup(fixture);
+});
+
+test('补跑去重错误码在 daemon 路由映射为 409', () => {
+  const daemon = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
+  assert.match(daemon, /error\.code === 'WBS_RERUN_ALREADY_DONE' \? 409 : 400/);
+});

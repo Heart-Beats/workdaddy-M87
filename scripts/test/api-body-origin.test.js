@@ -232,6 +232,9 @@ test('新增写接口与恢复接口都走统一本地鉴权，不能进入公�
     ['POST', '/api/sessions/duplicates/prune'],
     ['POST', '/api/automations/session-retention'],
     ['POST', '/api/official-automations/run-now'],
+    ['POST', '/api/client-temp'],
+    ['POST', '/api/storage/logs/cleanup'],
+    ['POST', '/api/storage/backups/cleanup'],
   ]) {
     assert.equal(sandbox.isApiRequestAuthorized({ method, headers: {} }, pathname), false, pathname + ' 无 token 必须 401');
     assert.equal(sandbox.isApiRequestAuthorized({ method, headers: token }, pathname), true, pathname + ' 带 token 应放行');
@@ -249,6 +252,9 @@ test('新增写接口与恢复接口都走统一本地鉴权，不能进入公�
     "req.method === 'POST' && p === '/api/sessions/duplicates/prune'",
     "req.method === 'POST' && p === '/api/automations/session-retention'",
     "req.method === 'POST' && p === '/api/official-automations/run-now'",
+    "req.method === 'POST' && p === '/api/client-temp'",
+    "req.method === 'POST' && p === '/api/storage/logs/cleanup'",
+    "req.method === 'POST' && p === '/api/storage/backups/cleanup'",
   ]) {
     const pos = daemon.indexOf(route);
     assert.ok(pos > authPos, '路由必须存在且位于统一鉴权之后: ' + route);

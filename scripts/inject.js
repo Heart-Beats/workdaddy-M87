@@ -502,6 +502,25 @@ function conversationUsageAutoContinue(message) {
   return /如果未完成.*继续执行/.test(compact);
 }
 
+// CodeDaddy 上下文压缩后宿主会投影出内部 user 消息：压缩摘要（isSummary / isCompactInternal）
+// 与自动续写（isCompactContinue）。它们由压缩流程生成，不是真人发起的新对话，不切轮。
+// 不同版本把标记放在消息顶层、extra、providerData 或 _meta，逐层探测。
+function conversationUsageInternalUser(message) {
+  if (conversationUsageRole(message) !== 'user') return false;
+  if (conversationUsageAutoContinue(message)) return true;
+  var nodes = [message, message.extra, message.providerData, message._meta, message.metadata];
+  for (var i = 0; i < nodes.length; i++) {
+    var node = nodes[i];
+    if (!node || typeof node !== 'object') continue;
+    if (node.isCompactInternal === true || node.isCompactContinue === true ||
+        node.isSummary === true || node.isCompactSummary === true ||
+        node.isCompacted === true || node.isMeta === true || node.skipRun === true ||
+        node.subCompactInternal === true || node.startsNewUserRequest === false ||
+        String(node.acpPromptMode || '').toLowerCase() === 'steer') return true;
+  }
+  return false;
+}
+
 function collectConversationUsage(messages, liveHints, timing, requestUsage) {
   var source = Array.isArray(messages) ? messages : [];
   var timingMap = timing && typeof timing === 'object' ? timing : null;
@@ -650,8 +669,12 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
       continue;
     }
     if (turnRole === 'user') {
-      var autoContinue = conversationUsageAutoContinue(turnMessage);
-      var startsNew = turnCount === 0 || (!autoContinue && lastEvent === 'assistant-terminal');
+      if (conversationUsageInternalUser(turnMessage)) {
+        // 压缩摘要与自动续写是宿主投影的内部消息：不切轮，也不改写上一事件状态。
+        turnAt.push(turnCount);
+        continue;
+      }
+      var startsNew = turnCount === 0 || lastEvent === 'assistant-terminal';
       if (startsNew) {
         turnCount++;
         turnStartIndex[turnCount] = t;
@@ -826,9 +849,13 @@ function collectConversationUsage(messages, liveHints, timing, requestUsage) {
     turn.outputMs += outputMs;
     if (credit === null) turn.creditKnown = false;
     else turn.credit += credit;
-    turn.lastAssistantIndex = item.index;
-    // 消息末尾的用量卡要靠回答消息 id 对齐宿主 DOM，同时记下本轮模型。
-    turn.lastAssistantId = String(message.id || '');
+    if (item.index >= turn.lastAssistantIndex || !turn.lastAssistantId) {
+      turn.lastAssistantIndex = item.index;
+      // 消息末尾的用量卡要靠回答消息 id 对齐宿主 DOM，同时记下本轮模型。
+      // 压缩后续写没有 usage 但已落终态时，终态循环已把 id 指向最后一条续写，
+      // 不能再被压缩前那份合并快照的旧 id 覆盖回去。
+      turn.lastAssistantId = String(message.id || '');
+    }
     turn.modelId = modelId;
     turn.modelName = modelName;
     if (finishedAt > turn.finishedAt) turn.finishedAt = finishedAt;
@@ -3461,7 +3488,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var n;
     if ((n = document.querySelector('.wbs-root'))) n.remove();
     if ((n = document.getElementById('wbs-window-logo'))) n.remove();
-    var st = document.querySelectorAll('.wbs-stash-inline, .wbs-stash-btn, .wbs-explore-inline, .wbs-explore-pop, #wbs-qp-insert-tooltip, .wbs-fork-button');
+    var st = document.querySelectorAll('.wbs-stash-inline, .wbs-stash-btn, .wbs-explore-inline, .wbs-explore-pop, .wbs-insp-pop, #wbs-qp-insert-tooltip, .wbs-fork-button');
     for (var i = 0; i < st.length; i++) st[i].remove();
     var nav = document.querySelectorAll('.wbs-message-nav-root');
     for (var ni = 0; ni < nav.length; ni++) nav[ni].remove();
@@ -4032,8 +4059,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '确认删除': 'Confirm delete',
     '客户端临时文件': 'Client temporary files',
     '仅清理当前客户端 7 天未修改的临时项目 保留近期文件和官方更新缓存 请先保存需要的临时产物并结束任务': 'Clean only temporary items unchanged for 7 days in this client. Recent files and official update caches are kept. Save any needed temporary work and end tasks first.',
-    '点击统计查看占用': 'Calculate to view usage',
-    '统计占用': 'Calculate usage',
     '下次启动清理': 'Clean on next launch',
     '取消清理': 'Cancel cleanup',
     '已安排 完全退出客户端并结束相关任务后 通过': 'Scheduled: fully quit the client and end related tasks, then launch through',
@@ -4151,6 +4176,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '自动化任务新建的会话只保留最近几次 更早的直接删除 该客户端没有回收站': 'Keep only the last few sessions created by automations; older ones are deleted immediately because this client has no recycle bin',
     '只清理没有标题也没有正文的会话 删除后无法恢复': 'Only sessions with no title and no content are removed; deletion cannot be undone',
     '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除': 'Keep only the last few sessions created by automations; older ones go to the recycle bin and are permanently deleted after 7 days',
+    '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条': 'Keep only the last few sessions created by automations; older ones go to the recycle bin and are permanently deleted after 7 days. The latest, running, and up to 5 recent failed sessions are never cleaned automatically',
+    '自动化任务新建的会话只保留最近几次 更早的直接删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条 该客户端没有回收站': 'Keep only the last few sessions created by automations; older ones are deleted immediately because this client has no recycle bin. The latest, running, and up to 5 recent failed sessions are never cleaned automatically',
+    '保留最近 0 次 仅清成功旧会话': 'Keep 0 runs; clean old successful sessions only',
+    '保留 0 次时只清理成功且非最近一次的旧会话': 'With Keep 0, only old successful sessions that are not the latest run are cleaned',
+    '只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后先进入回收站 7 天后永久删除': 'Only cleans sessions with no title and no actual messages that were created more than 24 hours ago. Deleted sessions go to the recycle bin and are removed after 7 days',
+    '只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后无法恢复': 'Only cleans sessions with no title and no actual messages that were created more than 24 hours ago; deletion cannot be undone',
+    '清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话': 'Clean sessions without a title or actual messages created more than 24 hours ago',
     '不自动清理': 'Keep all',
     '保留最近 0 次': 'Delete after each run',
     '保留最近 1 次': 'Keep last 1 run',
@@ -4202,7 +4234,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '这次执行时间已经过去 客户端没有执行': 'This run time has passed and the client did not run it',
     '补跑': 'Run now',
     '补跑定时任务': 'Run scheduled task now',
+    '把下次执行时间改到现在 客户端会尽快执行一次 同一周期只补跑一次': 'Move the next run time to now; the client runs it shortly. A missed slot can only be rerun once.',
     '把下次执行时间改到现在 客户端会尽快执行一次': 'Move the next run time to now; the client runs it shortly.',
+    '同一周期只补跑一次': 'A missed slot can only be rerun once',
+    '这次错过的执行已经补跑过 同一周期只补跑一次': 'This missed run was already requested; a missed slot can only be rerun once',
+    '已补跑': 'Rerun requested',
     '已请求补跑': 'Run requested',
     '补跑失败': 'Could not request a run',
     '任务列表': 'Task list',
@@ -4439,6 +4475,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '账号': 'Accounts', '主题': 'Theme', '会话': 'Sessions', '模型': 'Models', '增强': 'Enhance', '自动化': 'Automation', '电脑': 'Computer', '关于': 'About', '设置': 'Settings',
     '导出': 'Export', '导入': 'Import', '删除': 'Delete', '编辑': 'Edit', '保存': 'Save', '内置': 'Built-in', '取消': 'Cancel', '确定': 'Confirm', '确认': 'Confirm', '复制': 'Copy', '切换': 'Switch', '启用': 'Enable', '停用': 'Disable', '停止': 'Stop', '立即运行': 'Run now', '新建任务': 'New task', '刷新': 'Refresh', '步骤 JSON': 'Steps JSON', '任务说明': 'Task description', '任务名称': 'Task name', '调度': 'Schedule', '手动运行': 'Manual', '手动': 'Manual', '每小时': 'Hourly', '每天': 'Daily', '选择任务': 'Select tasks', '查看接口': 'View capabilities', '拾取元素': 'Pick element', '复制 XPath': 'Copy XPath', '运行中': 'Running', '已成功': 'Succeeded', '失败': 'Failed', '未运行': 'Not run', '页面加载完成': 'Page loaded', '账号切换完成': 'Account switched', '新自动化任务': 'New automation task', '任务已保存': 'Task saved', '任务已开始运行': 'Task started', '步骤 JSON 格式无效': 'Invalid steps JSON', '步骤 JSON 必须是数组': 'Steps JSON must be an array', '查看接口说明': 'View interface docs', '自动化接口协议': 'Automation interface protocol', '复制全部': 'Copy all', '接口协议已复制': 'Interface protocol copied', '暂无自动化任务': 'No automations yet', '编辑任务': 'Edit task', '触发方式': 'Trigger', '插入点击步骤': 'Insert click step', 'XPath 已复制': 'XPath copied', '点击步骤已插入': 'Click step inserted', '请先拾取元素': 'Pick an element first', '加载自动化失败': 'Failed to load automations', '读取接口失败': 'Failed to read interfaces', '批量操作失败': 'Batch operation failed', '删除失败': 'Delete failed', '确认删除该任务': 'Delete this task?', '执行': 'Apply', '已拾取': 'Picked', '运行失败': 'Run failed', ' 副本': ' (copy)', '查看提示词': 'View prompt', '交给 {brand} 创建': 'Ask {brand} to create', '正在打开新任务': 'Opening a new task…', '已创建新会话 WorkBuddy 完成后任务会自动出现': 'New session created. The task will appear after WorkBuddy finishes.', 'WorkBuddy 创建失败': 'WorkBuddy creation failed', '加载示例失败': 'Failed to load examples', '暂无示例': 'No examples available', '运行日志': 'Run logs', '暂无运行日志': 'No run logs yet', '开始时间': 'Started', '结束时间': 'Finished', '捕获错误': 'Caught error', '暂无执行日志': 'No execution log entries', '执行日志': 'Execution log', '尚未结束': 'Still running',
     '暂存提示词': 'Stash prompt', '已暂存到会话页': 'Stashed to the Sessions pane', '发送': 'Send', '删除': 'Delete', '暂存': 'Stashed', '当前会话': 'This session', '全部会话': 'All sessions', '请先切换到对应会话': 'Switch to that session first', '请先切换到对应会话再发送': 'Switch to that session before sending', '暂存详情读取失败': 'Failed to load stashed prompt', '暂存已保存': 'Stash saved', '引用文本': 'Quote text', '快捷短语': 'Quick phrases', '点击后发送': 'Send on click', '仅插入到对话框': 'Insert into dialog only', '拖动排序': 'Drag to reorder', '排序失败:': 'Reorder failed:', '插入失败:': 'Insert failed:', '编辑 →': 'Edit →', '新增': 'Add', '批量操作': 'Batch actions', '批量管理': 'Batch manage', '全选': 'Select all', '取消全选': 'Deselect all', '已选 0': 'Selected 0',
+    '灵感暂存': 'Idea stash', '灵感': 'Idea', '直接发送': 'Send now', '立即发送': 'Send now', '灵感已发送': 'Idea sent', '灵感已删除': 'Idea deleted', '再次点击确认删除该灵感 删除后不可恢复': 'Click again to confirm deleting this idea. This cannot be undone.', '删除失败': 'Delete failed', '填入失败': 'Fill failed', '实时保存': 'Autosaved', '完成': 'Done', '填入': 'Fill', '当前会话暂无灵感 输入内容后可存入': 'No ideas in this session yet. Type something to save one.', '每会话最多 5 条': 'Up to 5 per session', '增强': 'Enhance', '撤回': 'Revert', '增强中': 'Enhancing', '增强失败': 'Enhance failed', '原文': 'Original', '已增强': 'Enhanced', '存为灵感': 'Save as idea', '已存入灵感': 'Saved to ideas', '存为灵感失败': 'Failed to save idea', '存为灵感失败 {error}': 'Failed to save idea {error}', '灵感内容为空': 'Idea is empty', '灵感详情读取失败': 'Failed to load idea', '灵感已保存': 'Idea saved', '保存失败': 'Save failed', '操作失败': 'Operation failed', '灵感已满': 'Idea stash is full', '每会话最多 5 条灵感 请先删除': 'Up to 5 ideas per session. Delete one first.', '每会话最多 5 条 跨账号可用 点击正文填入 发送后自动删除': 'Up to 5 per session, available across accounts. Click the text to fill; sending deletes it.', '该会话暂无灵感 在输入框点灵感按钮即可存入': 'No ideas in this session yet. Click the idea button in the input box to save one.', '增强会调用官方增强 消耗当前账号额度 结果可随时撤回': 'Enhance uses the official feature and consumes the current account quota. Results can be reverted anytime.', '未读到增强结果 请确认官方增强是否生效后重试': 'No enhanced result. Confirm the official enhance worked and retry.', '对话持续回复中 请稍后再增强': 'Reply in progress. Enhance again shortly.', '增强成功': 'Enhanced', '已撤回 恢复原文': 'Reverted to original', '填入输入框': 'Fill input box', '灵感已填入输入框': 'Idea filled into input box', '存入当前输入': 'Save current input', '输入框为空 无法存入灵感': 'Input is empty  nothing to save', '暂无灵感 输入内容后点 存入当前输入': 'No ideas yet  type something and click Save current input',
     '分支到新会话': 'Start a new conversation here', '从这里开始新会话': 'Start a new conversation here', '复制到这条回复为止的聊天内容 在当前工作区继续聊 原会话不变': 'Copy the conversation up to this reply into a new conversation in the current workspace. The original stays unchanged.', '正在创建分支会话': 'Creating branch session…', '分支会话已创建 正在打开': 'Branch created. Opening…', '分支会话已创建 但无法自动打开 请在会话列表中查找': 'Branch created but could not open automatically. Check the sessions list.', '新会话未出现在列表中 请在会话列表中查找': 'The new session is not listed yet. Check the sessions list.', '无法确认所选消息的分支位置 请稍后重试': 'Cannot confirm this reply position. Try again shortly.', '分支失败: ': 'Branch failed: ',
     '账号汇总': 'Account summary', '账号数': 'Accounts', '总积分': 'Total credits', '手机': 'Phone', '有效期至': 'Expires', '当前使用中': 'Currently active', '隐藏敏感信息': 'Mask sensitive info', '显示明文': 'Show plaintext', '登录新账号': 'Log in a new account', '没有可导出的账号备份': 'No account backups to export', '还没有备份账号 打开或登录一次 {brand} 后会自动备份 也可以点右上角账号互通导入其他产品已登录的账号': 'No account backups yet. Open or log in to {brand} once and check again later; you can also import accounts already signed in on other products via Account bridge in the top-right corner.',
     '软件渲染 闪屏兼容': 'Software rendering (flicker workaround)',
@@ -4475,7 +4512,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '暂不支持毛玻璃主题': 'Frosted glass theme is not supported', '默认': 'Default', 'WorkDaddy 主题': 'WorkDaddy theme', '毛玻璃': 'Frosted glass', '护眼绿': 'Eye-care green', '赛博紫': 'Cyber purple', '主题外观': 'Theme appearance', '壁纸': 'Wallpaper', '头像': 'Avatar', '自定义壁纸': 'Custom wallpaper', '背景蒙版': 'Background overlay', '背景毛玻璃': 'Background blur', '恢复默认': 'Restore default', '恢复官方头像': 'Restore official avatar',
     '加载中': 'Loading…', '读取中': 'Reading…', '正在读取设置': 'Reading settings…', '查询中': 'Checking…', '暂无快捷短语': 'No quick phrases', '暂无快捷短语 点击 + 新增添加': 'No quick phrases. Click + Add to create one.', '当前还未添加模型': 'No models added yet', '还没有模型备份': 'No model backups yet', '当前筛选下没有会话': 'No sessions match the current filter', '该空间还没有会话': 'No sessions in this space yet', '未命名空间': 'Untitled space', '暂无进行中的会话': 'No active sessions', '暂无官方壁纸': 'No built-in wallpapers', '还没有自定义壁纸 先上传一张': 'No custom wallpapers yet. Upload one to start.', '壁纸加载中': 'Loading wallpapers…', '壁纸加载失败 daemon 不可达': 'Wallpaper loading failed (daemon unavailable)',
     '发送失败: ': 'Send failed: ', '发送失败': 'Send failed', '打开面板失败: ': 'Could not open panel: ', '设置失败: ': 'Settings failed: ', '设置失败': 'Settings failed', '请求失败': 'Request failed', '操作失败': 'Operation failed', '读取文件失败': 'Could not read file', '复制失败': 'Copy failed', '复制失败: ': 'Copy failed: ', '删除失败: ': 'Delete failed: ', '删除失败': 'Delete failed', '切换失败: ': 'Switch failed: ', '应用主题失败: ': 'Could not apply theme: ', '蒙版设置失败: ': 'Overlay setting failed: ', '毛玻璃设置失败: ': 'Blur setting failed: ', '诊断设置保存失败: ': 'Could not save diagnostics setting: ', '无法连接本地服务: ': 'Cannot connect to local service: ', '请确认守护进程已运行': 'Make sure the daemon is running', '请求构造失败: ': 'Request could not be built: ', '客户端接口定义异常 请重启或更新客户端': 'The client API definition is invalid. Restart or update the client',
-    '执行中': 'Running', '已停用': 'Disabled', '示例': 'Examples', '手动触发': 'Manual trigger', '等待触发': 'Waiting for trigger', '上次已完成': 'Last completed', '上次失败': 'Last failed', '上次已停止': 'Last stopped', '停止本次执行': 'Stop this run', '手动任务无需自动触发': 'Manual tasks do not need automatic triggers', '启用自动触发': 'Enable automatic triggers', '成长计划连续活跃天数': 'Consecutive active days in Growth Plan', '活跃天数读取失败': 'Unable to read active days', '正在读取活跃天数': 'Loading active days', '活跃 ': 'Active ', '此任务由事件或定时自动触发 无需手动运行': 'This task runs automatically on its event or schedule', '当前客户端不支持成长活跃查询': 'Growth activity is unavailable in this client',
+    '执行中': 'Running', '已停用': 'Disabled', '示例': 'Examples', '手动触发': 'Manual trigger', '等待触发': 'Waiting for trigger', '上次已完成': 'Last completed', '上次失败': 'Last failed', '上次已停止': 'Last stopped',
+    '失败阶段 ': 'Failure stage: ', '准备会话': 'Preparing session', '调用模型': 'Calling model', '执行任务': 'Running task',
+    '原因 ': 'Reason: ', '连续失败 {n} 次': '{n} failures in a row', '最近 {n} 次运行连续失败': 'The last {n} runs failed in a row',
+    '模型通道返回不完整 请检查模型配置或稍后重试': 'The model channel returned an incomplete list. Check the model settings or try again later.',
+    '模型没有返回内容 请检查模型后重试': 'The model returned no content. Check the model and try again.',
+    '任务执行完成但没有输出内容 请展开日志查看': 'The task finished without output. Expand the logs for details.',
+    '会话创建或发送失败 请检查客户端后重试': 'Could not create or send the session. Check the client and try again.',
+    '模型未就绪 请检查模型选择或稍后重试': 'The model is not ready. Check the selected model or try again later.',
+    '网络连接失败 请检查网络后重试': 'Network connection failed. Check the network and try again.',
+    '等待超时 请稍后重试': 'Timed out waiting for a response. Try again later.',
+    '登录状态失效 请重新登录账号': 'Sign-in expired. Sign in to the account again.',
+    '请求过于频繁 请稍后重试': 'Too many requests. Try again later.',
+    '客户端页面未就绪 请确认客户端窗口已打开后重试': 'The client page is not ready. Make sure the client window is open and try again.',
+    '任务已手动停止': 'The task was stopped manually',
+    '准备会话失败 请检查客户端后重试': 'Could not prepare the session. Check the client and try again.',
+    '调用模型失败 请稍后重试': 'Could not call the model. Try again later.',
+    '执行任务失败 请展开日志查看原因': 'The task failed. Expand the logs to see why.', '停止本次执行': 'Stop this run', '手动任务无需自动触发': 'Manual tasks do not need automatic triggers', '启用自动触发': 'Enable automatic triggers', '成长计划连续活跃天数': 'Consecutive active days in Growth Plan', '活跃天数读取失败': 'Unable to read active days', '正在读取活跃天数': 'Loading active days', '活跃 ': 'Active ', '此任务由事件或定时自动触发 无需手动运行': 'This task runs automatically on its event or schedule', '当前客户端不支持成长活跃查询': 'Growth activity is unavailable in this client',
     "天": "days", " 日": " day",
     "定时已结束": "Schedule ended",
     "定时方式": "Schedule",
@@ -5176,6 +5229,42 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '共享会话池已开启 请先关闭共享会话池': 'Shared pool is on Turn off the shared pool first',
     '已连接 {n} 项 切换账号时会同步过去': 'Connected {n} items Sessions will sync on account switch',
     '有 {n} 项连接失败': 'Could not connect {n} items',
+    // —— 电脑页占用清理卡（日志 备份 客户端数据 临时文件统计）——
+    '占用清理': 'Storage cleanup',
+    '统计本机客户端和运行数据占用 清理前先列出清单并确认': 'Shows storage used by the client and local runtime data. Review the list and confirm before cleaning.',
+    '正在统计': 'Calculating…',
+    '统计完成': 'Calculated',
+    '统计于 {time}': 'Calculated at {time}',
+    '保留当前日志 只清理旧的轮转日志和过期更新日志': 'Keeps current logs. Only rotated logs and expired update logs are cleaned.',
+    '正在统计运行日志': 'Calculating runtime logs…',
+    '正在统计备份': 'Calculating backups…',
+    '正在统计客户端数据': 'Calculating client data…',
+    '统计失败 请重新刷新': 'Could not calculate. Refresh again.',
+    '包含会话同步备份 共享池备份和模型备份 只清理旧的同步备份 保留待恢复备份和最近一份': 'Includes session sync backups, shared pool backups and model backups. Only old sync backups are cleaned; recovery backups and the latest one are kept.',
+    '客户端数据': 'Client data',
+    '仅展示 不提供清理': 'Read only, no cleanup',
+    '清理旧日志': 'Clean old logs',
+    '清理旧备份': 'Clean old backups',
+    '没有可清理的旧日志': 'No old logs to clean',
+    '没有可清理的旧备份 共享池备份和模型备份保留不清理': 'No old backups to clean. Shared pool backups and model backups are kept.',
+    '清理旧日志失败 请重试': 'Could not clean old logs. Try again.',
+    '清理旧备份失败 请重试': 'Could not clean old backups. Try again.',
+    '保留待恢复的备份和最近一份同步备份 其余已结束或超过 30 天的旧备份会被清理': 'Recovery backups and the latest sync backup are kept. Finished backups and those older than 30 days are cleaned.',
+    '读取存储占用失败 请重试': 'Could not read storage usage. Try again.',
+    '清理请求无效': 'Invalid cleanup request',
+    '保留份数必须是 0 到 100 的整数': 'Keep count must be an integer from 0 to 100',
+    '保留天数必须在 1 到 365 之间': 'Keep days must be between 1 and 365',
+    '占用 {size} 共 {n} 个文件 可清理 {cleanable} 共 {m} 个旧文件': 'Used {size}, {n} files, {cleanable} cleanable across {m} old files',
+    '占用 {size} 共 {n} 个文件 可清理 {cleanable} 共 {m} 项': 'Used {size}, {n} files, {cleanable} cleanable across {m} items',
+    '占用 {size} 共 {n} 个文件 仅展示 不提供清理': 'Used {size}, {n} files, read only',
+    '会话转录 {transcripts} 附属数据 {ancillary}': 'Conversations {transcripts}, attached data {ancillary}',
+    ' 统计不完整': ' Partial scan',
+    ' 共 ': ' · ',
+    ' 个文件': ' files',
+    '旧日志 {n}': 'Old log {n}',
+    '旧备份 {n}': 'Old backup {n}',
+    '已清理 {n} 个旧日志 释放 {size}': 'Cleaned {n} old logs, freed {size}',
+    '已清理 {n} 个旧备份 释放 {size}': 'Cleaned {n} old backups, freed {size}',
   };
   function wbsSystemLanguage() {
     var value = String((navigator && (navigator.language || navigator.userLanguage)) || '').toLowerCase();
@@ -5514,21 +5603,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '<path d="M2.06 12.35C3.2 8.1 7.6 5 12 5s8.8 3.1 9.94 7.35a.5.5 0 0 1 0 .3C20.8 16.9 16.4 20 12 20s-8.8-3.1-9.94-7.35a.5.5 0 0 1 0-.3z"/>' +
     '<circle cx="12" cy="12" r="3"/><line x1="4.2" y1="5.6" x2="19.8" y2="18.4"/></svg>';
 
-  // 暂存提示词按钮图标：纯色「标签」图标（实心填充风，非线条）；fill 用 currentColor 跟随按钮文字色（主题适配）
+  // 灵感暂存按钮图标：纯色「灯泡」图标（实心填充风）；fill 用 currentColor 跟随按钮文字色（主题适配）
   var STASH_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" xmlns="http://www.w3.org/2000/svg">' +
-    '<path d="M21.41 11.58l-9-9C12.05 2.22 11.55 2 11 2H4a2 2 0 0 0-2 2v7c0 .55.22 1.05.59 1.42l9 9c.36.36.86.58 1.41.58.55 0 1.05-.22 1.41-.59l7-7c.37-.36.59-.86.59-1.41 0-.55-.22-1.06-.59-1.42zM5.5 7C4.67 7 4 6.33 4 5.5S4.67 4 5.5 4 7 4.67 7 5.5 6.33 7 5.5 7z"/>' +
-    '<circle cx="5.5" cy="5.5" r="1.5" fill="currentColor"/>' +
+    '<path d="M12 2a7 7 0 0 0-4.2 12.6c.62.47 1.06 1.14 1.2 1.9h6c.14-.76.58-1.43 1.2-1.9A7 7 0 0 0 12 2z"/>' +
+    '<rect x="9.2" y="17.6" width="5.6" height="1.7" rx=".85"/>' +
+    '<rect x="10.2" y="20.3" width="3.6" height="1.5" rx=".75"/>' +
     '</svg>';
 
   // 探索菜单按钮图标（对话气泡矢量图，fill 跟随按钮文字色；尺寸与暂存按钮图标一致 16）
   var EXPLORE_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor">' +
     '<path fill="currentColor" d="M19 3a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H7.333L4 21.5c-.824.618-2 .03-2-1V6a3 3 0 0 1 3-3h14Zm-8 9H8a1 1 0 1 0 0 2h3a1 1 0 1 0 0-2Zm5-4H8a1 1 0 0 0-.117 1.993L8 10h8a1 1 0 0 0 .117-1.993L16 8Z"/></svg>';
-  // CodeBuddy 的工具栏使用细线图标，保留原有标签和对话气泡的含义。
+  // CodeBuddy 的工具栏使用细线图标，保留「灵感灯泡」的含义。
   var NATIVE_STASH_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<path d="M3 4a1 1 0 0 1 1-1h7l10 10a1.4 1.4 0 0 1 0 2l-6 6a1.4 1.4 0 0 1-2 0L3 11Z"/><circle cx="7.5" cy="7.5" r="1.5"/></svg>';
+    '<path d="M9 18h6"/><path d="M10 21h4"/><path d="M12 3a6 6 0 0 0-3.6 10.8c.75.56 1.28 1.34 1.48 2.2h4.24c.2-.86.73-1.64 1.48-2.2A6 6 0 0 0 12 3Z"/></svg>';
   var NATIVE_EXPLORE_SVG =
     '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<path d="M5 3h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H8l-5 3V5a2 2 0 0 1 2-2Z"/><path d="M7 8h10M7 13h6"/></svg>';
@@ -6282,8 +6372,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function setMessageUsageEnabled(enabled) {
       messageUsageEnabled = !!enabled;
       try { localStorage.setItem(MESSAGE_USAGE_ENABLED_KEY, messageUsageEnabled ? '1' : '0'); } catch (_) {}
-      if (!messageUsageEnabled) removeUsageMessageCards();
-      else syncMessageUsageCards(conversationUsage.state);
+      if (!messageUsageEnabled) {
+        removeUsageMessageCards();
+        if (!conversationUsageEnabled) stopUsageTicker();
+        return;
+      }
+      syncMessageUsageCards(conversationUsage.state);
+      // 之前小窗与会话指标同时关闭时整条数据链路是停的，重新打开要立刻补一拍。
+      conversationUsage.lastSyncAt = 0;
+      syncConversationUsage(true);
     }
     // 消息卡是一整块：本轮指标、会话指标、模型列表都跟着上面那一个开关走。
     // 不再拆成三个可关的子项——本轮指标就是会话指标的首行，拆开只会出现
@@ -11572,8 +11669,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!popover.hidden) setUsageDetailOpen(false, { preservePinned: true });
         launcher.classList.remove('is-live');
         if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.classList.remove('is-live');
-        stopUsageTicker();
-        removeUsageMessageCards();
+        // 小窗关了不等于会话指标也要停：消息卡还有自己的开关，两个都关才停表。
+        if (!conversationUsageEnabled && !messageUsageEnabled) stopUsageTicker();
+        else if (messageUsageEnabled) startUsageTicker();
         return;
       }
       // 按模型把记住的窗口与强度写回宿主：放在分区渲染之前，滑条这一拍
@@ -12935,20 +13033,74 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       var lastTurn = latestUsageTurn(state);
       var accent = usageCardAccent();
+      var liveTurn = state.liveTurn || null;
+      // 等待回答的间隙（calls=0 且没有消息 id）只有 0 用量，没有值得展示的读数，
+      // 却会按位置抢占最后一条已完成回答的节点，把那张卡换成 '__live__'。CodeDaddy
+      // 的 webview 在等待期反复增删回答占位节点，被抢占的卡因此反复 replaceChild，
+      // 挂在它上面的会话指标就「不断消失又出现」。等待期不挂卡，会话指标稳定留在
+      // 最后一张完成卡；真正开始 streaming（calls=1）再按 id / 位置挂卡。
+      if (liveTurn && !liveTurn.calls && !liveTurn.lastAssistantId) liveTurn = null;
+      var liveTurnBase = liveTurn && liveTurn.lastAssistantId ? String(liveTurn.lastAssistantId).split('::')[0] : '';
+      var liveTurnIndexKey = liveTurn && liveTurn.index !== undefined && liveTurn.index !== null &&
+        Number.isFinite(Number(liveTurn.index)) ? String(liveTurn.index) : '';
+      // 压缩前的终态快照和压缩后的流式续写属于同一轮：只由 liveTurn 出卡（挂在最终续写节点），
+      // 旧节点不再保留一张「本轮指标」，否则压缩分隔符上方会多出一张像是独立轮次的卡。
+      if (liveTurn) {
+        turns = turns.filter(function (turn) {
+          if (!turn) return false;
+          if (liveTurnIndexKey && String(turn.index) === liveTurnIndexKey) return false;
+          if (liveTurnBase && turn.lastAssistantId &&
+              String(turn.lastAssistantId).split('::')[0] === liveTurnBase) return false;
+          return true;
+        });
+      }
       var byId = Object.create(null);
       for (var ai = 0; ai < agents.length; ai++) {
         var agentId = agents[ai].getAttribute('data-message-id') ||
           agents[ai].getAttribute('data-discussion-message-id');
         if (agentId && !byId[agentId]) byId[agentId] = agents[ai];
       }
+      // 同一个请求在上下文压缩后会投影出 base 与多段 ::ccmp_ 续写节点：
+      // 卡片只认这条链上的最后一条回答节点，链上的 base 与中间续写不重复挂卡。
+      var agentIdOf = function (node) {
+        if (!node || typeof node.getAttribute !== 'function') return '';
+        return node.getAttribute('data-message-id') ||
+          node.getAttribute('data-discussion-message-id') || '';
+      };
+      var baseIdOf = function (id) {
+        return String(id || '').split('::')[0] || '';
+      };
+      var byBase = Object.create(null);
+      var agentBases = [];
+      for (var bi = 0; bi < agents.length; bi++) {
+        var agentBase = baseIdOf(agentIdOf(agents[bi]));
+        agentBases.push(agentBase);
+        if (!agentBase) continue;
+        if (!byBase[agentBase]) byBase[agentBase] = [];
+        byBase[agentBase].push(agents[bi]);
+      }
+      var agentForMessage = function (id) {
+        if (!id) return null;
+        var group = byBase[baseIdOf(id)];
+        if (group && group.length) return group[group.length - 1];
+        return byId[id] || null;
+      };
+      var reservedBases = Object.create(null);
+      var reserveBase = function (id) {
+        var base = baseIdOf(id);
+        if (base) reservedBases[base] = true;
+      };
+      if (liveTurn) reserveBase(liveTurn.lastAssistantId);
       // 先按 id 一一配对；一条都对不上（整段消息都没有 id）时按顺序从末尾对齐。
       var assignments = [];
       var assignedAgents = [];
       for (var ti = 0; ti < turns.length; ti++) {
-        var matchAgent = byId[turns[ti].lastAssistantId] || null;
-        if (!matchAgent) continue;
+        var matchAgent = agentForMessage(turns[ti].lastAssistantId);
+        if (!matchAgent || assignedAgents.indexOf(matchAgent) >= 0) continue;
         assignments.push({ agent: matchAgent, turn: turns[ti] });
         assignedAgents.push(matchAgent);
+        reserveBase(turns[ti].lastAssistantId);
+        reserveBase(agentIdOf(matchAgent));
       }
       if (!assignments.length && turns.length && agents.length) {
         var pairCount = Math.min(turns.length, agents.length);
@@ -12964,6 +13116,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 之前这些轮次直接被丢掉，宿主卡被当孤儿移除，固定展开的会话指标就跟着
       // 在两张卡之间来回闪；把剩余轮次按先后顺序配给尚未占用的节点，
       // 让卡片身份每一拍都稳定，会话指标不再搬家。
+      // 已经在 DOM 里有归属（命中同一 base 链，或属于进行中的 liveTurn）的节点
+      // 不参与补配，避免把旧轮次的卡挂到别的轮次压缩前的旧节点上。
       if (assignments.length && assignments.length < turns.length) {
         var freeTurns = [];
         for (var ft = 0; ft < turns.length; ft++) {
@@ -12973,7 +13127,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           }
           if (!matched) freeTurns.push(turns[ft]);
         }
-        var freeAgents = agents.filter(function (node) { return assignedAgents.indexOf(node) < 0; });
+        var freeAgents = agents.filter(function (node, index) {
+          if (assignedAgents.indexOf(node) >= 0) return false;
+          var base = agentBases[index] || baseIdOf(agentIdOf(node));
+          return !base || !reservedBases[base];
+        });
         var pairLen = Math.min(freeTurns.length, freeAgents.length);
         for (var pk = 0; pk < pairLen; pk++) {
           var pairedAgent = freeAgents[freeAgents.length - 1 - pk];
@@ -12983,15 +13141,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       // 流式轮次：有的宿主在生成期间还不给消息 id，这时挂到最后一条回答上；
       // 它永远抢到「会话指标」那一块，回答写完后卡片原地变成完成态。
-      var liveTurn = state.liveTurn || null;
-      // 等待回答的间隙（calls=0 且没有消息 id）只有 0 用量，没有值得展示的读数，
-      // 却会按位置抢占最后一条已完成回答的节点，把那张卡换成 '__live__'。CodeDaddy
-      // 的 webview 在等待期反复增删回答占位节点，被抢占的卡因此反复 replaceChild，
-      // 挂在它上面的会话指标就「不断消失又出现」。等待期不挂卡，会话指标稳定留在
-      // 最后一张完成卡；真正开始 streaming（calls=1）再按 id / 位置挂卡。
-      if (liveTurn && !liveTurn.calls && !liveTurn.lastAssistantId) liveTurn = null;
       if (liveTurn) {
-        var liveAgent = liveTurn.lastAssistantId ? byId[liveTurn.lastAssistantId] : null;
+        var liveAgent = null;
+        if (liveTurn.lastAssistantId) {
+          var liveGroup = byBase[baseIdOf(liveTurn.lastAssistantId)];
+          liveAgent = liveGroup && liveGroup.length ? liveGroup[liveGroup.length - 1] : (byId[liveTurn.lastAssistantId] || null);
+        }
         if (!liveAgent) {
           var freeAgents = agents.filter(function (node) { return assignedAgents.indexOf(node) < 0; });
           liveAgent = freeAgents.length ? freeAgents[freeAgents.length - 1] : (agents.length ? agents[agents.length - 1] : null);
@@ -15146,7 +15301,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (perf) perf.syncRuns++;
       conversationUsage.lastSyncAt = syncNow;
       // 入口只跟输入工具条走，不依赖选中会话；工具条重建时按钉住状态恢复。
-      if (!conversationUsageEnabled || !ensureUsageLauncher()) {
+      // daddy小窗 与 会话指标 是两个独立开关：关掉小窗只收起入口与浮层，
+      // 消息卡继续按自己的开关刷新；两个都关掉才停整条链路。
+      var windowReady = false;
+      if (conversationUsageEnabled) windowReady = ensureUsageLauncher();
+      if (!windowReady) {
         if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
         if (conversationUsage.launcher) {
           conversationUsage.launcher.hidden = true;
@@ -15159,9 +15318,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         hideUsageSliderConfig();
         // 工具条只是短暂重建，钉住状态是用户选择，不能在这里改内存或落盘；
         // 等工具条回来后会按 pinned 自动恢复常显。
+      }
+      if (!conversationUsageEnabled && !messageUsageEnabled) {
         stopUsageTicker();
         bindUsageController(null);
         conversationUsage.surface = null;
+        conversationUsage.state = null;
         removeUsageMessageCards();
         return;
       }
@@ -15174,7 +15336,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         conversationUsage.themeDarkFlag = darkNow;
         applyUsageSliderStyle();
       }
-      ensureUsageNodes();
+      if (windowReady) ensureUsageNodes();
       var surface = usageSurface();
       conversationUsage.surface = surface;
       var nextSurfaceId = String(surface && surface.id || '');
@@ -15246,7 +15408,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
       // 工具条重建后按落盘的钉住状态恢复常显，避免「内存已取消、刷新又复活」。
-      if (conversationUsage.pinned && conversationUsage.popover && conversationUsage.popover.hidden) {
+      if (windowReady && conversationUsage.pinned && conversationUsage.popover && conversationUsage.popover.hidden) {
         setUsageDetailOpen(true);
       }
       // 宿主消息不再变化时，子智能体可能还在收尾：每拍按节流补一次摘要拉取，
@@ -15254,6 +15416,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       refreshUsageSubagentUsage();
       // 宿主虚拟列表会反复重建消息节点；每拍补一次卡片，卡片自身用签名跳过无变化重绘。
       syncMessageUsageCards(conversationUsage.state);
+      // 小窗关闭时消息卡仍需要秒表推进流式耗时；renderConversationUsage 早退时
+      // 不会走到 startUsageTicker，这里按会话指标开关补一次。
+      if (messageUsageEnabled) startUsageTicker();
     }
     function setConversationUsageEnabled(enabled) {
       conversationUsageEnabled = !!enabled;
@@ -15835,21 +16000,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (enhancePane) enhancePane.remove();
     }
 
-    // ===== 暂存提示词：内联到「发送按钮」左侧，尺寸与发送按钮一致 =====
-    // 显隐策略：直接监听 WorkBuddy 自己的「发送按钮」禁用态——输入框为空时发送按钮被禁用，
-    // 此时隐藏暂存按钮；有内容（文字/图片/附件）时发送按钮可用，暂存按钮出现。
-    // 这样无需自己去扫描 Slate 编辑器，和官方发送按钮行为完全一致。
+    // ===== 暂存提示词（灵感暂存）：图标按钮，内联到操作栏最左 =====
+    // 显隐策略见 shouldShowStash：有真实会话输入框即显示（空输入框也显示）。
     var stashBtn = document.createElement('div');
-    stashBtn.className = 'wbs-stash-inline' + (CAPS.nativeComposer ? ' wbs-composer-native' : '');
+    stashBtn.className = 'wbs-stash-inline wbs-stash-icon-only' + (CAPS.nativeComposer ? ' wbs-composer-native' : '');
     stashBtn.style.display = 'none';
     stashBtn.setAttribute('role', 'button');
     stashBtn.setAttribute('tabindex', '0');
-    stashBtn.title = '暂存提示词';
-    stashBtn.innerHTML = '<span class="wbs-stash-ico">' + (CAPS.nativeComposer ? NATIVE_STASH_SVG : STASH_SVG) + '</span><span class="wbs-stash-txt">暂存提示词</span>';
+    // 不设 title（否则会出原生悬浮提示）；只保留无障碍名称。悬浮不再滑出文字。
+    stashBtn.setAttribute('aria-label', '灵感暂存');
+    stashBtn.setAttribute('aria-expanded', 'false');
+    stashBtn.innerHTML = '<span class="wbs-stash-ico">' + (CAPS.nativeComposer ? NATIVE_STASH_SVG : STASH_SVG) + '</span><span class="wbs-stash-txt">灵感暂存</span>';
     applyI18n(stashBtn);
     // 防输入框失焦：点击按钮时不把焦点从输入框抢走（退格/打字持续有效）
     stashBtn.addEventListener('mousedown', function (e) { e.preventDefault(); });
-    listen(stashBtn, 'mouseenter', syncNativeStashLabelWidth);
+    // 悬浮出现/收起：与快捷短语一致，移入按钮即弹出，移出后 120ms 收起（浮层内悬停保持）。
+    stashBtn.addEventListener('mouseenter', function () { cancelInspClose(); openInspPopover(); });
+    stashBtn.addEventListener('mouseleave', function () { scheduleInspClose(); });
+    stashBtn.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); saveComposerToInspiration(); }
+    });
     if (!CAPS.stashPrompt) stashBtn.style.display = 'none';
 
     // 探索菜单按钮：复用暂存提示词按钮的样式类（同款圆钮），hover 不变宽；悬浮弹出菜单
@@ -15943,6 +16113,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function close() { cancelClose(); popup.classList.remove('is-open'); button.setAttribute('aria-expanded', 'false'); if (onClose) onClose(); }
       function open() {
         cancelClose();
+        // 灵感暂存与快捷短语互斥：悬浮/打开任一个时立刻收起另一个，避免两窗重叠。
+        if (typeof closeInspPopover === 'function') closeInspPopover();
         var rect = button.getBoundingClientRect();
         if (!button.isConnected || !rect.width || !rect.height) return close();
         var width = popup.getBoundingClientRect().width;
@@ -16076,7 +16248,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       renderExploreOptions();
       syncStash(); // 刷新输入框两个按钮的显隐（受开关影响）
       // 暂存列表也受同一个开关控制：关掉时立即收起，打开时重新取一次。
-      if (sessionsPane && sessionsPane.dataset.built) loadStashRecords();
+      if (sessionsPane && sessionsPane.dataset.built) { loadStashRecords(); loadInspRecords(); }
     }
     function syncSessionModule() {
       api('/api/session-module').then(function (d) {
@@ -16097,6 +16269,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           stashUi.loadSeq = (stashUi.loadSeq || 0) + 1;
           var sc = sessionsPane && sessionsPane.querySelector('#wbs-stash-card');
           if (sc) sc.hidden = true;
+          inspUi.loadSeq = (inspUi.loadSeq || 0) + 1;
+          var ic = sessionsPane && sessionsPane.querySelector('#wbs-insp-card');
+          if (ic) ic.hidden = true;
         }
         applySessionModule(d);
       }).catch(function (e) {
@@ -16649,21 +16824,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function removeStash() {
       stashBtn.style.display = 'none';
     }
-    // 是否在欢迎页（wb-home-page 或 main-content--welcome 存在即欢迎页）：
-    // 用户要求欢迎页不展示暂存提示词按钮（欢迎页输入框只是快速提问入口，不需要暂存）。
+    // 是否有真实会话输入框：会话输入区（conversation-input / cr-input-box / 输入区容器）内的可见编辑器。
+    // 这是区分「会话页输入框」与「欢迎页快速提问框」的可靠判据，与 positionStash 的锚点条件一致。
+    function hasRealSessionComposer() {
+      var ed = findComposer();
+      return !!(ed && isComposerAnchorVisible(ed) &&
+        ed.closest('.conversation-input, .cr-input-box, [class*="_input-area-container_"]'));
+    }
+    // 是否在欢迎页：只有「命中欢迎页标记」且「没有真实会话输入框」才算欢迎页。
+    // 新建对话时欢迎页节点可能尚未卸载、但真实输入框已经挂载并可输入，此时必须按会话页处理，
+    // 否则会出现「开了灵感暂存、已经在输入框打字，按钮却不显示」的问题。
     function isWelcomePage() {
       try {
-        return !!(document.querySelector('.wb-home-page') || document.querySelector('.main-content--welcome'));
+        var marked = !!(document.querySelector('.wb-home-page') || document.querySelector('.main-content--welcome'));
+        return marked && !hasRealSessionComposer();
       } catch (_) { return false; }
     }
-    // 是否该显示暂存按钮：直接看真正输入框是否有内容（修后 findComposer 不再误命中消息历史）。
-    // WorkBuddy v5.3.8：空输入框下官方发送按钮 DOM 上不显式设置 disabled / is-disabled，
-    // 显隐完全由「输入框是否有内容」决定，isSendDisabled 在空状态下检测不到。
-    // 欢迎页一律不显示。
+    // 是否该显示灵感按钮（Q7）：有真实会话输入框的聊天页（含新建的空会话）恒显示，
+    // 不再要求输入框有内容——灵感库本来就要「有内容才能存」，但按钮入口必须始终可点。
+    // 纯欢迎页（只有静态快速提问入口）不显示。
     function shouldShowStash() {
       if (isWelcomePage()) return false;
-      var ed = findComposer();
-      return composerHasContent(ed);
+      return hasRealSessionComposer();
     }
     var stashSyncThrottle;
     function syncStash() {
@@ -16672,6 +16854,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         stashBtn.remove();
         exploreBtn.remove();
         exploreMenu.close();
+        closeInspPopover();
         return;
       }
       clearTimeout(stashSyncThrottle);
@@ -16683,6 +16866,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           exploreBtn.style.display = 'none';
           exploreMenu.close();
           exploreBtn.classList.add('wbs-menu-closed');
+          closeInspPopover();
           return;
         }
         // 探索按钮常驻（若「快捷短语」开关开着）：不等输入框有内容，只要定位到操作栏就常显
@@ -16696,6 +16880,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           syncNativeStashLabelWidth();
         } else {
           stashBtn.style.display = 'none';
+          closeInspPopover();
         }
       }, 30);
     }
@@ -16732,13 +16917,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       rowObserver.observe(row, { childList: true, attributes: true, attributeFilter: ['class'], subtree: false });
     }
     var lastStashSessionId = null;
+    var lastInspSessionId = null;
     // 切会话安全：暂存签名按会话独立存储(stashedBySession)，切换不丢失；
     // 标签同步只对当前会话生效（syncQueueTags 内按 sessionId 过滤），旧会话的标签由面板重渲染自然清除。
     function guardSessionChange() {
       try {
         var a = window.__wbsAdapter;
         var sid = a && a.currentActiveSessionId;
-        if (sid) lastStashSessionId = sid;
+        if (sid) {
+          lastStashSessionId = sid;
+          // 灵感按会话隔离：切到新会话时刷新灵感卡片，展示该会话自己的灵感。
+          if (sid !== lastInspSessionId) {
+            lastInspSessionId = sid;
+            try { loadInspRecords(); } catch (_) {}
+          }
+        }
       } catch (e) {}
     }
 
@@ -18769,13 +18962,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         api('/api/breadcrumb', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ msg: msg }) }).catch(function () {});
       } catch (e) {}
     }
-    listen(stashBtn, 'click', function () {
-      // 官方入队仍在处理中时，无论看门狗是否已恢复按钮外观，都不允许
-      // 再发起第二次 enqueue；否则冷启动慢响应会把同一提示词写入两次。
-      if (stashBusy || stashInFlight) return;
-      crumb('click:start');
-      var content = getComposerContent();
-      if (!content) { return; }
+    listen(stashBtn, 'click', function (event) {
+      if (event) { event.preventDefault(); if (event.stopPropagation) event.stopPropagation(); }
+      crumb('click:insp-save');
+      // 悬浮负责弹出灵感列表；点击按钮直接把当前输入框内容存为灵感，不打开新窗口。
+      saveComposerToInspiration();
+      return;
       stashBusy = true;
       stashBtn.style.opacity = '0.6';
       // 看门狗：15s 内未完成强制解锁——WorkBuddy 队列 Promise 可能永不 settle，避免按钮永久"卡死"
@@ -22015,6 +22207,27 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var at = Number(run.finishedAt || run.startedAt);
         return label + (at ? ' ' + new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '');
       }
+      function failureStageLabel(stage) {
+        return ({ prepare_session: '准备会话', model_call: '调用模型', execute_task: '执行任务' })[String(stage || '')] || '';
+      }
+      function runFailureInfo(run) {
+        if (!run || run.status !== 'failed') return null;
+        var stage = failureStageLabel(run.failureStage);
+        var reason = String(run.failureReason || '').trim();
+        if (!reason && run.error) reason = String(run.error).replace(/\r\n?/g, '\n').split('\n')[0].trim().slice(0, 160);
+        if (!stage && !reason) return null;
+        return { stage: stage, reason: reason };
+      }
+      function consecutiveFailureCount(taskId) {
+        var list = (automationState.runs || []).filter(function (item) { return item && item.taskId === taskId && item.status !== 'running'; })
+          .sort(function (a, b) { return Number(b.startedAt || 0) - Number(a.startedAt || 0); });
+        var count = 0;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].status === 'failed') count++;
+          else break;
+        }
+        return count;
+      }
       function runFor(taskId) { var latest = null; for (var i = 0; i < automationState.runs.length; i++) { var item = automationState.runs[i]; if (item.taskId !== taskId) continue; if (item.status === 'running') return item; if (!latest || Number(item.startedAt || 0) > Number(latest.startedAt || 0)) latest = item; } return latest; }
       function selectedIds() { return Object.keys(automationState.selected).filter(function (id) { return automationState.selected[id]; }); }
       function allSelected() { return automationState.tasks.length > 0 && automationState.tasks.every(function (task) { return automationState.selected[task.id]; }); }
@@ -22065,12 +22278,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var action = running ? '<button type="button" class="wbs-auto-icon is-running' + (stopping ? ' is-stopping' : '') + '" data-auto-stop="' + escAttr(run.id) + '" title="' + (stopping ? '正在停止' : '停止本次执行') + '" aria-label="' + (stopping ? '正在停止' : '停止本次执行') + '" aria-busy="true"' + (stopping ? ' disabled' : '') + '>' + (stopping ? AUTO_STOPPING_SVG : AUTO_STOP_SVG) + '</button>'
             : task.manualRunnable ? '<button type="button" class="wbs-auto-icon" data-auto-run="' + escAttr(task.id) + '" title="立即运行" aria-label="立即运行">' + MODEL_ENABLE_SVG + '</button>' : '';
           var update = typeof updateForTask === 'function' ? updateForTask(task) : null;
+          var failInfo = runFailureInfo(run);
+          var failTitle = failInfo
+            ? ((failInfo.stage ? '失败阶段 ' + failInfo.stage + ' ' : '') + (failInfo.reason ? '原因 ' + failInfo.reason : '')).trim()
+            : '';
+          var failLine = failInfo
+            ? '<div class="wbs-auto-fail-line"' + (failTitle ? ' title="' + escAttr(failTitle) + '"' : '') + '>' +
+              (failInfo.stage ? '<span class="wbs-auto-fail-stage">' + esc(failInfo.stage) + '</span>' : '') +
+              (failInfo.reason ? '<span class="wbs-auto-fail-reason">' + esc(failInfo.reason) + '</span>' : '') + '</div>'
+            : '';
+          var streak = consecutiveFailureCount(task.id);
+          var streakLine = streak >= 2
+            ? '<span class="wbs-auto-fail-chip" title="' + escAttr('最近 ' + streak + ' 次运行连续失败') + '">' + esc('连续失败 ' + streak + ' 次') + '</span>'
+            : '';
+          var lastLabel = lastRunLabel(run);
+          var lastRunHtml = lastLabel
+            ? '<span class="wbs-auto-last-run' + (run.status === 'failed' ? ' failed' : '') + '"' + (failTitle ? ' title="' + escAttr(failTitle) + '"' : '') + '>' + esc(lastLabel) + '</span>'
+            : '';
           row.innerHTML = '<div class="wbs-auto-row-head">' + check + '<div class="wbs-auto-name"' + (wbsBuiltinAutomationText(task, 'name') ? '' : ' data-wbs-i18n-skip="1"') + ' title="' + escAttr(task.name) + '">' + esc(task.name) + (update ? '<span class="wbs-auto-update-badge">有新版</span>' : '') + '</div>' +
             '<button type="button" class="wbs-auto-review" data-auto-review="' + escAttr(task.id) + '" title="安全评估"' + (automationState.reviewingId ? ' disabled' : '') + '>' + (automationState.reviewingId === task.id ? '评估中' : '安全评估') + '</button>' +
             '<label class="wbs-switch wbs-auto-enabled" title="' + (task.manualRunnable ? '手动任务无需自动触发' : '启用自动触发') + '"' + (task.manualRunnable || task.compatible === false ? ' hidden' : '') + '><input type="checkbox" data-auto-enabled="' + escAttr(task.id) + '" aria-label="启用自动触发"' + (task.enabled ? ' checked' : '') + '><span class="wbs-switch-slider"></span></label></div>' +
             (task.description ? '<div class="wbs-auto-description"' + (wbsBuiltinAutomationText(task, 'description') ? '' : ' data-wbs-i18n-skip="1"') + ' title="' + escAttr(task.description) + '">' + esc(task.description) + '</div>' : '') +
             '<div class="wbs-auto-row-foot"><div class="wbs-auto-details"><div class="wbs-auto-triggers" aria-label="触发方式">' + triggerBadgesHtml(task) + '</div><div class="wbs-auto-state-line"><span class="wbs-auto-state ' + stateClass + '">' + esc(taskStatusLabel(task, run, stopping)) + '</span>' +
-            (lastRunLabel(run) ? '<span class="wbs-auto-last-run' + (run.status === 'failed' ? ' failed' : '') + '">' + esc(lastRunLabel(run)) + '</span>' : '') + '</div></div><div class="wbs-auto-actions">' + action +
+            lastRunHtml + streakLine + '</div>' + failLine + '</div><div class="wbs-auto-actions">' + action +
             '<button type="button" class="wbs-auto-icon" data-auto-logs="' + escAttr(task.id) + '" title="运行日志" aria-label="运行日志">' + AUTO_LOG_SVG + '</button><button type="button" class="wbs-auto-icon" data-auto-edit="' + escAttr(task.id) + '" title="编辑" aria-label="编辑">' + MODEL_EDIT_SVG + '</button><button type="button" class="wbs-auto-icon" data-auto-copy="' + escAttr(task.id) + '" title="复制" aria-label="复制">' + MODEL_COPY_SVG + '</button><button type="button" class="wbs-auto-icon danger" data-auto-delete="' + escAttr(task.id) + '" title="删除" aria-label="删除">' + TRASH_SVG + '</button></div></div>';
           list.appendChild(row);
         });
@@ -22086,7 +22316,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               task.compatible, task.manualRunnable, task.schedule, task.trigger];
           }),
           (runs || []).map(function (run) {
-            return [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.stopRequested];
+            return [run.id, run.taskId, run.status, run.phase, run.startedAt, run.finishedAt, run.error, run.failureStage, run.failureReason, run.stopRequested];
           }),
           accountContext ? [accountContext.unknown, accountContext.scoped, accountContext.reason, accountContext.degraded] : null,
         ]);
@@ -22435,6 +22665,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             var started = document.createElement('span'); started.textContent = (WBS_LANGUAGE === 'en' ? 'Started: ' : '开始时间 ') + new Date(Number(run.startedAt || 0)).toLocaleString(WBS_LANGUAGE === 'en' ? 'en-US' : 'zh-CN'); facts.appendChild(started);
             var finished = document.createElement('span'); finished.textContent = (WBS_LANGUAGE === 'en' ? 'Finished: ' : '结束时间 ') + (run.finishedAt ? new Date(Number(run.finishedAt)).toLocaleString(WBS_LANGUAGE === 'en' ? 'en-US' : 'zh-CN') : (WBS_LANGUAGE === 'en' ? 'Still running' : '尚未结束')); facts.appendChild(finished);
             item.appendChild(facts);
+            if (run.status === 'failed') {
+              var failRun = runFailureInfo(run);
+              if (failRun) {
+                var failRow = document.createElement('div'); failRow.className = 'wbs-auto-log-fail';
+                if (run.error) failRow.title = String(run.error);
+                if (failRun.stage) {
+                  var stageSpan = document.createElement('span'); stageSpan.className = 'wbs-auto-log-stage';
+                  stageSpan.textContent = '失败阶段 ' + failRun.stage; failRow.appendChild(stageSpan);
+                }
+                if (failRun.reason) {
+                  var reasonSpan = document.createElement('span'); reasonSpan.className = 'wbs-auto-log-reason';
+                  reasonSpan.textContent = failRun.reason; failRow.appendChild(reasonSpan);
+                }
+                item.appendChild(failRow);
+              }
+            }
             var pre = document.createElement('pre'); pre.className = 'wbs-auto-log-output'; pre.textContent = (run.logs || []).map(function (entry) { return new Date(Number(entry.at || 0)).toLocaleTimeString(WBS_LANGUAGE === 'en' ? 'en-US' : 'zh-CN') + '  ' + String(entry.message || ''); }).join('\n') || (WBS_LANGUAGE === 'en' ? 'No execution log entries' : '暂无执行日志'); item.appendChild(pre);
             list.appendChild(item);
           });
@@ -22637,9 +22883,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 否则会把 WorkBuddy 的「7 天后永久删除」原样搬过去，误导用户。
       var retentionIsCodeDaddy = CAPS.automationRecycleBin === false;
       var retentionTitle = retentionIsCodeDaddy
-        ? '自动化任务新建的会话只保留最近几次 更早的直接删除 该客户端没有回收站'
-        : '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除';
-      automationPane.innerHTML = '<div class="wbs-pcard wbs-auto-card"><div class="wbs-auto-toolbar"><div class="wbs-pcard-title">自动化<span class="wbs-pcard-sub" id="wbs-auto-count"></span></div><button type="button" class="wbs-auto-textbtn" id="wbs-auto-cap">自动化接口协议 V3</button><div class="wbs-auto-toolbar-actions"><div class="wbs-auto-normal-actions" id="wbs-auto-normal-actions"><button class="wbs-sess-bbtn wbs-auto-pick-btn is-loading" type="button" id="wbs-auto-discover" disabled>' + AUTO_DISCOVER_SVG + '<span>正在发现</span></button><button class="wbs-sess-bbtn wbs-auto-pick-btn" type="button" id="wbs-auto-pick">' + AUTO_PICK_SVG + '<span>拾取元素</span></button><div class="wbs-auto-right-actions"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-create">让 ' + esc(WBS_BRAND) + ' 帮我创建</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch">批量操作</button></div></div><div class="wbs-auto-batch-actions" id="wbs-auto-batch-actions" style="display:none"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-select-all">全选</button><span class="wbs-auto-batch-count" id="wbs-auto-batch-count">已选 0</span><button class="wbs-sess-bbtn" type="button" id="wbs-auto-export" disabled>' + EXPORT_ICON + '<span>导出</span></button><button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-auto-batch-apply">' + TRASH_SVG + '<span>删除选中</span></button><button class="wbs-sess-bbtn wbs-auto-batch-cancel" type="button" id="wbs-auto-batch-cancel">取消</button></div></div></div><div class="wbs-sess-official-scope wbs-auto-retention" id="wbs-auto-retention"><span class="wbs-sess-flabel">自动化会话</span><select class="wbs-sess-select wbs-sess-scope-select" id="wbs-auto-retention-select" aria-label="自动化会话保留次数" title="' + escAttr(retentionTitle) + '"><option value="off">不自动清理</option><option value="0">保留最近 0 次</option><option value="1">保留最近 1 次</option><option value="2">保留最近 2 次</option><option value="3">保留最近 3 次</option><option value="4">保留最近 4 次</option><option value="5">保留最近 5 次</option></select><button class="wbs-sess-bbtn" type="button" id="wbs-auto-clean-empty" title="清理没有标题也没有正文的会话">清理空壳会话</button></div><div class="wbs-auto-list" id="wbs-auto-list"></div></div>';
+        ? '自动化任务新建的会话只保留最近几次 更早的直接删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条 该客户端没有回收站'
+        : '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条';
+      automationPane.innerHTML = '<div class="wbs-pcard wbs-auto-card"><div class="wbs-auto-toolbar"><div class="wbs-pcard-title">自动化<span class="wbs-pcard-sub" id="wbs-auto-count"></span></div><button type="button" class="wbs-auto-textbtn" id="wbs-auto-cap">自动化接口协议 V3</button><div class="wbs-auto-toolbar-actions"><div class="wbs-auto-normal-actions" id="wbs-auto-normal-actions"><button class="wbs-sess-bbtn wbs-auto-pick-btn is-loading" type="button" id="wbs-auto-discover" disabled>' + AUTO_DISCOVER_SVG + '<span>正在发现</span></button><button class="wbs-sess-bbtn wbs-auto-pick-btn" type="button" id="wbs-auto-pick">' + AUTO_PICK_SVG + '<span>拾取元素</span></button><div class="wbs-auto-right-actions"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-create">让 ' + esc(WBS_BRAND) + ' 帮我创建</button><button class="wbs-sess-bbtn" type="button" id="wbs-auto-batch">批量操作</button></div></div><div class="wbs-auto-batch-actions" id="wbs-auto-batch-actions" style="display:none"><button class="wbs-sess-bbtn" type="button" id="wbs-auto-select-all">全选</button><span class="wbs-auto-batch-count" id="wbs-auto-batch-count">已选 0</span><button class="wbs-sess-bbtn" type="button" id="wbs-auto-export" disabled>' + EXPORT_ICON + '<span>导出</span></button><button class="wbs-sess-bbtn wbs-sess-delbtn" type="button" id="wbs-auto-batch-apply">' + TRASH_SVG + '<span>删除选中</span></button><button class="wbs-sess-bbtn wbs-auto-batch-cancel" type="button" id="wbs-auto-batch-cancel">取消</button></div></div></div><div class="wbs-sess-official-scope wbs-auto-retention" id="wbs-auto-retention"><span class="wbs-sess-flabel">自动化会话</span><select class="wbs-sess-select wbs-sess-scope-select" id="wbs-auto-retention-select" aria-label="自动化会话保留次数" title="' + escAttr(retentionTitle) + '"><option value="off">不自动清理</option><option value="0">保留最近 0 次 仅清成功旧会话</option><option value="1">保留最近 1 次</option><option value="2">保留最近 2 次</option><option value="3">保留最近 3 次</option><option value="4">保留最近 4 次</option><option value="5">保留最近 5 次</option></select><button class="wbs-sess-bbtn" type="button" id="wbs-auto-clean-empty" title="清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话">清理空壳会话</button></div><div class="wbs-auto-list" id="wbs-auto-list"></div></div>';
       automationPane.querySelector('#wbs-auto-export').addEventListener('click', exportAutomationTasks);
       automationPane.querySelector('#wbs-auto-pick').addEventListener('click', startPicker);
       automationPane.querySelector('#wbs-auto-cap').addEventListener('click', showCapabilities);
@@ -22728,11 +22974,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             });
             var lines = [
               wbsCleanupTr(retentionIsCodeDaddy
-                ? '自动化任务新建的会话只保留最近几次 更早的直接删除 该客户端没有回收站'
-                : '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除'),
+                ? '自动化任务新建的会话只保留最近几次 更早的直接删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条 该客户端没有回收站'
+                : '自动化任务新建的会话只保留最近几次 更早的移到回收站 7 天后永久删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条'),
               wbsCleanupTr('仅清理自动化任务记录的旧会话 不影响手动创建的会话'),
               wbsCleanupTr('将清理 ' + total + ' 个旧会话'),
             ];
+            if (keep === 0) lines.push(wbsCleanupTr('保留 0 次时只清理成功且非最近一次的旧会话'));
             var more = '';
             if (total > rows.length || (preview && (preview.listTruncated || preview.hasMore))) {
               more = wbsCleanupTr('仅列出前 ' + rows.length + ' 个 共 ' + total + ' 个');
@@ -22776,8 +23023,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               return { title: wbsCleanupTr('空壳会话 ' + String(item.id || '')), sub: sub };
             });
             var lines = [retentionIsCodeDaddy
-              ? wbsCleanupTr('只清理没有标题也没有正文的会话 删除后无法恢复')
-              : wbsCleanupTr('只清理没有标题也没有正文的会话 删除后先进入回收站 7 天后永久删除')];
+              ? wbsCleanupTr('只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后无法恢复')
+              : wbsCleanupTr('只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后先进入回收站 7 天后永久删除')];
             lines.push(wbsCleanupTr('将清理 ' + total + ' 个空壳会话'));
             var more = '';
             if (total > rows.length) more = wbsCleanupTr('仅列出前 ' + rows.length + ' 个 共 ' + total + ' 个');
@@ -23416,6 +23663,667 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         toast('操作失败 ' + (error.message || error), true, root);
       }).then(function () { stashUi.busyKey = ''; });
     }
+
+    /* ===== 灵感暂存（inspiration）前端：仅当前会话、最多 5 条、悬浮列表 ===== */
+    var INSP_LIMIT = 5;
+    var inspUi = {
+      // 与快捷短语区分：灵感只属于当前会话，不提供全部会话视图和范围切换。
+      data: null,          // { conversationId, limit, records:[] }
+      loadSeq: 0,
+      busyKey: '',
+      tipTexts: Object.create(null),   // key -> 悬浮预览全文（按需读取，缓存）
+      tipPending: Object.create(null), // key -> 进行中的详情请求
+      delArmedKey: '',                 // 已进入二次确认态的删除图标 key（与账号页删除同款两击确认）
+      delArmedTimer: null,
+    };
+    function inspCurrentSessionId() {
+      return currentStashSessionId();
+    }
+    function inspRecordByKey(key) {
+      var records = (inspUi.data && inspUi.data.records) || [];
+      for (var i = 0; i < records.length; i++) {
+        if (records[i] && String(records[i].key || '') === String(key)) return records[i];
+      }
+      return null;
+    }
+    /* ---- 灵感浮层：与快捷短语一致，鼠标悬浮在输入框灵感图标上即贴按钮上方弹出，移开收起 ---- */
+    var inspPop = null;
+    var inspCloseTimer = null;
+    var inspSendTip = null;
+    function cancelInspClose() {
+      if (inspCloseTimer) { clearTimeout(inspCloseTimer); inspCloseTimer = null; }
+    }
+    // 指针是否真的停在按钮/浮层上（以浏览器真实 :hover 为准，合成事件不算）。
+    // 编辑态里列表重渲染会重建 DOM，浏览器可能重复派发 mouseenter，若据此取消关闭，
+    // 鼠标移出后浮层会一直挂在输入框上；用 :hover 兜底只认真正悬停。
+    function pointerInsideInsp() {
+      try {
+        if (stashBtn && stashBtn.matches && stashBtn.matches(':hover')) return true;
+        if (inspPop && inspPop.root && inspPop.root.matches && inspPop.root.matches(':hover')) return true;
+      } catch (_) {}
+      return false;
+    }
+    function scheduleInspClose() {
+      cancelInspClose();
+      inspCloseTimer = setTimeout(function () {
+        inspCloseTimer = null;
+        if (!inspPop || !inspPop.open) return;
+        if (pointerInsideInsp()) return;
+        closeInspPopover();
+      }, 120);
+    }
+    function inspPopMarkup() {
+      return '<div class="wbs-explore-card wbs-insp-pop-card">' +
+        '<div class="wbs-insp-pop-head">' +
+          '<strong class="wbs-insp-pop-title">灵感暂存</strong>' +
+          '<span class="wbs-insp-pop-count" id="wbs-insp-pop-count">0/5</span>' +
+          '<button class="wbs-insp-pop-close" type="button" id="wbs-insp-pop-close" aria-label="关闭">' +
+            '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>' +
+          '</button>' +
+        '</div>' +
+        '<div class="wbs-insp-pop-list" id="wbs-insp-pop-list"></div>' +
+      '</div>';
+    }
+    function positionInspPopover() {
+      if (!inspPop || !inspPop.root || !stashBtn || !stashBtn.isConnected) return;
+      var r = stashBtn.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      var root = inspPop.root;
+      var viewW = window.innerWidth || 0;
+      var viewH = window.innerHeight || 0;
+      var w = root.offsetWidth || 300;
+      var h = root.offsetHeight || 0;
+      var left = Math.max(8, Math.min(Math.max(8, viewW - w - 8), r.left + r.width / 2 - w / 2));
+      var bottom = Math.max(8, viewH - r.top + 10);
+      if (h && viewH - bottom - h < 8) {
+        // 上方空间不足时贴到按钮下方，避免浮层顶出视口。
+        root.style.top = Math.max(8, Math.min(viewH - h - 8, r.bottom + 8)) + 'px';
+        root.style.bottom = 'auto';
+      } else {
+        root.style.top = 'auto';
+        root.style.bottom = bottom + 'px';
+      }
+      root.style.left = left + 'px';
+      root.style.right = 'auto';
+    }
+    function ensureInspPopover() {
+      if (inspPop && inspPop.root && inspPop.root.isConnected) return inspPop;
+      var pop = document.createElement('div');
+      pop.className = 'wbs-explore-pop wbs-insp-pop';
+      pop.setAttribute('role', 'dialog');
+      pop.setAttribute('aria-label', '灵感暂存');
+      pop.innerHTML = inspPopMarkup();
+      mountPersistentOverlay(pop);
+      inspPop = { root: pop, open: false };
+      pop.addEventListener('click', onInspCardClick);
+      // 立即发送按钮悬浮提示：与快捷短语插入提示同一套小气泡样式，挂在 body 覆盖层。
+      var sendTip = document.createElement('span');
+      sendTip.className = 'wbs-telemetry-tooltip wbs-qp-insert-tooltip wbs-insp-send-tooltip';
+      sendTip.id = 'wbs-insp-send-tooltip';
+      sendTip.setAttribute('role', 'tooltip');
+      sendTip.textContent = '立即发送';
+      mountPersistentOverlay(sendTip);
+      applyI18n(sendTip);
+      inspSendTip = sendTip;
+      var onDocDown = function (event) {
+        if (!inspPop || !inspPop.open) return;
+        var t = event.target;
+        if (inspPop.root.contains(t) || (stashBtn && stashBtn.contains(t))) return;
+        closeInspPopover();
+      };
+      var onDocKey = function (event) {
+        if (event.key === 'Escape' && inspPop && inspPop.open) {
+          event.preventDefault();
+          closeInspPopover();
+        }
+      };
+      var onViewport = function () { hideInspSendTip(); if (inspPop && inspPop.open) positionInspPopover(); };
+      // 浮层自身 hover 保持：鼠标移入浮层取消收起，移出后延时收起。
+      var onPopEnter = function () { if (pointerInsideInsp()) cancelInspClose(); };
+      var onPopLeave = function () { hideInspSendTip(); scheduleInspClose(); };
+      var sendBtnAt = function (target) {
+        return target && target.closest ? target.closest('[data-insp-direct-send],[data-insp-del]') : null;
+      };
+      var onPopPointerOver = function (event) {
+        var btn = sendBtnAt(event.target);
+        if (btn && pop.contains(btn)) showInspSendTip(btn);
+      };
+      var onPopPointerOut = function (event) {
+        var btn = sendBtnAt(event.target);
+        if (!btn) return;
+        var to = event.relatedTarget;
+        if (to && btn.contains(to)) return;
+        hideInspSendTip();
+      };
+      var onPopFocusIn = function (event) {
+        var btn = sendBtnAt(event.target);
+        if (btn && pop.contains(btn)) showInspSendTip(btn);
+      };
+      var onPopFocusOut = function (event) {
+        if (sendBtnAt(event.target)) hideInspSendTip();
+      };
+      var onPopScroll = function () { hideInspSendTip(); };
+      pop.addEventListener('pointerover', onPopPointerOver);
+      pop.addEventListener('pointerout', onPopPointerOut);
+      pop.addEventListener('focusin', onPopFocusIn);
+      pop.addEventListener('focusout', onPopFocusOut);
+      pop.addEventListener('scroll', onPopScroll, true);
+      // 兜底：编辑态里 DOM 重渲染等情况下 mouseleave 可能丢失，指针真正离开浮层/按钮时
+      // （以 mousemove 的 target 与 :hover 为准）也要安排收起，否则浮层会一直挂在输入框上。
+      var onDocMove = function (event) {
+        if (!inspPop || !inspPop.open) return;
+        var t = event.target;
+        if (t && t.closest && (t.closest('.wbs-insp-pop') || t.closest('.wbs-stash-inline'))) {
+          cancelInspClose();
+          return;
+        }
+        if (!inspCloseTimer && !pointerInsideInsp()) scheduleInspClose();
+      };
+      document.addEventListener('mousemove', onDocMove, true);
+      // 窗口失焦（切到别的应用/桌面）时收起并落盘编辑内容，避免浮层一直悬在输入框上。
+      var onWinBlur = function () { if (inspPop && inspPop.open) closeInspPopover(); };
+      pop.addEventListener('mouseenter', onPopEnter);
+      pop.addEventListener('mouseleave', onPopLeave);
+      window.addEventListener('blur', onWinBlur);
+      document.addEventListener('mousedown', onDocDown, true);
+      document.addEventListener('keydown', onDocKey, true);
+      window.addEventListener('resize', onViewport);
+      var dispose = function () {
+        cancelInspClose();
+        disarmInspDelete();
+        hideInspSendTip();
+        pop.removeEventListener('mouseenter', onPopEnter);
+        pop.removeEventListener('mouseleave', onPopLeave);
+        pop.removeEventListener('pointerover', onPopPointerOver);
+        pop.removeEventListener('pointerout', onPopPointerOut);
+        pop.removeEventListener('focusin', onPopFocusIn);
+        pop.removeEventListener('focusout', onPopFocusOut);
+        pop.removeEventListener('scroll', onPopScroll, true);
+        window.removeEventListener('blur', onWinBlur);
+        document.removeEventListener('mousemove', onDocMove, true);
+        document.removeEventListener('mousedown', onDocDown, true);
+        document.removeEventListener('keydown', onDocKey, true);
+        window.removeEventListener('resize', onViewport);
+        if (inspSendTip === sendTip) {
+          sendTip.classList.remove('is-visible');
+          if (sendTip.parentNode) sendTip.parentNode.removeChild(sendTip);
+          inspSendTip = null;
+        }
+        if (inspPop && inspPop.root === pop) {
+          pop.classList.remove('is-open');
+          if (pop.parentNode) pop.parentNode.removeChild(pop);
+          inspPop = null;
+        }
+      };
+      registerDisposer(dispose);
+      applyI18n(pop);
+      return inspPop;
+    }
+    function openInspPopover() {
+      if (!sessState.stash || !shouldShowStash()) return;
+      // 与快捷短语互斥：打开灵感浮层时同步收起快捷短语浮层及其提示，避免两个窗口重叠。
+      if (exploreMenu && typeof exploreMenu.close === 'function') exploreMenu.close();
+      cancelInspClose();
+      var p = ensureInspPopover();
+      p.open = true;
+      p.root.classList.add('is-open');
+      if (stashBtn) stashBtn.setAttribute('aria-expanded', 'true');
+      // 先用当前会话已加载的数据即时渲染，避免弹出瞬间空白，再向后端取最新列表。
+      if (inspUi.data) renderInspRecords(inspUi.data);
+      positionInspPopover();
+      loadInspRecords();
+    }
+    function closeInspPopover() {
+      cancelInspClose();
+      disarmInspDelete();
+      if (!inspPop) return;
+      // 关闭只收 UI，不依赖任何保存请求，杜绝浮层卡在展开态。
+      var wasOpen = !!inspPop.open;
+      inspPop.open = false;
+      if (inspPop.root) {
+        inspPop.root.classList.remove('is-open');
+        var tips = inspPop.root.querySelectorAll('.wbs-insp-tip.is-visible');
+        for (var i = 0; i < tips.length; i++) tips[i].classList.remove('is-visible');
+        var bodies = inspPop.root.querySelectorAll('.wbs-insp-tip-body');
+        for (var j = 0; j < bodies.length; j++) bodies[j].scrollTop = 0;
+      }
+      hideInspSendTip();
+      if (stashBtn) stashBtn.setAttribute('aria-expanded', 'false');
+      if (!wasOpen) return;
+    }
+    function toggleInspPopover() {
+      if (inspPop && inspPop.open) closeInspPopover();
+      else openInspPopover();
+    }
+    // 存入当前输入框内容为一条灵感：点击输入框灵感按钮直接调用（无浮层底部按钮）。
+    function saveComposerToInspiration() {
+      if (inspUi.busyKey === '__save__') return Promise.resolve(false);
+      var content = getComposerContent();
+      if (!content || (!content.textLen && !(content.items && content.items.length))) {
+        toast('输入框为空 无法存入灵感', true, root);
+        return Promise.resolve(false);
+      }
+      var inspSid = inspCurrentSessionId() || getConversationId();
+      inspUi.busyKey = '__save__';
+      return api('/api/inspiration-add', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ conversationId: inspSid, content: content }),
+      }).then(function (result) {
+        if (!result || !result.ok) {
+          var msg = (result && result.error) || '存为灵感失败';
+          toast(msg, true, root);
+          return false;
+        }
+        clearComposerViaOnChange(content);
+        syncStash();
+        toast('已存入灵感', false, root);
+        return loadInspRecords().then(function () { return true; });
+      }).catch(function (error) {
+        toast('存为灵感失败 ' + (error.message || error), true, root);
+        return false;
+      }).then(function (ok) {
+        if (inspUi.busyKey === '__save__') inspUi.busyKey = '';
+        return ok;
+      });
+    }
+    function loadInspRecords() {
+      var card = sessionsPane && sessionsPane.querySelector('#wbs-insp-card');
+      if (!sessState.stash) { if (card) card.hidden = true; return Promise.resolve(); }
+      // 仅当前会话：灵感与快捷短语（全局共享）区分，只展示本会话自己的灵感。
+      var sid = inspCurrentSessionId();
+      if (!sid) { if (card) card.hidden = true; return Promise.resolve(); }
+      var url = '/api/inspiration-list?conversationId=' + encodeURIComponent(sid);
+      var seq = inspUi.loadSeq = (inspUi.loadSeq || 0) + 1;
+      return api(url).then(function (data) {
+        if (seq !== inspUi.loadSeq || !sessState.stash) return;
+        renderInspRecords(data);
+      }).catch(function () {
+        if (seq !== inspUi.loadSeq || !sessState.stash) return;
+        var stale = sessionsPane && sessionsPane.querySelector('#wbs-insp-card');
+        if (stale) stale.hidden = true;
+      });
+    }
+    // 每条灵感两件事：点正文填入输入框；右侧图标直接发送（与快捷短语同款小图标钮）。
+    // 不提供编辑、填入、增强、撤回、删除按钮：发送后自动删除，未发送的编辑/清空不会删除。
+    var INSP_SEND_SVG =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M2 8l12-5-4.2 10L7.2 8.6 2 8z"/><path d="M7.2 8.6L14 3"/></svg>';
+    var INSP_DEL_SVG =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+      '<path d="M2.5 4.5h11"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/><path d="M4 4.5l.7 8a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9l.7-8"/><path d="M6.6 7.5v3.5M9.4 7.5v3.5"/></svg>';
+    function inspRowsHtml(records) {
+      return records.map(function (record) {
+        var key = String(record.key || '');
+        var preview = String(record.preview || '').slice(0, 140);
+        return '<div class="wbs-insp-item" data-key="' + escAttr(key) + '">' +
+          '<button class="wbs-insp-preview" type="button" data-insp-fill="' + escAttr(key) + '" data-wbs-i18n-skip="1">' + esc(preview || '灵感内容') + '</button>' +
+          '<span class="wbs-insp-acts">' +
+            '<button class="wbs-insp-send-btn" type="button" data-insp-direct-send="' + escAttr(key) + '" aria-label="立即发送">' + INSP_SEND_SVG + '</button>' +
+            '<button class="wbs-insp-del-btn" type="button" data-insp-del="' + escAttr(key) + '" aria-label="删除">' + INSP_DEL_SVG + '</button>' +
+          '</span>' +
+          '<span class="wbs-insp-tip" aria-hidden="true"><span class="wbs-insp-tip-body"></span></span>' +
+        '</div>';
+      }).join('');
+    }
+    function inspTipPreview(key) {
+      var rec = inspRecordByKey(key) || {};
+      return String(rec.preview || '灵感内容');
+    }
+    function inspTipTextFromRecord(rec) {
+      if (!rec) return '';
+      if (rec.display === 'enhanced' && rec.enhanced && typeof rec.enhanced.text === 'string') return rec.enhanced.text;
+      if (rec.original && typeof rec.original.text === 'string') return rec.original.text;
+      if (rec.enhanced && typeof rec.enhanced.text === 'string') return rec.enhanced.text;
+      return '';
+    }
+    function loadInspTipText(key) {
+      if (inspUi.tipTexts[key] != null) return Promise.resolve(inspUi.tipTexts[key]);
+      if (inspUi.tipPending[key]) return inspUi.tipPending[key];
+      var pending = api('/api/inspiration-get?key=' + encodeURIComponent(key)).then(function (result) {
+        if (!result || !result.ok || !result.record) throw new Error((result && result.error) || '灵感详情读取失败');
+        var text = inspTipTextFromRecord(result.record) || inspTipPreview(key);
+        inspUi.tipTexts[key] = text;
+        return text;
+      }).catch(function () { return ''; }).then(function (text) {
+        delete inspUi.tipPending[key];
+        return text;
+      });
+      inspUi.tipPending[key] = pending;
+      return pending;
+    }
+    // 悬浮某条灵感：左侧弹出与快捷短语同款小窗显示全文，可滚动查看；移入小窗保持、移出延时收起。
+    function wireInspHoverTips(listNode) {
+      if (!listNode) return;
+      var items = listNode.querySelectorAll('.wbs-insp-item[data-key]');
+      for (var i = 0; i < items.length; i++) (function (item) {
+        var key = String(item.getAttribute('data-key') || '');
+        var tip = item.querySelector('.wbs-insp-tip');
+        var body = tip && tip.querySelector('.wbs-insp-tip-body');
+        if (!key || !tip || !body) return;
+        var hideTimer = null;
+        function applyTipText(text) {
+          body.textContent = text || inspTipPreview(key);
+        }
+        function showTip() {
+          if (!inspPop || !inspPop.open) return;
+          if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+          var cached = inspUi.tipTexts[key];
+          applyTipText(cached != null ? cached : inspTipPreview(key));
+          tip.classList.add('is-visible');
+          if (cached == null) {
+            loadInspTipText(key).then(function (full) {
+              if (!full || !tip.isConnected || !tip.classList.contains('is-visible')) return;
+              body.textContent = full;
+            });
+          }
+        }
+        function hideTipNow() {
+          tip.classList.remove('is-visible');
+          body.scrollTop = 0;
+        }
+        function hideTipDelayed() {
+          if (hideTimer) clearTimeout(hideTimer);
+          hideTimer = setTimeout(function () { hideTimer = null; hideTipNow(); }, 120);
+        }
+        item.addEventListener('mouseenter', showTip);
+        item.addEventListener('mouseleave', hideTipDelayed);
+        item.addEventListener('focusin', showTip);
+        item.addEventListener('focusout', hideTipDelayed);
+        tip.addEventListener('mouseenter', function () { if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; } });
+        tip.addEventListener('mouseleave', hideTipDelayed);
+      })(items[i]);
+    }
+    function hideInspSendTip() {
+      if (inspSendTip) inspSendTip.classList.remove('is-visible');
+    }
+    // 取消删除按钮的二次确认态（3 秒超时 / 换选其他行 / 关闭浮层 / 列表重渲染时调用）。
+    function disarmInspDelete() {
+      if (inspUi.delArmedTimer) { clearTimeout(inspUi.delArmedTimer); inspUi.delArmedTimer = null; }
+      inspUi.delArmedKey = '';
+      if (inspPop && inspPop.root && inspPop.root.isConnected) {
+        var armed = inspPop.root.querySelectorAll('.wbs-insp-del-btn.armed');
+        for (var i = 0; i < armed.length; i++) {
+          armed[i].classList.remove('armed');
+          armed[i].setAttribute('aria-label', '删除');
+        }
+      }
+    }
+    function inspTipLabelFor(button) {
+      if (!button || !button.hasAttribute) return '立即发送';
+      if (button.hasAttribute('data-insp-del')) {
+        return button.classList && button.classList.contains('armed') ? '确认删除' : '删除';
+      }
+      return '立即发送';
+    }
+    function showInspSendTip(button) {
+      if (!inspSendTip || !button || !inspPop || !inspPop.open) return;
+      var rect = button.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      var label = inspTipLabelFor(button);
+      if (inspSendTip.__inspTipLabel !== label) {
+        inspSendTip.__inspTipLabel = label;
+        inspSendTip.textContent = label;
+        applyI18n(inspSendTip);
+      }
+      inspSendTip.classList.add('is-visible');
+      var width = inspSendTip.offsetWidth || 60;
+      var height = inspSendTip.offsetHeight || 24;
+      var viewW = window.innerWidth || 0;
+      var viewH = window.innerHeight || 0;
+      var left = Math.max(8, Math.min(viewW - width - 8, rect.left + rect.width / 2 - width / 2));
+      var top = rect.bottom + height + 10 < viewH
+        ? rect.bottom + 7
+        : Math.max(8, rect.top - height - 7);
+      inspSendTip.style.left = Math.round(left) + 'px';
+      inspSendTip.style.top = Math.round(Math.min(viewH - height - 8, top)) + 'px';
+    }
+    function renderInspRecords(data) {
+      inspUi.data = data || inspUi.data;
+      var card = sessionsPane && sessionsPane.querySelector('#wbs-insp-card');
+      var listNode = card && card.querySelector('#wbs-insp-card-list');
+      if (!sessState.stash) {
+        if (card) card.hidden = true;
+        return;
+      }
+      var records = (data && Array.isArray(data.records)) ? data.records : ((inspUi.data && inspUi.data.records) || []);
+      var countText = records.length + '/' + INSP_LIMIT;
+      var emptyHtml = '<div class="wbs-insp-empty">当前会话暂无灵感 输入内容后可存入</div>';
+      var rowsHtml = records.length ? inspRowsHtml(records) : emptyHtml;
+      // 面板会话页卡片：保留（空列表也显示，提示从哪存入）。
+      if (card && listNode) {
+        var countNode = card.querySelector('#wbs-insp-count');
+        if (countNode) countNode.textContent = countText;
+        card.hidden = false;
+        listNode.innerHTML = rowsHtml;
+        applyI18n(card);
+      }
+      // 输入框灵感浮层：仅打开时重渲染，收起后不再改写其 DOM（否则重建列表会重置 hover/
+      // 触发 mouseenter，把正在关闭的浮层重新留住）。下次打开时先渲染缓存再刷最新。
+      if (inspPop && inspPop.root && inspPop.root.isConnected && inspPop.open) {
+        disarmInspDelete();
+        hideInspSendTip();
+        var popCount = inspPop.root.querySelector('#wbs-insp-pop-count');
+        if (popCount) popCount.textContent = countText;
+        var popList = inspPop.root.querySelector('#wbs-insp-pop-list');
+        if (popList) {
+          popList.innerHTML = rowsHtml;
+          wireInspHoverTips(popList);
+        }
+        applyI18n(inspPop.root);
+      }
+    }
+    function inspRowsComposerText() {
+      var content = null;
+      try { content = getComposerContent(); } catch (_) {}
+      var text = String((content && content.text) || '').replace(/[\uFEFF\u200B]/g, '').trim();
+      var items = (content && content.items && content.items.length) || 0;
+      return { text: text, items: items };
+    }
+    function inspSendTarget(target) {
+      try {
+        var send = findSendButton();
+        if (!send) return null;
+        var hit = send === target || (send.contains && send.contains(target)) ||
+          (target.closest && target.closest('button.cr-send-button,button[aria-label="发送"],[role="button"][aria-label="发送"],button[aria-label="Send"],[role="button"][aria-label="Send"]'));
+        return hit ? send : null;
+      } catch (_) { return null; }
+    }
+    // 记录最近填入输入框的灵感（按会话）：用户真正发送后自动删除该灵感；仅在输入框里编辑/清空不删。
+    var INSP_PENDING_KEY = 'wbs_insp_pending_v1';
+    function readInspPendingMap() {
+      try {
+        var raw = sessionStorage.getItem(INSP_PENDING_KEY);
+        var obj = raw ? JSON.parse(raw) : null;
+        return obj && typeof obj === 'object' ? obj : {};
+      } catch (_) { return {}; }
+    }
+    function writeInspPendingMap(map) {
+      try {
+        if (map && Object.keys(map).length) sessionStorage.setItem(INSP_PENDING_KEY, JSON.stringify(map));
+        else sessionStorage.removeItem(INSP_PENDING_KEY);
+      } catch (_) {}
+    }
+    function setInspPending(conv, entry) {
+      if (!conv) return;
+      var map = readInspPendingMap();
+      map[conv] = entry;
+      writeInspPendingMap(map);
+    }
+    function clearInspPending(conv, onlyKey) {
+      if (!conv) return;
+      var map = readInspPendingMap();
+      var cur = map[conv];
+      if (!cur) return;
+      if (onlyKey && String(cur.key || '') !== String(onlyKey)) return;
+      delete map[conv];
+      writeInspPendingMap(map);
+    }
+    function deleteInspirationAfterSend(key, conv) {
+      clearInspPending(conv, key);
+      return api('/api/inspiration-delete', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ key: key }),
+      }).then(function () {
+        try { loadInspRecords(); } catch (_) {}
+        return true;
+      }).catch(function () { return false; });
+    }
+    // 发送尝试（点宿主发送按钮或输入框回车）：只确认「发送后输入框被清空」才删除；
+    // 发送失败或只清空不发送都不会删除。发送内容已换成别的内容时放弃跟踪，灵感保留。
+    function noteInspSendAttempt() {
+      var conv = inspCurrentSessionId();
+      if (!conv) return;
+      var map = readInspPendingMap();
+      var pending = map[conv];
+      if (!pending || !pending.key || pending.confirming) return;
+      var cur = inspRowsComposerText();
+      if (!cur.text && !cur.items) return;
+      var expected = String(pending.text || '').replace(/[\uFEFF\u200B]/g, '').trim();
+      var head = expected.slice(0, 16);
+      var curHead = cur.text.slice(0, 16);
+      if (head && cur.text && cur.text.indexOf(head) < 0 && expected.indexOf(curHead) < 0) {
+        clearInspPending(conv, pending.key);
+        return;
+      }
+      var key = String(pending.key);
+      pending.confirming = true;
+      map[conv] = pending;
+      writeInspPendingMap(map);
+      var tries = 0;
+      var timer = setInterval(function () {
+        tries++;
+        var now = inspRowsComposerText();
+        if (!now.text && !now.items) {
+          clearInterval(timer);
+          deleteInspirationAfterSend(key, conv);
+          return;
+        }
+        if (tries >= 20) {
+          clearInterval(timer);
+          var m2 = readInspPendingMap();
+          if (m2[conv] && String(m2[conv].key || '') === key) {
+            delete m2[conv].confirming;
+            writeInspPendingMap(m2);
+          }
+        }
+      }, 150);
+    }
+    function onInspSendClickCapture(event) {
+      var t = event.target;
+      if (!t || !t.closest || t.closest('.wbs-root') || t.closest('.wbs-insp-pop')) return;
+      var send = inspSendTarget(t);
+      if (!send) return;
+      try { if (isSendDisabled(send) || send.disabled === true) return; } catch (_) {}
+      noteInspSendAttempt();
+    }
+    function onInspSendKeydownCapture(event) {
+      if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (event.isComposing || event.keyCode === 229) return;
+      var t = event.target;
+      if (!t || !t.closest || t.closest('.wbs-root')) return;
+      if (!(t.isContentEditable || t.tagName === 'TEXTAREA' || t.closest('[contenteditable="true"]'))) return;
+      noteInspSendAttempt();
+    }
+    var inspGlobalListenersWired = false;
+    function wireInspGlobalListeners() {
+      if (inspGlobalListenersWired) return;
+      inspGlobalListenersWired = true;
+      document.addEventListener('click', onInspSendClickCapture, true);
+      document.addEventListener('keydown', onInspSendKeydownCapture, true);
+      registerDisposer(function () {
+        document.removeEventListener('click', onInspSendClickCapture, true);
+        document.removeEventListener('keydown', onInspSendKeydownCapture, true);
+        inspGlobalListenersWired = false;
+      });
+    }
+    function onInspCardClick(event) {
+      var target = event.target && event.target.closest ? event.target : null;
+      if (!target) return;
+      var closeBtn = target.closest('#wbs-insp-pop-close');
+      if (closeBtn) {
+        event.preventDefault(); event.stopPropagation();
+        closeInspPopover();
+        return;
+      }
+      var delBtn = target.closest('[data-insp-del]');
+      var fillBtn = target.closest('[data-insp-fill]');
+      var directBtn = target.closest('[data-insp-direct-send]');
+      if (!delBtn && !fillBtn && !directBtn) return;
+      event.preventDefault(); event.stopPropagation();
+      var attr = delBtn ? 'data-insp-del' : (fillBtn ? 'data-insp-fill' : 'data-insp-direct-send');
+      var key = String((delBtn || fillBtn || directBtn).getAttribute(attr) || '');
+      if (!key || inspUi.busyKey) return;
+      var conv = inspCurrentSessionId();
+      if (delBtn) {
+        // 与账号页删除账号一致的两击确认：第一次点击进入确认态（红色 armed + 提示），
+        // 3 秒内再点才真正删除，超时/切换行/关闭浮层自动复位，避免误触永久删除。
+        if (inspUi.delArmedKey !== key) {
+          disarmInspDelete();
+          inspUi.delArmedKey = key;
+          delBtn.classList.add('armed');
+          delBtn.setAttribute('aria-label', '确认删除');
+          showInspSendTip(delBtn);
+          toast('再次点击确认删除该灵感 删除后不可恢复', true, root);
+          inspUi.delArmedTimer = setBuildTimeout(function () {
+            if (inspUi.delArmedKey === key) disarmInspDelete();
+          }, 3000);
+          return;
+        }
+        disarmInspDelete();
+        hideInspSendTip();
+        inspUi.busyKey = key;
+        var delRow = target.closest('.wbs-insp-item');
+        if (delRow) delRow.classList.add('is-busy');
+        api('/api/inspiration-delete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ key: key }),
+        }).then(function (result) {
+          if (!result || !result.ok) throw new Error((result && result.error) || '删除失败');
+          clearInspPending(conv, key);
+          delete inspUi.tipTexts[key];
+          toast('灵感已删除', false, root);
+          return loadInspRecords();
+        }).catch(function (error) {
+          toast('删除失败 ' + (error.message || error), true, root);
+        }).then(function () {
+          inspUi.busyKey = '';
+          if (delRow) delRow.classList.remove('is-busy');
+        });
+        return;
+      }
+      var direct = !!directBtn;
+      inspUi.busyKey = key;
+      if (direct) {
+        // 直接发送：由 daemon 走真实发送并自动删除该灵感；先清掉之前填入的待发送标记，
+        // 避免这次发送把之前另一条灵感误删。
+        clearInspPending(conv);
+      }
+      // 与快捷短语一致：点击后立刻收起浮层，不等待后端填入/发送完成，输入框更新不被浮层收起的等待拖慢。
+      if (inspPop && inspPop.open) closeInspPopover();
+      api('/api/inspiration-send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(direct ? { key: key, send: true } : { key: key }),
+      }).then(function (result) {
+        if (!result || !result.ok) throw new Error((result && result.error) || (direct ? '发送失败' : '填入失败'));
+        if (direct) {
+          toast('灵感已发送', false, root);
+        } else {
+          var cur = inspRowsComposerText();
+          if (conv) setInspPending(conv, { key: key, text: cur.text || '', at: Date.now() });
+          toast('灵感已填入输入框', false, root);
+        }
+        if (direct) { try { loadInspRecords(); } catch (_) {} }
+      }).catch(function (error) {
+        toast((direct ? '发送失败 ' : '填入失败 ') + (error.message || error), true, root);
+      }).then(function () {
+        inspUi.busyKey = '';
+      });
+    }
+
     function buildSessionsPane() {
       if (!sessionsPane) return;
       sessionsPane.dataset.built = '1';
@@ -23546,6 +24454,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-stash-card-head"><strong>暂存提示词</strong><span class="wbs-stash-head-actions"><button class="wbs-sess-bbtn wbs-stash-mini" type="button" id="wbs-stash-scope" aria-label="切换暂存显示范围">当前会话</button><span class="wbs-stash-card-count" id="wbs-stash-count"></span></span></div>' +
         '<div class="wbs-stash-card-list" id="wbs-stash-card-list"></div>' +
         '</div>' +
+        // 灵感暂存：每会话独立、最多 5 条、实时保存、支持增强与撤回、跨账号可见。
+        // 与旧 stash 卡片完全隔离（旧卡片服务队列镜像与自动化草稿）。
+        '<div class="wbs-pcard wbs-stash-card wbs-insp-card" id="wbs-insp-card" hidden>' +
+        '<div class="wbs-stash-card-head"><strong>灵感暂存</strong><span class="wbs-stash-head-actions"><span class="wbs-insp-tip">当前会话</span><span class="wbs-stash-card-count" id="wbs-insp-count">0/5</span></span></div>' +
+        '<div class="wbs-insp-card-list" id="wbs-insp-card-list"></div>' +
+        '</div>' +
         // 目标账号与单条连接共用同一个浮层：打开时挂到 body，面板与列表的 overflow 裁不到。
         '<div class="wbs-sess-pop" id="wbs-sess-pop" role="dialog" aria-labelledby="wbs-sess-pop-title" hidden>' +
         '<div class="wbs-sess-pop-title" id="wbs-sess-pop-title">目标账号</div>' +
@@ -23573,11 +24487,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>' +
         '</div>';
       wireSessionsPane();
+      wireInspGlobalListeners();
       loadSessionAccounts();
       loadSessions();
       // 进入会话页就读一次同步设置：首次进入的三选一卡片不能等用户打开同步设置弹窗。
       loadSyncSettings();
       loadStashRecords();
+      loadInspRecords();
       // 低负载模式：心跳仍是 5 秒，实际刷新降到 15 秒（切开关立即生效）。
       var sessionsSilentLastPoll = Date.now();
       setBuildInterval(function () {
@@ -28953,6 +29869,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           // 槽位已经过去且没在跑：客户端当时没开或调度没被处理。标出来，用户才能
           // 判断是不是漏了一次，并决定要不要补跑。
           (group.missed ? '<span class="wbs-oat-chip is-missed" title="' + escAttr(tr('这次执行时间已经过去 客户端没有执行') + (group.missedAt ? ' ' + officialTaskTime(group.missedAt) : '')) + '">' + esc(tr('已错过')) + '</span>' : '') +
+          ((group.manualRerunAt || group.rerunBlocked) ? '<span class="wbs-oat-chip is-rerun" title="' + escAttr(tr('同一周期只补跑一次') + (group.manualRerunAt ? ' ' + officialTaskTime(group.manualRerunAt) : '')) + '">' + esc(tr('已补跑')) + '</span>' : '') +
           (group.isNew ? '<span class="wbs-oat-chip is-new">' + esc(tr('未读')) + '</span>' : '');
         var badge = group.running ? '<span class="wbs-oat-badge">' + esc(tr('正在执行')) + '</span>' : '';
         return '<div class="wbs-oat-row" data-oat-row="' + id + '" data-wbs-i18n-skip="1">' +
@@ -28963,8 +29880,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '<button class="wbs-sess-seg-btn' + (scope === 'per-account' ? ' active' : '') + '" type="button" data-oat-id="' + id + '" data-oat-scope="per-account" aria-pressed="' + (scope === 'per-account' ? 'true' : 'false') + '"' + (busy ? ' disabled' : '') + '>' + esc(tr('每账号')) + '</button>' +
           '<button class="wbs-sess-seg-btn' + (scope === 'once' ? ' active' : '') + '" type="button" data-oat-id="' + id + '" data-oat-scope="once" aria-pressed="' + (scope === 'once' ? 'true' : 'false') + '"' + (busy ? ' disabled' : '') + '>' + esc(tr('只跑一次')) + '</button>' +
           '</div>' +
-          // 补跑只对「已错过」出现：没错过时任务本来就会按自己的槽位执行。
-          (group.missed ? '<button class="wbs-oat-bulk-btn" type="button" data-oat-run="' + id + '"' + (busy ? ' disabled' : '') + '>' + esc(tr('补跑')) + '</button>' : '') +
+          // 补跑只对「已错过」出现：没错过时任务本来就会按自己的槽位执行；
+          // 同一错过槽位补跑过就不再给按钮，避免同一周期重复补跑。
+          (group.missed && !group.rerunBlocked ? '<button class="wbs-oat-bulk-btn" type="button" data-oat-run="' + id + '"' + (busy ? ' disabled' : '') + '>' + esc(tr('补跑')) + '</button>' : '') +
           '<button class="wbs-oat-del" type="button" data-oat-del="' + id + '" title="' + escAttr(tr('删除任务')) + '" aria-label="' + escAttr(tr('删除任务')) + '"' + (busy ? ' disabled' : '') + '>' +
           '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>' +
           '</div></div>' +
@@ -29140,7 +30058,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!titleEl || !body || !okBtn) return;
       titleEl.textContent = tr('补跑定时任务');
       body.innerHTML = '<div class="wbs-oat-confirm-name" data-wbs-i18n-skip="1">' + esc(group.name || '') + '</div>' +
-        '<div class="wbs-oat-confirm-note">' + esc(tr('把下次执行时间改到现在 客户端会尽快执行一次')) + '</div>';
+        '<div class="wbs-oat-confirm-note">' + esc(tr('把下次执行时间改到现在 客户端会尽快执行一次 同一周期只补跑一次')) + '</div>';
       okBtn.textContent = tr('补跑');
       okBtn.disabled = false;
       showSessModal(true);
@@ -29883,6 +30801,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       });
       var stashCard = sessionsPane.querySelector('#wbs-stash-card');
       if (stashCard) stashCard.addEventListener('click', onStashCardClick);
+      var inspCard = sessionsPane.querySelector('#wbs-insp-card');
+      if (inspCard) inspCard.addEventListener('click', onInspCardClick);
       var searchInput = sessionsPane.querySelector('#wbs-sess-search');
       var searchClear = sessionsPane.querySelector('#wbs-sess-search-clear');
       if (searchInput) {
@@ -31990,7 +32910,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-ask-label" for="wbs-text-shadow">消息文字阴影<span class="wbs-ask-hint">增强壁纸上的消息文字辨识度</span></label>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-text-shadow" checked disabled><span class="wbs-switch-slider"></span></label>' +
         '</div></div>' : '');
-      // 会话用量：只保留总开关、打开方式与显示内容，折叠小窗已移除。
+      // 会话用量：daddy小窗 与会话指标 是两个独立开关，各自占一张卡片。
       // 打开方式用与「悬浮机器人」外观同一套 chip 分段控件（选中项才浮起）；
       // 会话指标是消息卡总开关，用拨动开关；卡里的本轮/会话/模型都跟随它。
       var usageCard =
@@ -32003,11 +32923,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-theme-opt wbs-theme-option" data-usage-open-mode="hover" title="鼠标移入即展开 移开自动收起"><input type="radio" name="wbs-usage-open-mode" value="hover"><span>悬浮</span></label>' +
         '<label class="wbs-theme-opt wbs-theme-option" data-usage-open-mode="click" title="点一下展开 再点固定"><input type="radio" name="wbs-usage-open-mode" value="click"><span>点击</span></label>' +
         '</div></div>' +
-        '<div class="wbs-ask-row"><label class="wbs-ask-label" for="wbs-message-usage-enabled">会话指标</label>' +
-        '<label class="wbs-switch" title="开启或关闭每条回答末尾的会话指标"><input type="checkbox" id="wbs-message-usage-enabled"><span class="wbs-switch-slider"></span></label></div>' +
         // 「小窗显示内容」必须带小窗前缀：只写「显示内容」会被读成上一条「会话指标」的附属项。
         '<div class="wbs-ask-row"><span class="wbs-ask-label">小窗显示内容</span></div>' +
         '<div class="wbs-usage-transfer" data-usage-transfer-root="1"></div>' +
+        '</div>';
+      var messageUsageCard =
+        '<div class="wbs-pcard wbs-message-usage-card">' +
+        '<div class="wbs-pcard-title wbs-usage-card-head"><span>会话指标</span>' +
+        '<label class="wbs-switch" title="开启或关闭每条回答末尾的会话指标"><input type="checkbox" id="wbs-message-usage-enabled" aria-label="开启会话指标"><span class="wbs-switch-slider"></span></label>' +
+        '</div>' +
         '</div>';
       // 面板外观已并入固定样式，不再提供密度/动效/阴影等选项，避免各宿主适配走样。
       var panelCard = '';
@@ -32021,7 +32945,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>' +
         '<div class="wbs-pcard-sub" id="wbs-lite-help">关闭毛玻璃 动画与视频壁纸 后台轮询降低频率</div>' +
         '</div>';
-      themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + usageCard + panelCard + liteCard;
+      themePane.innerHTML = avatarCard + fabCard + themeCard + wallpaperCard + usageCard + messageUsageCard + panelCard + liteCard;
       wireThemePane();
       if (hasProgramIcon) applyAvatar();
     }
@@ -32073,8 +32997,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-switch"><input type="checkbox" id="wbs-ac-switch"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '<div class="wbs-nd-row">' +
-        '<span class="wbs-nd-title">暂存提示词</span>' +
-        '<span class="wbs-nd-hint">暂存想法择机发送 发送后自动删除</span>' +
+        '<span class="wbs-nd-title">灵感暂存</span>' +
+        '<span class="wbs-nd-hint">每会话最多 5 条 跨账号可用 点击正文填入 发送后自动删除</span>' +
         '<label class="wbs-switch"><input type="checkbox" id="wbs-sess-stash"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
         '<div class="wbs-nd-row">' +
@@ -32159,6 +33083,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-ask-label" for="wbs-display-switch">允许显示器休眠<span class="wbs-ask-hint">禁止休眠时 是否允许显示器单独黑屏</span></label>' +
         '<label class="wbs-switch" title="开启后仅阻止系统睡眠 显示器可黑屏省电"><input type="checkbox" id="wbs-display-switch"><span class="wbs-switch-slider"></span></label>' +
         '</div>' +
+        '</div>' +
+        '<div class="wbs-pcard wbs-storage-card" id="wbs-storage-card">' +
+          '<div class="wbs-settings-row"><span class="wbs-pcard-title">占用清理</span>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-storage-refresh">刷新统计</button></div>' +
+          '<div class="wbs-pcard-sub">统计本机客户端和运行数据占用 清理前先列出清单并确认</div>' +
+          '<div class="wbs-pcard-sub" id="wbs-storage-updated" role="status" aria-live="polite">正在统计</div>' +
+          (WBS_PLATFORM === 'win32' && CAPS.clientTempCleanup !== false ?
+            '<div class="wbs-storage-item wbs-client-temp-card" id="wbs-client-temp-card">' +
+              '<div class="wbs-storage-head"><span class="wbs-storage-name">客户端临时文件</span>' +
+                '<span class="wbs-storage-actions"><button type="button" class="wbs-modal-btn" id="wbs-client-temp-clean" disabled>下次启动清理</button></span></div>' +
+              '<div class="wbs-pcard-sub">仅清理当前客户端 7 天未修改的临时项目 保留近期文件和官方更新缓存 请先保存需要的临时产物并结束任务</div>' +
+              '<div class="wbs-pcard-sub" id="wbs-client-temp-status" role="status" aria-live="polite">正在统计临时文件</div>' +
+            '</div>' : '') +
+          '<div class="wbs-storage-item" id="wbs-storage-logs">' +
+            '<div class="wbs-storage-head"><span class="wbs-storage-name">运行日志</span>' +
+              '<button type="button" class="wbs-modal-btn" id="wbs-storage-logs-clean" disabled>清理旧日志</button></div>' +
+            '<div class="wbs-pcard-sub">保留当前日志 只清理旧的轮转日志和过期更新日志</div>' +
+            '<div class="wbs-pcard-sub" id="wbs-storage-logs-status" role="status" aria-live="polite">正在统计运行日志</div>' +
+          '</div>' +
+          '<div class="wbs-storage-item" id="wbs-storage-backups">' +
+            '<div class="wbs-storage-head"><span class="wbs-storage-name">备份</span>' +
+              '<button type="button" class="wbs-modal-btn" id="wbs-storage-backups-clean" disabled>清理旧备份</button></div>' +
+            '<div class="wbs-pcard-sub">包含会话同步备份 共享池备份和模型备份 只清理旧的同步备份 保留待恢复备份和最近一份</div>' +
+            '<div class="wbs-pcard-sub" id="wbs-storage-backups-status" role="status" aria-live="polite">正在统计备份</div>' +
+          '</div>' +
+          '<div class="wbs-storage-item" id="wbs-storage-client-data">' +
+            '<div class="wbs-storage-head"><span class="wbs-storage-name">客户端数据</span><span class="wbs-storage-tag">仅展示 不提供清理</span></div>' +
+            '<div class="wbs-pcard-sub" id="wbs-storage-client-status" role="status" aria-live="polite">正在统计客户端数据</div>' +
+            '<div class="wbs-pcard-sub" id="wbs-storage-client-detail"></div>' +
+          '</div>' +
         '</div>';
       wirePcPane();
     }
@@ -32193,6 +33147,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
       }
       syncSleepState();
+      var tempUi = wireClientTempCleanup();
+      wireStorageUsage(tempUi);
     }
 
       // 关于 pane：项目信息卡 + 本地错误诊断开关 + 版本
@@ -32251,14 +33207,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<div class="wbs-pcard-sub" id="wbs-rendering-help">关闭硬件加速并使用软件渲染 可能降低性能 保存后请完全退出 ' + esc(CAPS.clientName || 'WorkBuddy AI') + ' 再通过 ' + esc(WBS_BRAND) + ' 启动 关闭此开关可恢复默认</div>' +
             '<div class="wbs-pcard-sub" id="wbs-rendering-status" role="status" aria-live="polite">正在读取设置</div>' +
           '</div>' : '') +
-        (WBS_PLATFORM === 'win32' && CAPS.clientTempCleanup !== false ?
-          '<div class="wbs-pcard wbs-settings-card wbs-client-temp-card" id="wbs-client-temp-card">' +
-            '<div class="wbs-settings-row"><span class="wbs-pcard-title">客户端临时文件</span></div>' +
-            '<div class="wbs-pcard-sub">仅清理当前客户端 7 天未修改的临时项目 保留近期文件和官方更新缓存 请先保存需要的临时产物并结束任务</div>' +
-            '<div class="wbs-pcard-sub" id="wbs-client-temp-status" role="status" aria-live="polite">点击统计查看占用</div>' +
-            '<div class="wbs-client-temp-actions"><button type="button" class="wbs-modal-btn" id="wbs-client-temp-scan">统计占用</button>' +
-              '<button type="button" class="wbs-modal-btn" id="wbs-client-temp-clean" disabled>下次启动清理</button></div>' +
-          '</div>' : '') +
         '<div class="wbs-pcard wbs-monitor-log-card" id="wbs-monitor-log-card"' + (hiddenToolsUnlocked ? '' : ' style="display:none"') + '>' +
           '<div class="wbs-telemetry-head">' +
             '<div class="wbs-telemetry-label"><span class="wbs-pcard-title">会话监听日志</span><span class="wbs-pcard-sub">仅保存在当前页面内存</span></div>' +
@@ -32316,7 +33264,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
       }
       wireClientLaunchSettings();
-      wireClientTempCleanup();
       acRenderMonitorLogModal();
       var updateCheckBtn = aboutPane.querySelector('#wbs-update-check-btn');
       if (updateCheckBtn) updateCheckBtn.addEventListener('click', function () { checkForUpdate(true); });
@@ -32326,14 +33273,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function wireClientTempCleanup() {
-      var card = aboutPane.querySelector('#wbs-client-temp-card');
-      if (!card) return;
+      var host = (typeof pcPane !== 'undefined' && pcPane) || (typeof aboutPane !== 'undefined' && aboutPane) || null;
+      var card = host && host.querySelector('#wbs-client-temp-card');
+      if (!card) return null;
       var status = card.querySelector('#wbs-client-temp-status');
-      var scan = card.querySelector('#wbs-client-temp-scan');
       var clean = card.querySelector('#wbs-client-temp-clean');
       var pending = false;
       var mask = null;
-      function size(bytes) { return (Math.max(0, Number(bytes) || 0) / 1048576).toFixed(1) + ' MB'; }
+      var pollTimer = null;
+      var tempSerial = 0;
+      function size(bytes) {
+        var n = Math.max(0, Number(bytes) || 0);
+        if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+        return (n / 1048576).toFixed(1) + ' MB';
+      }
       function entrySize(bytes) {
         var n = Math.max(0, Number(bytes) || 0);
         if (n >= 1048576) return size(n);
@@ -32341,30 +33294,77 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return n + ' B';
       }
       function renderClientTempStatus(data) {
-        if (!data.supported) { card.style.display = 'none'; return; }
+        if (!data) return;
+        if (data.supported === false) { card.style.display = 'none'; return; }
         pending = data.pending === true;
         clean.textContent = pending ? '取消清理' : '下次启动清理';
         clean.disabled = false;
+        if (data.scanning === true && !data.updatedAt) {
+          status.textContent = '正在统计临时文件';
+          return;
+        }
+        if (data.error && !data.updatedAt) {
+          status.textContent = data.error || '统计失败 请重试';
+          return;
+        }
         status.textContent = pending ? '已安排 完全退出客户端并结束相关任务后 通过 ' + WBS_BRAND + ' 再次启动时清理' :
-          '占用 ' + size(data.bytes) + ' 可清理 ' + size(data.cleanableBytes) + (data.incomplete ? ' 统计不完整 无法读取的项目将保留' : '');
+          '占用 ' + size(data.bytes) + ' 可清理 ' + size(data.cleanableBytes) +
+          (typeof data.files === 'number' ? ' 共 ' + data.files + ' 个文件' : '') +
+          (data.incomplete ? ' 统计不完整 无法读取的项目将保留' : '');
         if (!pending && data.lastResult) status.textContent += ' 上次已清理 ' + size(data.lastResult.removedBytes) +
           (data.lastResult.skippedEntries || data.lastResult.incomplete ? ' 部分项目已跳过' : '');
       }
+      function waitForTempScan(serial) {
+        return new Promise(function (resolve, reject) {
+          function tick() {
+            pollTimer = null;
+            if (serial !== tempSerial) { resolve({ supported: true, scanning: true }); return; }
+            api('/api/client-temp').then(function (next) {
+              if (next && next.scanning === true) {
+                if (typeof setTimeout === 'function') { pollTimer = setTimeout(tick, 1000); }
+                else resolve(next);
+                return;
+              }
+              resolve(next);
+            }).catch(reject);
+          }
+          if (typeof setTimeout === 'function') { pollTimer = setTimeout(tick, 1000); }
+          else resolve({ supported: true, scanning: true });
+        });
+      }
+      function fetchTempData(serial) {
+        return api('/api/client-temp').then(function (data) {
+          if (!data || data.scanning !== true) return data;
+          status.textContent = '正在统计临时文件';
+          return waitForTempScan(serial);
+        });
+      }
       function refreshClientTempStats() {
-        scan.disabled = true; clean.disabled = true; status.textContent = '正在统计临时文件';
-        return api('/api/client-temp').then(renderClientTempStatus).catch(function (error) {
-          status.textContent = error.message || '统计失败 请重试';
-        }).finally(function () { scan.disabled = false; });
+        var serial = ++tempSerial;
+        clean.disabled = true; status.textContent = '正在统计临时文件';
+        return fetchTempData(serial).then(function (data) {
+          if (serial !== tempSerial) return;
+          renderClientTempStatus(data);
+        }).catch(function (error) {
+          if (serial !== tempSerial) return;
+          clean.disabled = false;
+          status.textContent = (error && error.message) || '统计失败 请重试';
+        });
       }
       function save(next) {
+        var serial = ++tempSerial;
         clean.disabled = true;
         api('/api/client-temp', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pending: next }) })
           .then(function (data) {
+            if (serial !== tempSerial) return;
             pending = data.pending === true;
             if (pending) renderClientTempStatus(data); else refreshClientTempStats();
-          }).catch(function (error) { status.textContent = error.message || '保存失败 请重试'; clean.disabled = false; });
+          }).catch(function (error) { status.textContent = (error && error.message) || '保存失败 请重试'; clean.disabled = false; });
       }
-      function close() { if (mask) { mask.remove(); mask = null; clean.focus(); } }
+      function close() {
+        if (pollTimer && typeof clearTimeout === 'function') { clearTimeout(pollTimer); pollTimer = null; }
+        if (mask) { mask.remove(); mask = null; clean.focus(); }
+      }
       function openClientTempConfirm(data) {
         var entries = Array.isArray(data && data.cleanableItems) ? data.cleanableItems : [];
         var count = Number(data && data.cleanableCount) || entries.length;
@@ -32414,21 +33414,216 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         applyI18n(mask);
         mask.querySelector('button').focus();
       }
-      scan.addEventListener('click', refreshClientTempStats);
       clean.addEventListener('click', function () {
         if (pending) { save(false); return; }
         if (mask) return;
+        var serial = ++tempSerial;
         clean.disabled = true;
-        api('/api/client-temp').then(function (data) {
+        fetchTempData(serial).then(function (data) {
+          if (serial !== tempSerial) { clean.disabled = false; return; }
           clean.disabled = false;
           renderClientTempStatus(data);
           openClientTempConfirm(data);
         }).catch(function (error) {
           clean.disabled = false;
-          status.textContent = error.message || '统计失败 请重试';
+          status.textContent = (error && error.message) || '统计失败 请重试';
         });
       });
       registerDisposer(close);
+      return { render: renderClientTempStatus, card: card };
+    }
+
+    // 电脑页占用清理卡：四类统计全部来自后台缓存接口，不在 UI 线程做递归扫描。
+    function wireStorageUsage(tempUi) {
+      var host = typeof pcPane !== 'undefined' ? pcPane : null;
+      if (!host) return;
+      var card = host.querySelector('#wbs-storage-card');
+      if (!card) return;
+      var refreshBtn = card.querySelector('#wbs-storage-refresh');
+      var updated = card.querySelector('#wbs-storage-updated');
+      var logsStatus = card.querySelector('#wbs-storage-logs-status');
+      var logsClean = card.querySelector('#wbs-storage-logs-clean');
+      var backupsStatus = card.querySelector('#wbs-storage-backups-status');
+      var backupsClean = card.querySelector('#wbs-storage-backups-clean');
+      var clientStatus = card.querySelector('#wbs-storage-client-status');
+      var clientDetail = card.querySelector('#wbs-storage-client-detail');
+      var pollTimer = null;
+      var disposed = false;
+      function size(bytes) {
+        var n = Math.max(0, Number(bytes) || 0);
+        if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
+        return (n / 1048576).toFixed(1) + ' MB';
+      }
+      function entrySize(bytes) {
+        var n = Math.max(0, Number(bytes) || 0);
+        if (n >= 1048576) return size(n);
+        if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+        return n + ' B';
+      }
+      function setText(el, text) { if (el) el.textContent = text; }
+      function renderLogs(data) {
+        if (!logsStatus || !logsClean) return;
+        if (!data || (data.scanning && !data.updatedAt)) {
+          logsStatus.textContent = wbsCleanupTr('正在统计运行日志');
+          logsClean.disabled = true;
+          return;
+        }
+        if (data.error && !data.updatedAt) {
+          logsStatus.textContent = wbsCleanupTr('统计失败 请重新刷新');
+          logsClean.disabled = true;
+          return;
+        }
+        logsStatus.textContent = wbsCleanupTr('占用 ' + size(data.bytes) + ' 共 ' + (Number(data.files) || 0) + ' 个文件 可清理 ' + size(data.cleanableBytes) + ' 共 ' + (Number(data.cleanableCount) || 0) + ' 个旧文件');
+        logsClean.disabled = false;
+      }
+      function renderBackups(data) {
+        if (!backupsStatus || !backupsClean) return;
+        if (!data || (data.scanning && !data.updatedAt)) {
+          backupsStatus.textContent = wbsCleanupTr('正在统计备份');
+          backupsClean.disabled = true;
+          return;
+        }
+        if (data.error && !data.updatedAt) {
+          backupsStatus.textContent = wbsCleanupTr('统计失败 请重新刷新');
+          backupsClean.disabled = true;
+          return;
+        }
+        backupsStatus.textContent = wbsCleanupTr('占用 ' + size(data.bytes) + ' 共 ' + (Number(data.files) || 0) + ' 个文件 可清理 ' + size(data.cleanableBytes) + ' 共 ' + (Number(data.cleanableCount) || 0) + ' 项');
+        backupsClean.disabled = false;
+      }
+      function renderClientData(data) {
+        if (!clientStatus) return;
+        if (!data || (data.scanning && !data.updatedAt)) {
+          clientStatus.textContent = wbsCleanupTr('正在统计客户端数据');
+          setText(clientDetail, '');
+          return;
+        }
+        if (data.error && !data.updatedAt) {
+          clientStatus.textContent = wbsCleanupTr('统计失败 请重新刷新');
+          setText(clientDetail, '');
+          return;
+        }
+        clientStatus.textContent = wbsCleanupTr('占用 ' + size(data.bytes) + ' 共 ' + (Number(data.files) || 0) + ' 个文件 仅展示 不提供清理') +
+          (data.incomplete ? wbsCleanupTr(' 统计不完整') : '');
+        var transcripts = data.transcripts || {};
+        var ancillary = data.ancillary || {};
+        setText(clientDetail, wbsCleanupTr('会话转录 ' + size(transcripts.bytes) + ' 附属数据 ' + size(ancillary.bytes)));
+      }
+      function schedulePoll() {
+        if (disposed || pollTimer || typeof setTimeout !== 'function') return;
+        pollTimer = setTimeout(function () {
+          pollTimer = null;
+          load(false);
+        }, 1200);
+      }
+      function renderOverview(data) {
+        var categories = data && data.categories || {};
+        if (tempUi && typeof tempUi.render === 'function') {
+          tempUi.render(categories.clientTemp || { supported: false });
+        }
+        renderLogs(categories.logs);
+        renderBackups(categories.backups);
+        renderClientData(categories.clientData);
+        if (data && data.refreshing) {
+          setText(updated, wbsCleanupTr('正在统计'));
+          schedulePoll();
+        } else if (data && data.updatedAt) {
+          setText(updated, wbsCleanupTr('统计于 ' + wbsFormatListTime(data.updatedAt)));
+        } else {
+          setText(updated, wbsCleanupTr('统计完成'));
+        }
+      }
+      function load(refresh) {
+        if (disposed) return;
+        if (refresh) setText(updated, wbsCleanupTr('正在统计'));
+        api('/api/storage/overview' + (refresh ? '?refresh=1' : '')).then(function (data) {
+          if (disposed) return;
+          if (!data || data.ok === false) throw new Error((data && data.error) || '读取存储占用失败 请重试');
+          renderOverview(data);
+        }).catch(function (error) {
+          if (disposed) return;
+          setText(updated, (error && error.message) || wbsCleanupTr('统计失败 请重新刷新'));
+          [[logsStatus, logsClean], [backupsStatus, backupsClean], [clientStatus, null]].forEach(function (pair) {
+            var el = pair[0];
+            if (el && /正在统计/.test(el.textContent || '')) el.textContent = wbsCleanupTr('统计失败 请重新刷新');
+            if (pair[1]) pair[1].disabled = true;
+          });
+        });
+      }
+      function openStorageConfirm(kind, button) {
+        if (!button || button.disabled) return;
+        var endpoint = kind === 'logs' ? '/api/storage/logs/cleanup' : '/api/storage/backups/cleanup';
+        var label = kind === 'logs' ? '清理旧日志' : '清理旧备份';
+        var emptyText = kind === 'logs' ? '没有可清理的旧日志' : '没有可清理的旧备份 共享池备份和模型备份保留不清理';
+        var original = button.textContent;
+        function payload(confirm) {
+          var body = confirm ? { confirm: true } : { preview: true };
+          if (kind === 'backups') { body.keepCount = 1; body.maxAgeDays = 30; }
+          return JSON.stringify(body);
+        }
+        button.disabled = true;
+        button.textContent = wbsCleanupTr('核对中');
+        api(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload(false) }).then(function (result) {
+          button.textContent = original;
+          var items = Array.isArray(result && result.items) ? result.items : [];
+          var count = Number(result && result.cleanableCount) || items.length;
+          var bytes = Number(result && result.cleanableBytes) || 0;
+          if (!count && !bytes) {
+            button.disabled = false;
+            toast(wbsCleanupTr(emptyText), false, root);
+            return;
+          }
+          var shown = items.slice(0, 100);
+          var list = shown.map(function (item, index) {
+            var goodSize = entrySize(item && item.bytes || 0);
+            var modified = wbsFormatListTime(item && item.modifiedAt);
+            var sub = goodSize + (modified ? ' ' + wbsCleanupTr('修改于') + ' ' + modified : '');
+            return {
+              title: wbsCleanupTr((kind === 'logs' ? '旧日志 ' : '旧备份 ') + (index + 1)),
+              sub: sub,
+            };
+          });
+          var lines = kind === 'logs'
+            ? [wbsCleanupTr('保留当前日志 只清理旧的轮转日志和过期更新日志'), wbsCleanupTr('本次可清理 ' + count + ' 项 共 ' + size(bytes))]
+            : [wbsCleanupTr('保留待恢复的备份和最近一份同步备份 其余已结束或超过 30 天的旧备份会被清理'), wbsCleanupTr('本次可清理 ' + count + ' 项 共 ' + size(bytes))];
+          wbsConfirm({
+            title: wbsCleanupTr(label),
+            lines: lines,
+            list: list,
+            listMore: count > shown.length ? wbsCleanupTr('仅列出前 ' + shown.length + ' 个 共 ' + count + ' 个') : '',
+            okText: wbsCleanupTr('清理'),
+            onCancel: function () { button.disabled = false; button.textContent = original; },
+            onConfirm: function () {
+              button.disabled = true;
+              button.textContent = wbsCleanupTr('清理中');
+              return api(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: payload(true) }).then(function (done) {
+                var removed = Number(done && done.removed) || 0;
+                var freed = size(done && done.removedBytes);
+                toast(wbsCleanupTr(kind === 'logs' ? '已清理 ' + removed + ' 个旧日志 释放 ' + freed : '已清理 ' + removed + ' 个旧备份 释放 ' + freed), false, root);
+                button.disabled = false;
+                button.textContent = original;
+                load(true);
+              }).catch(function (error) {
+                button.disabled = false;
+                button.textContent = original;
+                toast((error && error.message) || wbsCleanupTr(kind === 'logs' ? '清理旧日志失败 请重试' : '清理旧备份失败 请重试'), true, root);
+              });
+            },
+          });
+        }).catch(function (error) {
+          button.disabled = false;
+          button.textContent = original;
+          toast('读取清理清单失败 ' + ((error && error.message) || error), true, root);
+        });
+      }
+      if (refreshBtn) refreshBtn.addEventListener('click', function () { load(true); });
+      if (logsClean) logsClean.addEventListener('click', function () { openStorageConfirm('logs', logsClean); });
+      if (backupsClean) backupsClean.addEventListener('click', function () { openStorageConfirm('backups', backupsClean); });
+      registerDisposer(function () {
+        disposed = true;
+        if (pollTimer && typeof clearTimeout === 'function') { clearTimeout(pollTimer); pollTimer = null; }
+      });
+      load(false);
     }
 
     function wireClientLaunchSettings() {
@@ -41390,7 +42585,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-language-card .wbs-settings-row{justify-content:space-between}',
     '.wbs-language-card .wbs-pcard-title{margin-bottom:0}',
     '.wbs-rendering-card .wbs-pcard-title{margin-bottom:0;min-width:0}',
-    '.wbs-client-temp-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}.wbs-client-temp-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}.wbs-client-temp-actions button{min-width:80px}.wbs-client-temp-actions button:disabled{opacity:.5;cursor:default}.wbs-client-temp-actions button:focus-visible,.wbs-client-temp-mask button:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary));outline-offset:2px}.wbs-client-temp-mask{pointer-events:auto;padding:12px;box-sizing:border-box}.wbs-client-temp-mask .wbs-modal{max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box}.wbs-client-temp-mask .wbs-modal-body{line-height:1.6;white-space:normal;overflow-wrap:anywhere}',
+    '.wbs-client-temp-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}.wbs-storage-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.wbs-storage-actions .wbs-modal-btn{white-space:nowrap}.wbs-client-temp-mask button:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary));outline-offset:2px}.wbs-client-temp-mask{pointer-events:auto;padding:12px;box-sizing:border-box}.wbs-client-temp-mask .wbs-modal{max-height:calc(100vh - 24px);overflow:auto;box-sizing:border-box}.wbs-client-temp-mask .wbs-modal-body{line-height:1.6;white-space:normal;overflow-wrap:anywhere}.wbs-storage-card .wbs-settings-row{margin-bottom:2px}.wbs-storage-item{border-top:1px solid var(--wb-border-subtle,#f0f0f0);margin-top:12px;padding-top:12px}.wbs-storage-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:2px}.wbs-storage-name{font-size:13px;font-weight:600;color:var(--wb-color-text-primary)}.wbs-storage-tag{font-size:12px;color:var(--wb-color-text-tertiary)}.wbs-storage-item .wbs-pcard-sub{margin-top:4px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}.wbs-storage-item .wbs-modal-btn{min-width:80px;padding:3px 10px;font-size:12px}.wbs-storage-item .wbs-modal-btn:disabled{opacity:.5;cursor:default}.wbs-storage-item .wbs-modal-btn:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary));outline-offset:2px}',
     '.wbs-rendering-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}',
     '.wbs-lang-seg{flex:0 0 auto;width:auto;margin-bottom:0}',
     '.wbs-lang-seg .wbs-sess-seg-btn{padding:6px 14px}',
@@ -42052,6 +43247,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-sess-official-scope.wbs-auto-retention{flex-shrink:0;margin-top:8px}',
     '.wbs-auto-row{display:flex;flex:0 0 auto;flex-direction:column;align-items:stretch;gap:7px;min-height:48px;padding:10px;border:1px solid var(--wb-border-subtle,#ececec);border-radius:9px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 22%,transparent)}',
     '.wbs-auto-row-head{display:flex;align-items:center;gap:8px;min-width:0}.wbs-auto-enabled{flex-shrink:0}.wbs-auto-enabled[hidden]{display:none!important}.wbs-auto-description{color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;text-wrap:pretty}.wbs-auto-row-foot{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:10px}.wbs-auto-details{min-width:0}.wbs-auto-triggers{display:flex;flex-wrap:wrap;gap:4px}.wbs-auto-trigger-chip{display:inline-flex;max-width:100%;padding:2px 6px;border:1px solid var(--wb-border-subtle,#e7e7e7);border-radius:6px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-secondary,#666);font-size:10px;line-height:1.4;overflow-wrap:anywhere}.wbs-auto-state-line{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;min-height:16px;margin-top:5px;color:var(--wb-icon-tertiary,#888);font-size:10px}.wbs-auto-state{display:inline-flex;align-items:center;gap:4px}.wbs-auto-state:before{content:"";width:4px;height:4px;flex:0 0 4px;border-radius:50%;background:currentColor}.wbs-auto-state.running{color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-auto-state.off{opacity:.65}.wbs-auto-last-run.failed{color:var(--wb-color-text-primary,#222)}.wbs-auto-icon:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:1px}',
+    '.wbs-auto-fail-chip{display:inline-flex;align-items:center;padding:1px 6px;border:1px solid color-mix(in srgb,#d48a19 45%,transparent);border-radius:6px;background:color-mix(in srgb,#d48a19 14%,transparent);color:#a56412;font-size:10px;line-height:1.4;font-weight:600}',
+    '.wbs-auto-fail-line{display:flex;align-items:baseline;gap:6px;margin-top:4px;min-width:0;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5}',
+    '.wbs-auto-fail-stage{flex:0 0 auto;font-weight:600;color:var(--wb-color-text-primary,#333)}',
+    '.wbs-auto-fail-reason{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-auto-row:hover{background:var(--wb-bg-hover,#f5f5f5)}',
     '.wbs-auto-check{display:flex;align-items:center;justify-content:center;flex:0 0 20px;cursor:pointer}.wbs-auto-check input{accent-color:var(--wb-button-primary-bg,#1f1f1f)}',
     '.wbs-auto-main{min-width:0;flex:1}.wbs-auto-name{display:flex;align-items:center;gap:6px;flex:1;min-width:0;font-size:12px;font-weight:650;color:var(--wb-color-text-primary,#1f1f1f);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.wbs-auto-update-badge,.wbs-auto-discovery-update{flex:0 0 auto;padding:2px 5px;border:1px solid var(--wb-accent-blue,#4f86ff);border-radius:5px;background:color-mix(in srgb,var(--wb-accent-blue,#4f86ff) 12%,transparent);color:var(--wb-accent-blue,#4f86ff);font-size:10px;font-weight:600;line-height:1.2;white-space:nowrap}.wbs-auto-update-badge{overflow:visible}',
@@ -42072,6 +43271,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-auto-modal-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;padding:0 0 10px}.wbs-auto-modal-head .wbs-modal-title{margin:0}.wbs-auto-modal-subtitle{max-width:360px;margin-top:3px;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;overflow-wrap:anywhere;text-wrap:pretty;white-space:normal}.wbs-auto-modal-close{display:inline-flex;align-items:center;justify-content:center;flex:0 0 26px;width:26px;height:26px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--wb-icon-secondary,#666);cursor:pointer}.wbs-auto-modal-close:hover,.wbs-auto-modal-close:focus-visible{background:var(--wb-bg-hover,#eee);color:var(--wb-color-text-primary,#222);outline:none}.wbs-auto-modal-close svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round}',
     '.wbs-modal.wbs-auto-editor-modal{display:grid;grid-template-rows:auto minmax(0,1fr) auto;width:calc(100% - 32px);max-width:720px;height:min(600px,calc(100% - 32px));box-sizing:border-box;overflow:hidden}.wbs-auto-editor-body{display:flex;flex-direction:column;min-height:0;overflow:hidden;padding:2px}.wbs-auto-editor-body>.wbs-auto-field{flex:0 0 auto}.wbs-auto-editor-body>.wbs-auto-steps-field{flex:1 1 0;min-height:0;margin-bottom:0}.wbs-auto-editor-body .wbs-auto-steps-field textarea[data-auto-field="steps"]{flex:1 1 0;height:0;min-height:0;resize:none;overflow:auto}.wbs-auto-editor-body textarea[data-auto-field="description"]{height:44px;min-height:0;resize:none;overflow:auto}.wbs-auto-trigger-options,.wbs-auto-schedule{display:flex;align-items:center;flex-wrap:wrap;gap:4px 12px}.wbs-auto-trigger-options label,.wbs-auto-schedule label{display:flex;align-items:center;gap:5px;cursor:pointer;min-height:22px}.wbs-auto-trigger-options input[type="checkbox"],.wbs-auto-schedule input[type="checkbox"]{width:13px;height:13px;margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-auto-schedule input[type="number"]{width:68px;height:25px;padding:3px 6px}.wbs-auto-schedule input:disabled{opacity:.5;cursor:not-allowed}.wbs-auto-editor-modal .wbs-modal-actions{margin-top:10px}',
     '.wbs-modal.wbs-auto-log-modal{display:grid;grid-template-rows:auto minmax(0,1fr);width:calc(100% - 32px);max-width:680px;height:min(560px,calc(100% - 32px));box-sizing:border-box}.wbs-auto-log-list{display:flex;flex-direction:column;gap:8px;min-height:0;overflow:auto;padding-right:2px}.wbs-auto-log-empty{display:flex;align-items:center;justify-content:center;min-height:160px;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5}.wbs-auto-log-run{padding:9px;border:1px solid var(--wb-border-subtle,#ededed);border-radius:9px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 30%,transparent)}.wbs-auto-log-head{display:flex;align-items:center;justify-content:space-between;gap:8px}.wbs-auto-log-status{font-size:11px;font-weight:650;color:var(--wb-icon-secondary,#666)}.wbs-auto-log-status.running{color:var(--wb-button-primary-bg,#1f1f1f)}.wbs-auto-log-status.success,.wbs-auto-log-status.failed{color:var(--wb-icon-secondary,#666)}.wbs-auto-log-time{color:var(--wb-icon-tertiary,#888);font-size:10px}.wbs-auto-log-facts{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:5px;color:var(--wb-icon-tertiary,#888);font-size:10px}.wbs-auto-log-note{margin-top:7px;padding:6px 8px;border-radius:7px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}.wbs-auto-log-output{max-height:180px;margin:7px 0 0;padding:7px 8px;overflow:auto;border:1px solid var(--wb-border-subtle,#ededed);border-radius:7px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f);font:10px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}',
+    '.wbs-auto-log-fail{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 8px;margin-top:6px;padding:6px 8px;border-radius:7px;background:color-mix(in srgb,#d48a19 10%,transparent);color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;line-height:1.5;white-space:normal;overflow-wrap:anywhere}',
+    '.wbs-auto-log-stage{flex:0 0 auto;font-weight:650}',
+    '.wbs-auto-log-reason{min-width:0}',
     '.wbs-modal.wbs-auto-cap-modal{display:flex;flex-direction:column;width:calc(100% - 24px);max-width:none;height:min(560px,calc(100% - 28px));box-sizing:border-box}.wbs-auto-protocol{flex:1;min-height:0;margin:0 0 12px;padding:10px;overflow:auto;border:1px solid var(--wb-border-subtle,#ededed);border-radius:8px;background:var(--wb-bg-tertiary,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f);font:10px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}',
     'html.cb-dark .wbs-auto-row,html[data-theme="dark"] .wbs-auto-row,body[data-vscode-theme-name*="dark" i] .wbs-auto-row{background:color-mix(in srgb,var(--wb-bg-secondary,#202126) 50%,transparent)}html.cb-dark .wbs-auto-status.off,html[data-theme="dark"] .wbs-auto-status.off,body[data-vscode-theme-name*="dark" i] .wbs-auto-status.off{background:rgba(255,255,255,.08)}html.cb-dark .wbs-auto-protocol,html[data-theme="dark"] .wbs-auto-protocol,body[data-vscode-theme-name*="dark" i] .wbs-auto-protocol,html.cb-dark .wbs-auto-log-output,html[data-theme="dark"] .wbs-auto-log-output,body[data-vscode-theme-name*="dark" i] .wbs-auto-log-output{background:rgba(255,255,255,.06)}html.cb-dark .wbs-auto-log-run,html[data-theme="dark"] .wbs-auto-log-run,body[data-vscode-theme-name*="dark" i] .wbs-auto-log-run,html.cb-dark .wbs-auto-discovery-item,html[data-theme="dark"] .wbs-auto-discovery-item,body[data-vscode-theme-name*="dark" i] .wbs-auto-discovery-item{background:color-mix(in srgb,var(--wb-bg-secondary,#202126) 50%,transparent)}html.cb-dark .wbs-auto-field input,html.cb-dark .wbs-auto-field select,html.cb-dark .wbs-auto-field textarea,html.cb-dark .wbs-auto-discovery-search,html[data-theme="dark"] .wbs-auto-field input,html[data-theme="dark"] .wbs-auto-field select,html[data-theme="dark"] .wbs-auto-field textarea,html[data-theme="dark"] .wbs-auto-discovery-search,body[data-vscode-theme-name*="dark" i] .wbs-auto-field input,body[data-vscode-theme-name*="dark" i] .wbs-auto-field select,body[data-vscode-theme-name*="dark" i] .wbs-auto-field textarea,body[data-vscode-theme-name*="dark" i] .wbs-auto-discovery-search{background:var(--wb-bg-popover,#202126);border-color:var(--wb-border-subtle,rgba(255,255,255,.18));color:var(--wb-color-text-primary,#f2f3f5)}',
     '.wbs-auto-schedule{margin-top:5px}.wbs-auto-schedule [hidden]{display:none!important}.wbs-auto-weekdays{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;flex-basis:100%}.wbs-auto-schedule select{width:auto;max-width:100%;height:28px;padding:3px 7px;border:1px solid var(--wb-border-default,#ddd);border-radius:7px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit}.wbs-auto-schedule input[type="time"]{width:106px;height:28px;padding:3px 6px}.wbs-auto-schedule input[type="datetime-local"]{width:205px;max-width:100%;height:28px;padding:3px 6px}.wbs-auto-schedule label{max-width:100%}.wbs-auto-schedule-hint{flex-basis:100%;font-size:12px;color:var(--wb-color-text-secondary,#666);line-height:1.5}.wbs-auto-schedule select:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:1px}',
@@ -42140,6 +43342,48 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-stash-editor{width:100%;box-sizing:border-box;min-height:76px;max-height:200px;resize:vertical;padding:7px 8px;border:1px solid var(--wb-border-default,#ddd);border-radius:7px;background:var(--wb-bg-secondary,#f7f8fa);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;line-height:1.55;outline:none}',
     '.wbs-stash-editor:focus-visible{border-color:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 38%,transparent);box-shadow:0 0 0 3px color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent)}',
     '.wbs-stash-row-actions{display:flex;align-items:center;justify-content:flex-end;gap:6px}',
+    // 灵感暂存图标按钮：固定 28px 仅图标，不随 hover 滑出文字（native 工具栏 24px）
+    '.wbs-stash-inline.wbs-stash-icon-only,.wbs-stash-inline.wbs-stash-icon-only:hover{width:28px!important;min-width:28px;max-width:28px;padding:0 6px!important;justify-content:center;gap:0;border-radius:8px}',
+    '.wbs-stash-inline.wbs-stash-icon-only .wbs-stash-txt{display:none!important}',
+    '.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native,.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native:hover{width:24px!important;min-width:24px!important;max-width:24px;height:24px!important;padding:0!important;border-radius:5px!important}',
+    '.wbs-stash-inline.wbs-stash-icon-only.wbs-stash-inline-inline{position:static;left:auto;right:auto;top:auto}',
+    // 灵感暂存：卡片与浮层共用一套轻量行样式；仅当前会话、无来源会话标签与范围切换。
+    '.wbs-insp-tip{font-size:12px;line-height:1.5;font-weight:400;color:var(--wb-icon-tertiary,#999);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px}',
+    '.wbs-insp-card-list{max-height:300px;display:flex;flex-direction:column;gap:4px;overflow-y:auto;overflow-anchor:none}',
+    '.wbs-insp-card-list .wbs-insp-tip{display:none}', // 左侧全文预览小窗只在输入框灵感浮层显示
+    '.wbs-insp-empty{padding:12px 4px;text-align:center;font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666)}',
+    '.wbs-insp-item{position:relative;display:flex;align-items:center;gap:6px;padding:5px 6px 5px 8px;border-radius:8px;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 4%,transparent);transition:background .14s ease}',
+    '.wbs-insp-item:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 7%,transparent)}',
+    '.wbs-insp-item.is-busy{opacity:.55;pointer-events:none}',
+    '.wbs-insp-preview{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;flex:1 1 auto;min-width:0;padding:0;border:0;background:transparent;color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;line-height:1.45;text-align:left;word-break:break-word;cursor:pointer}',
+    '.wbs-insp-acts{display:flex;align-items:center;gap:4px;flex:0 0 auto}',
+    // 直接发送图标：与快捷短语行内图标同款 24px 圆角小钮，主题强调色。
+    '.wbs-insp-send-btn{display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:24px;height:24px;padding:0;border:1px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 26%,transparent);border-radius:7px;background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 9%,transparent);color:var(--wbs-theme-accent,#4d6bfe);cursor:pointer;transition:background .14s ease}',
+    '.wbs-insp-send-btn:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 18%,transparent)}',
+    // 删除图标：中性 24px 小钮，hover 才显红，避免抢直接发送的主操作。
+    '.wbs-insp-del-btn{display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:24px;height:24px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--wb-icon-secondary,#666);cursor:pointer;transition:background .14s ease,color .14s ease}',
+    '.wbs-insp-del-btn:hover{background:color-mix(in srgb,#d64545 11%,transparent);color:#d64545}',
+    '.wbs-insp-del-btn.armed,.wbs-insp-del-btn.armed:hover{background:#f53f3f;color:#fff}',
+    '.wbs-insp-preview:focus-visible,.wbs-insp-send-btn:focus-visible,.wbs-insp-del-btn:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 58%,transparent);outline-offset:1px}',
+    // 悬浮某条灵感的左侧小窗：与快捷短语悬浮预览同款，长文可上下滚动查看全文。
+    '.wbs-insp-tip{position:absolute;right:calc(100% + 10px);top:50%;transform:translateY(-50%);display:block;width:max-content;padding:5px 11px;border-radius:8px;font-size:12px;line-height:1.5;white-space:normal;word-break:break-word;max-width:240px;color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-popover,#fff);border:1px solid color-mix(in srgb,var(--wb-border-subtle,#ececec) 65%,transparent);box-shadow:0 6px 20px rgba(0,0,0,.16);opacity:0;visibility:hidden;transition:opacity .15s ease;pointer-events:none;z-index:2}',
+    'html[data-wbs-theme-id="nebula"] .wbs-insp-tip{background:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 94%,transparent);background-color:color-mix(in srgb,var(--wb-bg-popover,#1a1729) 94%,transparent);border-color:var(--wb-border-strong,#3a3160);box-shadow:0 8px 24px rgba(0,0,0,.4);backdrop-filter:blur(14px) saturate(1.12);-webkit-backdrop-filter:blur(14px) saturate(1.12)}',
+    '.wbs-insp-tip.is-visible{opacity:1;visibility:visible;pointer-events:auto}',
+    '.wbs-insp-tip-body{display:block;max-height:240px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:transparent transparent;white-space:normal;word-break:break-word}',
+    '.wbs-insp-tip-body::-webkit-scrollbar{width:6px}',
+    '.wbs-insp-tip-body::-webkit-scrollbar-thumb{background:transparent;border-radius:3px}',
+    '.wbs-insp-tip-body:hover::-webkit-scrollbar-thumb,.wbs-insp-tip-body::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--wb-icon-secondary,#666) 45%,transparent)}',
+    '.wbs-insp-tip::before{content:"";position:absolute;left:100%;top:50%;transform:translateY(-50%);border:5px solid transparent;border-left-color:var(--wb-border-subtle,#ececec)}',
+    // 灵感浮层：与快捷短语同款玻璃表面，但比快捷短语（280px）更收敛，避免遮挡输入框；
+    // 标题 + 紧凑列表 + 底部文字动作，不设范围切换。
+    '.wbs-explore-pop.wbs-insp-pop{width:260px;max-width:86vw}',
+    '.wbs-explore-card.wbs-insp-pop-card{display:flex;flex-direction:column;gap:4px;padding:7px 6px 6px}',
+    '.wbs-insp-pop-head{display:flex;align-items:center;gap:4px;padding:0 2px 1px}',
+    '.wbs-insp-pop-title{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-insp-pop-count{margin-left:auto;font-size:12px;font-weight:500;color:var(--wb-icon-tertiary,#999);font-variant-numeric:tabular-nums}',
+    '.wbs-insp-pop-close{display:flex;align-items:center;justify-content:center;flex:0 0 auto;width:18px;height:18px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--wb-icon-tertiary,#999);cursor:pointer;transition:background .12s ease,color .12s ease}',
+    '.wbs-insp-pop-close:hover{background:color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 10%,transparent);color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-insp-pop-list{display:flex;flex-direction:column;gap:3px;overflow:visible;overflow-anchor:none;padding:0 1px}',
     '.wbs-sess-filter-row{display:flex;align-items:center;gap:8px}',
     '.wbs-sess-flabel{font-size:12px;color:var(--wb-icon-tertiary,#999);flex-shrink:0;width:28px}',
     /* 账号筛选：Select 下拉（尺寸参考主题页「更换头像」按钮） */
@@ -42456,6 +43700,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-oat-confirm-note{margin-top:4px;font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666)}',
     '.wbs-oat-chip.is-new{border-color:transparent;background:#e5484d;color:#fff;font-weight:600}',
     '.wbs-oat-chip.is-missed{border-color:color-mix(in srgb,#d48a19 45%,transparent);background:color-mix(in srgb,#d48a19 14%,transparent);color:#a56412;font-weight:600}',
+    '.wbs-oat-chip.is-rerun{border-color:color-mix(in srgb,#3b82f6 40%,transparent);background:color-mix(in srgb,#3b82f6 12%,transparent);color:#2563eb;font-weight:600}',
     '.wbs-sess-newdot{display:inline-flex;align-items:center;justify-content:center;min-width:14px;height:14px;margin-left:1px;padding:0 4px;border-radius:999px;background:#e5484d;color:#fff;font-size:10px;font-weight:700;line-height:1}',
     '.wbs-sess-newdot[hidden]{display:none!important}',
     '.wbs-sess-export-progress{padding:16px;box-sizing:border-box;pointer-events:auto;font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}.wbs-sess-export-progress[hidden],.wbs-sess-export-progress [hidden]{display:none!important}.wbs-modal.wbs-sess-export-dialog{box-sizing:border-box;width:min(380px,calc(100% - 24px));max-width:100%;max-height:100%;overflow:auto;padding:16px 16px 14px}.wbs-sess-export-dialog .wbs-modal-title{font-size:13px;line-height:1.35;margin:0 0 8px}.wbs-sess-export-dialog .wbs-modal-body{gap:2px;margin-bottom:14px}.wbs-sess-export-dialog progress{display:block;width:100%;height:5px;margin:0;border:0;border-radius:999px;overflow:hidden;appearance:none;accent-color:var(--wb-button-primary-bg)}.wbs-sess-export-dialog progress::-webkit-progress-bar{border-radius:999px;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 12%,transparent)}.wbs-sess-export-dialog progress::-webkit-progress-value{border-radius:999px;background:var(--wb-button-primary-bg,#1f1f1f)}.wbs-sess-export-dialog [data-export-detail]{overflow-wrap:anywhere;white-space:pre-wrap;color:var(--wb-color-text-secondary);font-size:11px;line-height:1.55;font-variant-numeric:tabular-nums}.wbs-sess-export-dialog .wbs-modal-actions{flex-wrap:wrap;margin-top:0}.wbs-sess-export-dialog .wbs-modal-btn{min-width:64px}.wbs-sess-export-dialog [data-export-cancel]{margin-right:auto;border-color:transparent;background:transparent;color:var(--wb-icon-secondary,#667085)}.wbs-sess-export-dialog [data-export-cancel]:hover:not(:disabled){border-color:transparent;background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f)}',
