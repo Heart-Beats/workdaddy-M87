@@ -571,7 +571,7 @@ test('CI 发布链不再同步 Gitee，改由本地脚本上传', () => {
   assert.match(local, /DEFAULT_PLATFORMS/, '默认平台必须沿用 Windows 加 macOS 的配额取舍');
   assert.match(local, /--replace-existing/, '同版本重建必须覆盖 Gitee 附件');
   assert.match(local, /'gitee-token\.txt'/, '令牌必须支持放在已忽略的 release 缓存目录');
-  assert.match(readSource('Publish-Gitee.cmd'), /scripts\\gitee-publish-local\.js/, '本地发布入口必须调用发布脚本');
+  assert.match(readSource('Publish-Gitee.cmd'), /scripts\\release-local\.js/, '本地发布入口必须调用一键构建发布脚本');
 });
 
 test('脚本默认值说明配额取舍', () => {

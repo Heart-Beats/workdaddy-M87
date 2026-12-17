@@ -351,6 +351,9 @@ powershell -File scripts/build-windows-native.ps1
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
 powershell -File scripts/build-win-release.ps1 -Version 5.2.0.13
 
+# 本地一键构建并发布 Gitee 发行版（macOS dmg 自动从 GitHub 下载）
+Publish-Gitee.cmd
+
 # 只打一个产品的便携包（不清理 release/）
 WORKDADDY_BUILD_PROFILE=codebuddy-cn bash scripts/build-win-zip.sh
 
@@ -365,5 +368,5 @@ bash scripts/build-mac-dmg.sh
 
 - `release/` 是产物目录，修改必须落在 `scripts/` 后重新构建。全量构建会先清理旧产物，单产品打包默认不清场。
 - 界面文案只写状态、数值和操作，不写机制解释；`scripts/test/build-and-bridge.test.js` 会检查新增文案。
-- 版本发布说明写在 `docs/releases/v<版本>.md`，并须遵循统一格式：一级标题为版本号（如 `# v5.2.0.12`），其下依次且仅含 `## 更新` 与 `## 修复` 两个板块，内容只写本次变更；格式不符时发布流水线会拒绝该文件并中止发布。发布流水线检测到该文件且格式正确时，会优先将它作为 GitHub Release 的说明正文，缺失或内容为空时沿用 GitHub 自动生成的说明。CI 只发布 GitHub Release；Gitee 发行版在 GitHub 发布完成后由本地脚本沿用发行版说明并上传校验文件：`node scripts/gitee-publish-local.js --version <版本>`（需要 `GITEE_TOKEN` 环境变量或本地令牌文件，`--dry-run` 可先预览）。
+- 版本发布说明写在 `docs/releases/v<版本>.md`，并须遵循统一格式：一级标题为版本号（如 `# v5.2.0.12`），其下依次且仅含 `## 更新` 与 `## 修复` 两个板块，内容只写本次变更；格式不符时发布流水线会拒绝该文件并中止发布。发布流水线检测到该文件且格式正确时，会优先将它作为 GitHub Release 的说明正文，缺失或内容为空时沿用 GitHub 自动生成的说明。CI 只发布 GitHub Release；Gitee 发行版在 GitHub 发布完成后双击根目录 `Publish-Gitee.cmd`（等价 `node scripts/release-local.js --version <版本>`）：先本地构建 4 个 Windows 产品，再沿用发行版说明上传校验文件（Windows 12 个包复用 `release/windows`，macOS 4 个 dmg 从 GitHub Release 下载到缓存）。需要 `GITEE_TOKEN` 环境变量或本地令牌文件；`--dry-run` 预览、`--skip-build` 跳过构建、`--from-github` 全部使用官方资产、`--replace-existing` 同版本覆盖。
 - `scripts/node_modules/ws` 是唯一内置依赖。新增依赖时同时提交 `package.json` 和锁文件。

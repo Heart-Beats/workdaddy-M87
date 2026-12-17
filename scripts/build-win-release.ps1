@@ -42,7 +42,8 @@ function Find-Executable {
     [string]$ExplicitPath,
     [string[]]$Candidates,
     [string]$CommandName,
-    [string]$MissingMessage
+    [string]$MissingMessage,
+    [switch]$PreferCandidates
   )
 
   if ($ExplicitPath) {
@@ -51,12 +52,26 @@ function Find-Executable {
     throw "找不到指定的 ${CommandName}: $resolved"
   }
 
+  # bash.exe 在装有 WSL 的机器上会先解析到 System32\bash.exe，直接走它会失败；
+  # 构建需要的是 Git for Windows 自带的 Git Bash，所以候选路径优先且排除 System32。
+  $fromPath = $null
   $command = Get-Command $CommandName -ErrorAction SilentlyContinue
   if ($command -and $command.Source -and (Test-Path -LiteralPath $command.Source -PathType Leaf)) {
-    return $command.Source
+    $source = $command.Source
+    if (-not $PreferCandidates -or $source -notmatch '\\Windows\\(System32|Sysnative|SysWOW64)\\') {
+      $fromPath = $source
+    }
   }
-  foreach ($candidate in $Candidates) {
-    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+  if ($PreferCandidates) {
+    foreach ($candidate in $Candidates) {
+      if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    if ($fromPath) { return $fromPath }
+  } else {
+    if ($fromPath) { return $fromPath }
+    foreach ($candidate in $Candidates) {
+      if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
   }
   throw $MissingMessage
 }
@@ -163,7 +178,7 @@ try {
     (Join-Path ${env:ProgramFiles(x86)} 'Git\bin\bash.exe'),
     (Join-Path ${env:ProgramFiles(x86)} 'Git\usr\bin\bash.exe')
   )
-  $bash = Find-Executable $GitBashPath $gitBashCandidates 'bash.exe' '找不到 Git Bash（bash.exe），请安装 Git for Windows 或使用 -GitBashPath 指定路径。'
+  $bash = Find-Executable $GitBashPath $gitBashCandidates 'bash.exe' '找不到 Git Bash（bash.exe），请安装 Git for Windows 或使用 -GitBashPath 指定路径。' -PreferCandidates
 
   $isccCandidates = @(
     (Join-Path ${env:LOCALAPPDATA} 'Programs\Inno Setup 6\ISCC.exe'),
