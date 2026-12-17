@@ -226,8 +226,11 @@ test('Linux updater installs the verified deb and restarts the new daemon', () =
   assert.match(apply, /WBSWITCH_DATA_DIR="\$DATA_DIR"/, '重启时必须沿用原数据目录');
 });
 
-test('Windows update check tries GitHub and Gitee with the same sticky source order', () => {
+test('Windows update check tries Gitee first, then GitHub with the same sticky source order', () => {
   assert.match(daemon, /const order = updateSourceOrder\(\);/);
+  assert.match(daemon, /const UPDATE_SOURCES = \[\s*\{ id: 'gitee'/, '国内加速源必须排在第一位');
+  assert.match(daemon, /const mirror = list\.find\(\(s\) => s\.id === 'gitee'\)/, 'Gitee 可用时必须固定优先');
+  assert.match(daemon, /const sticky = rest\.find/, '其余源仍按上次成功的粘性源补齐');
   assert.match(daemon, /httpsGet\(source\.api\)/);
   assert.match(daemon, /httpsGetPowerShell\(source\.api, UPDATE_REQ_TIMEOUT\)/);
   assert.match(daemon, /source=\$\{updateState\.source\}/);

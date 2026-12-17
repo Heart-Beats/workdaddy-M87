@@ -685,6 +685,67 @@ async function verifyAnonymous(options) {
   return { names, root };
 }
 
+// 发布前判定 Gitee 是否真的需要同步：GitHub Release 已完整、但 Gitee 附件缺失
+// 时也必须补发，否则国内用户没有加速源。这里只读 Gitee API，不依赖令牌。
+function expectedAssetsFromJson(json, version, platforms) {
+  const assets = Array.isArray(json) ? json : (json && Array.isArray(json.assets) ? json.assets : []);
+  const names = selectAssets(assets.map((asset) => ({
+    name: asset && asset.name,
+    size: Number(asset && asset.size) || 0,
+  })), { version, platforms });
+  const sizes = new Map(assets.map((asset) => [asset && asset.name, Number(asset && asset.size) || 0]));
+  return names.uploads.map((name) => ({ name, size: sizes.get(name) || 0 }));
+}
+
+async function checkSyncNeeded(options) {
+  const repo = parseRepo(options.repo || DEFAULT_REPO);
+  const tag = String(options.tag || '').trim();
+  const version = String(options.version || '').trim();
+  if (!tag) throw new Error('缺少 --tag');
+  if (!version) throw new Error('缺少 --version');
+  if (!options.expectedFile) throw new Error('缺少 --expected-file');
+  const json = JSON.parse(fs.readFileSync(options.expectedFile, 'utf8'));
+  const expected = expectedAssetsFromJson(json, version, options.platforms);
+  if (!expected.length) throw new Error('GitHub Release 没有匹配的 windows/macos 资产，拒绝判定 Gitee 已同步');
+  if (options.replaceExisting) {
+    return { needed: true, reason: 'force', expected: expected.length, missing: expected.map((item) => item.name) };
+  }
+
+  let release = null;
+  try {
+    release = await giteeRequest({
+      api: options.api,
+      fetchImpl: options.fetchImpl,
+      path: '/repos/' + repo.fullName + '/releases/tags/' + encodeURIComponent(tag),
+      context: '读取 Gitee 发行版',
+    });
+  } catch (error) {
+    // 404 表示 Gitee 还没有这个发行版；其它错误也宁可走一次同步，让同步脚本
+    // 打明确错误，不能因为 API 抖动就静默跳过导致加速源长期为空。
+    const reason = error && error.status === 404 ? 'gitee-release-missing' : 'gitee-api-unavailable';
+    return { needed: true, reason, expected: expected.length, missing: expected.map((item) => item.name) };
+  }
+
+  const remote = new Map();
+  for (const asset of (release && release.assets) || []) {
+    const name = assetNameOf(asset);
+    if (name) remote.set(name, Number(asset.size) || 0);
+  }
+  const missing = expected.filter((item) => {
+    const size = remote.get(item.name);
+    if (size === undefined) return true;
+    // 与 runSync 的 stale 判定保持一致：两边体积都不知道时按已同步处理，
+    // 体积都明确却不一致时视为旧包，必须删了重传。
+    return size > 0 && item.size > 0 && size !== item.size;
+  }).map((item) => item.name);
+  return {
+    needed: missing.length > 0,
+    reason: missing.length ? 'assets-missing-or-stale' : 'complete',
+    expected: expected.length,
+    missing,
+  };
+}
+
 function parseArgs(argv) {
   const options = {
     repo: process.env.GITEE_REPO || DEFAULT_REPO,
@@ -698,6 +759,8 @@ function parseArgs(argv) {
     name: '',
     target: 'master',
     dryRun: false,
+    check: false,
+    expectedFile: '',
     replaceExisting: false,
     verifyAnonymous: true,
     token: process.env.GITEE_TOKEN || '',
@@ -723,6 +786,8 @@ function parseArgs(argv) {
     else if (flag === '--target') options.target = take();
     else if (flag === '--api') options.api = take();
     else if (flag === '--dry-run') options.dryRun = true;
+    else if (flag === '--check') options.check = true;
+    else if (flag === '--expected-file') options.expectedFile = take();
     else if (flag === '--replace-existing') options.replaceExisting = true;
     else if (flag === '--no-verify') options.verifyAnonymous = false;
     else if (flag === '--help' || flag === '-h') options.help = true;
@@ -746,7 +811,15 @@ function listAssetFiles(assetDir, version, platforms) {
 async function main(argv = process.argv.slice(2)) {
   const options = parseArgs(argv);
   if (options.help) {
-    console.log('用法: GITEE_TOKEN=xxx node scripts/gitee-release-sync.js --tag v1.0.0 --version 1.0.0 --asset-dir <目录> [--platforms windows,macos] [--keep 1] [--dry-run]');
+    console.log('用法: node scripts/gitee-release-sync.js --tag v1.0.0 --version 1.0.0 --asset-dir <目录> [--platforms windows,macos] [--keep 1] [--dry-run]');
+    console.log('判定: node scripts/gitee-release-sync.js --check --expected-file <GitHub Release assets.json> --tag v1.0.0 --version 1.0.0');
+    return 0;
+  }
+  if (options.check) {
+    const result = await checkSyncNeeded(options);
+    console.log(result.needed ? 'true' : 'false');
+    console.error('[gitee] 同步判定: ' + result.reason +
+      '；期望资产 ' + result.expected + ' 个；缺失 ' + (result.missing.join(', ') || '无'));
     return 0;
   }
   if (!options.assetDir) throw new Error('缺少 --asset-dir');
@@ -807,6 +880,8 @@ module.exports = {
   planPrune,
   appendMirrorNotice,
   giteeRequest,
+  checkSyncNeeded,
+  expectedAssetsFromJson,
   uploadAttachment,
   postMultipartFile,
   runSync,

@@ -1062,14 +1062,14 @@ const UPDATE_GITEE_REPO = process.env.WBSWITCH_GITEE_REPO || 'M87monster/workdad
 // 远程更新源为本仓库（M87shaonv/workdaddy-M87）的 GitHub Releases：
 // 只有 Release tag 版本严格高于 DAEMON_VERSION 才会提示更新，安装包与
 // SHA256SUMS.txt 全部由本仓库发布流水线生成，不读取任何第三方地址。
-// 更新源降级链：GitHub 优先，请求失败（超时/非 200/解析失败）自动降级 Gitee 国内镜像。
+// 更新源降级链：Gitee 国内镜像优先，不可用/无资产时回退 GitHub。
 // 检测与下载始终使用同一个源；下载 URL 只允许从这两个白名单 origin 派生，不信任响应里的任意 URL。
 // 注意：Gitee 仓库可能暂时没有发布任何 Release，此时接口返回 404。404 属于
 // 「源上没有可供检查的内容」而不是网络故障，必须静默并做冷却，避免每次检查
 // 都白打一次请求、写一条失败日志，甚至把 GitHub 正常的结果判成“所有源均不可用”。
 const UPDATE_SOURCES = [
-  { id: 'github', api: `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, downloadRoot: `https://github.com/${UPDATE_REPO}/releases/download` },
   { id: 'gitee', api: `https://gitee.com/api/v5/repos/${UPDATE_GITEE_REPO}/releases/latest`, downloadRoot: `https://gitee.com/${UPDATE_GITEE_REPO}/releases/download` },
+  { id: 'github', api: `https://api.github.com/repos/${UPDATE_REPO}/releases/latest`, downloadRoot: `https://github.com/${UPDATE_REPO}/releases/download` },
 ];
 const UPDATE_API = UPDATE_SOURCES[0].api; // 首选源（日志/调试兼容保留）
 const UPDATE_CHECK_INTERVAL = 6 * 3600 * 1000; // 每 6 小时检查一次（GitHub 未认证限流 60 次/h）
@@ -1147,14 +1147,21 @@ try {
   if (c) mergeUpdateSourceCooldowns(c.sourceCooldowns);
 } catch (_) {}
 
-// 源尝试顺序：粘性源优先，其余按 UPDATE_SOURCES 定义顺序补齐；
-// 处于 404 冷却期的源直接跳过（全部都在冷却时仍回退为全量尝试）。
+// 源尝试顺序：Gitee 可用时固定排第一（国内加速源优先），其余按上次成功的
+// 粘性源补齐；处于 404 冷却期的源直接跳过（全部都在冷却时仍回退为全量尝试）。
+// 只按粘性源排序会让国内用户一直停在 GitHub 上，Gitee 补发好后也没有机会被选中。
 function updateSourceOrder() {
   const now = Date.now();
   const usable = UPDATE_SOURCES.filter((source) => !(Number(updateSourceCooldowns[source.id]) > now));
   const list = usable.length ? usable : UPDATE_SOURCES;
-  const head = list.find((s) => s.id === updateState.source);
-  return head ? [head, ...list.filter((s) => s !== head)] : list;
+  const mirror = list.find((s) => s.id === 'gitee');
+  if (!mirror) {
+    const head = list.find((s) => s.id === updateState.source);
+    return head ? [head, ...list.filter((s) => s !== head)] : list;
+  }
+  const rest = list.filter((s) => s !== mirror);
+  const sticky = rest.find((s) => s.id === updateState.source);
+  return sticky ? [mirror, sticky, ...rest.filter((s) => s !== sticky)] : [mirror, ...rest];
 }
 
 function candidateChecksumsUrl(candidate) {

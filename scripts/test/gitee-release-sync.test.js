@@ -24,6 +24,8 @@ const {
   redact,
   describeError,
   uploadAttachment,
+  checkSyncNeeded,
+  expectedAssetsFromJson,
   selectAssets,
   assertBudget,
   assetNameOf,
@@ -597,6 +599,15 @@ test('工作流把 Gitee 同步接进发布链路并保持非强制推送', () =
   assert.match(mirror, /git "\$\{git_auth\[@\]\}" ls-remote --tags/, '必须先读远端 tag 再决定推不推');
   assert.match(mirror, /rev-parse "\$tag\^\{\}"/, '必须按解引用后的提交比对');
   assert.match(mirror, /拒绝覆盖/, '不同提交必须直接失败');
+
+  // GitHub 已发布（plan=already-released）时 release 作业被跳过，但 Gitee 仍可能
+  // 缺附件；发布作业必须进入只读判定，再决定是否下载并上传。
+  const publish = workflow.slice(workflow.indexOf('publish-gitee:'), workflow.indexOf('smoke-portable:'));
+  assert.match(publish, /Check Gitee release assets/, '必须先只读判定 Gitee 是否需要同步');
+  assert.match(publish, /--check/, '判定必须复用同步脚本的只读模式');
+  assert.match(publish, /steps\.sync-check\.outputs\.needed == 'true'/, '下载和上传都要按判定结果执行');
+  assert.doesNotMatch(publish, /needs\.plan\.outputs\.release == 'true'/, '不能再让 already-released 跳过 Gitee 补发');
+  assert.match(publish, /needs\.release\.result == 'skipped'/, '必须允许已发布版本的跳过态');
 });
 
 test('脚本默认值说明配额取舍', () => {
@@ -650,4 +661,85 @@ test('describeError 展开 fetch failed 的底层原因', () => {
   assert.match(text, /fetch failed/);
   assert.match(text, /UND_ERR_HEADERS_TIMEOUT/);
   assert.match(text, /Headers Timeout Error/);
+});
+
+function expectedFile(t, assets) {
+  const dir = temporaryDir(t);
+  const file = path.join(dir, 'github-release.json');
+  fs.writeFileSync(file, JSON.stringify({ assets }));
+  return file;
+}
+
+test('只读判定：GitHub 已发布但 Gitee 缺附件时要求同步', async (t) => {
+  const file = expectedFile(t, [
+    { name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 },
+    { name: 'workdaddy-Portable-5.2.0.10.zip', size: 50 },
+    { name: 'WorkDaddy_5.2.0.10_amd64.deb', size: 999 },
+    { name: CHECKSUM_ASSET, size: 10 },
+  ]);
+  const state = {
+    repo: DEFAULT_REPO,
+    tag: TAG,
+    release: { id: 1, tag_name: TAG, assets: [{ name: CHECKSUM_ASSET, size: 10 }] },
+  };
+  const { fetchImpl } = fakeFetch(state);
+  const result = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl,
+  });
+  assert.equal(result.needed, true);
+  assert.deepEqual(result.missing.sort(), [
+    'workdaddy-Portable-5.2.0.10.zip',
+    'workdaddy-Setup-5.2.0.10.exe',
+  ]);
+  assert.equal(result.expected, 3, 'Linux deb 不能进 Gitee 同步判定');
+});
+
+test('只读判定：资产齐全跳过，Gitee 无发行版或强制模式仍同步', async (t) => {
+  const assets = [
+    { name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 },
+    { name: CHECKSUM_ASSET, size: 10 },
+  ];
+  const file = expectedFile(t, assets);
+  const complete = fakeFetch({
+    repo: DEFAULT_REPO, tag: TAG,
+    release: { id: 2, tag_name: TAG, assets: assets.map((a) => ({ ...a })) },
+  });
+  const ok = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl: complete.fetchImpl,
+  });
+  assert.equal(ok.needed, false);
+  assert.equal(ok.reason, 'complete');
+
+  const missing = fakeFetch({ repo: DEFAULT_REPO, tag: TAG, release: null });
+  const absent = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl: missing.fetchImpl,
+  });
+  assert.equal(absent.needed, true);
+  assert.equal(absent.reason, 'gitee-release-missing');
+
+  const forced = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', replaceExisting: true,
+    fetchImpl: async () => { throw new Error('强制模式不应再请求 Gitee'); },
+  });
+  assert.equal(forced.needed, true);
+  assert.equal(forced.reason, 'force');
+});
+
+test('只读判定：同名资产体积变化视为旧包，必须重传', async (t) => {
+  const file = expectedFile(t, [{ name: 'workdaddy-Setup-5.2.0.10.exe', size: 100 }]);
+  const state = {
+    repo: DEFAULT_REPO, tag: TAG,
+    release: { id: 3, tag_name: TAG, assets: [{ name: 'workdaddy-Setup-5.2.0.10.exe', size: 90 }] },
+  };
+  const { fetchImpl } = fakeFetch(state);
+  const result = await checkSyncNeeded({
+    expectedFile: file, repo: DEFAULT_REPO, tag: TAG, version: VERSION,
+    platforms: 'windows', fetchImpl,
+  });
+  assert.equal(result.needed, true);
+  assert.equal(result.reason, 'assets-missing-or-stale');
 });

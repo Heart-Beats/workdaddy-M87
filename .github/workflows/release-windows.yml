@@ -1071,8 +1071,8 @@ jobs:
   publish-gitee:
     name: Publish Gitee release
     needs: [verify, plan, release, gitee-gate, mirror-gitee-refs]
-    # release 作业在「同版本已发布」时会整段跳过，补发场景必须能继续跑，
-    # 因此用 always() 显式放开跳过态，再用结果判断把关。
+    # release 作业在「同版本已发布」时会整段跳过，但 Gitee 可能还没补上附件；
+    # 这里只要求校验通过、引用同步成功，不要求 release 真的构建过。
     # 引用没同步成功就不发发行版：发行版指向不存在的提交比不发更难排查。
     if: |
       always() &&
@@ -1080,8 +1080,7 @@ jobs:
       needs.verify.result == 'success' &&
       needs.plan.result == 'success' &&
       needs.mirror-gitee-refs.result == 'success' &&
-      ((needs.plan.outputs.release == 'true' && needs.release.result == 'success') ||
-       (inputs.gitee_backfill == true && (needs.release.result == 'success' || needs.release.result == 'skipped')))
+      (needs.release.result == 'success' || needs.release.result == 'skipped')
     runs-on: ubuntu-latest
     # 16 个附件合计约 740MB 跨境上传到 Gitee；慢速链路下 90 分钟可能不够，
     # 放宽到 180 分钟，配合脚本内的分文件超时与重试。
@@ -1099,7 +1098,32 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Check Gitee release assets
+        id: sync-check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          REPO: ${{ needs.gitee-gate.outputs.repo }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          FORCE_RELEASE: ${{ inputs.force_release == true && 'true' || 'false' }}
+          BACKFILL: ${{ inputs.gitee_backfill == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          # GitHub 已发布但 Gitee 仍缺附件时也要补发，不能跟着 plan 的
+          # already-released 一起跳过。只读判定，不下载 741MB 资产。
+          gh release view "$TAG" --json assets > github-release.json
+          extra=()
+          if [ "$FORCE_RELEASE" = "true" ] || [ "$BACKFILL" = "true" ]; then
+            extra+=(--replace-existing)
+          fi
+          needed="$(node scripts/gitee-release-sync.js --check \
+            --expected-file github-release.json \
+            --repo "$REPO" --tag "$TAG" --version "$VERSION" "${extra[@]}")"
+          echo "needed=$needed" >> "$GITHUB_OUTPUT"
+          echo "Gitee 同步判定: $needed"
+
       - name: Download Windows and macOS assets from GitHub Release
+        if: steps.sync-check.outputs.needed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
@@ -1116,6 +1140,7 @@ jobs:
           ls -l gitee-assets
 
       - name: Sync Windows and macOS assets to Gitee
+        if: steps.sync-check.outputs.needed == 'true'
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           REPO: ${{ needs.gitee-gate.outputs.repo }}
@@ -1146,12 +1171,16 @@ jobs:
 
       - name: Report Gitee sync result
         if: always()
+        env:
+          NEEDED: ${{ steps.sync-check.outputs.needed }}
         run: |
           set -uo pipefail
           {
             echo "### Gitee 发行版同步"
             echo ""
-            if [ -f gitee-sync.log ]; then
+            if [ "$NEEDED" != "true" ]; then
+              echo "Gitee 资产已齐全，本次跳过上传。"
+            elif [ -f gitee-sync.log ]; then
               grep -E '^GITEE_SYNC=' gitee-sync.log || true
               echo ""
               echo '```'
