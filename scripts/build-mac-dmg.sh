@@ -573,7 +573,28 @@ tiffutil -cathidpicheck "$BACKGROUND_1X" "$BACKGROUND_2X" -out "$RENDERED_BACKGR
 
 # 先创建可写镜像，让 Finder 把窗口尺寸、图标位置和背景写进卷根目录的
 # .DS_Store；布局完成后再转成只读压缩镜像。
-hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null
+# macOS 13+ runner 上 Spotlight/XProtect 会在新卷创建瞬间抢占，hdiutil create
+# 偶发返回 Resource busy（actions/runner-images#7522）。该错误是瞬时抖动，
+# 仅对该签名做有限重试，其它错误立即失败，避免掩盖真实打包问题。
+create_rw_dmg() {
+  local attempt=1 status=0 stderr_file="$DMG_TEMP_DIR/create.stderr"
+  while true; do
+    if hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null 2>"$stderr_file"; then
+      return 0
+    else
+      status=$?
+    fi
+    cat "$stderr_file" >&2 || true
+    if [ "$attempt" -ge 4 ] || ! grep -qi 'Resource busy' "$stderr_file"; then
+      return "$status"
+    fi
+    echo "==> hdiutil create 报 Resource busy，清理残留镜像后重试（第 ${attempt} 次）" >&2
+    rm -f -- "$RW_DMG"
+    sleep $((attempt * 2))
+    attempt=$((attempt + 1))
+  done
+}
+create_rw_dmg
 hdiutil attach -readwrite -noverify -noautoopen -plist "$RW_DMG" > "$ATTACH_PLIST"
 read -r DMG_DEVICE MOUNT_DIR < <(python3 - "$ATTACH_PLIST" <<'PY'
 import plistlib

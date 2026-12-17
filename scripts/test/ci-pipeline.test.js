@@ -81,6 +81,20 @@ test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
   assert.match(workflow, /\/api\/\$\{endpoint\}/);
 });
 
+test('macOS DMG 创建对 hdiutil Resource busy 抖动做有限重试', () => {
+  const mac = read('scripts/build-mac-dmg.sh');
+  assert.match(
+    mac,
+    /create_rw_dmg\(\) \{[\s\S]*?hdiutil create[^\n]*-ov -format UDRW "\$RW_DMG"/,
+    '必须封装 hdiutil create 重试函数',
+  );
+  assert.match(mac, /grep -qi 'Resource busy' "\$stderr_file"/, '只对 Resource busy 瞬时抖动重试');
+  assert.match(mac, /rm -f -- "\$RW_DMG"/, '重试前必须清理失败留下的半成品镜像');
+  assert.match(mac, /\[ "\$attempt" -ge 4 \]/, '重试次数必须有上限');
+  assert.match(mac, /\ncreate_rw_dmg\n/, '打包入口必须调用重试函数');
+  assert.doesNotMatch(mac, /^hdiutil create /m, '不能保留无重试的裸 hdiutil create');
+});
+
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
   assert.match(workflow, /应有 25 个资产（24 包 \+ SHA256SUMS）/);
