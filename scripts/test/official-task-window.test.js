@@ -253,3 +253,20 @@ test('入口与窗口标题写定时任务列表，不再叫会话任务列表',
   // 英文词条跟着改名，否则英文环境下按钮还是中文。
   assert.match(injectSource, /'定时任务列表': 'Scheduled task list'/);
 });
+
+test('已补跑任务显示补跑标记并隐藏补跑按钮，确认文案写明同一周期只补跑一次', () => {
+  const missedAt = Date.UTC(2026, 11, 15, 1, 0);
+  const missed = { ...GROUPS[0], missed: true, missedAt, rerunBlocked: false };
+  const available = renderWindow({ groups: [missed], mask: '0' });
+  assert.match(available.list, /data-oat-run="g1"/, '未补跑的错过任务仍能补跑');
+  const blocked = renderWindow({
+    groups: [{ ...missed, rerunBlocked: true, manualRerunAt: Date.UTC(2026, 11, 15, 2, 0) }],
+    mask: '0',
+  });
+  assert.match(blocked.list, /is-rerun/, '已补跑要有视觉标记');
+  assert.match(blocked.list, /已补跑/);
+  assert.doesNotMatch(blocked.list, /data-oat-run/, '同一周期只补跑一次，不再显示补跑按钮');
+  assert.match(injectSource, /把下次执行时间改到现在 客户端会尽快执行一次 同一周期只补跑一次/);
+  assert.match(injectSource, /'同一周期只补跑一次': 'A missed slot can only be rerun once'/);
+  assert.match(injectSource, /'已补跑': 'Rerun requested'/);
+});

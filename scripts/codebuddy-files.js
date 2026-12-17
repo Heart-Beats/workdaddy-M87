@@ -453,7 +453,7 @@ function createCodeBuddyFiles({root, dataRoot, sync, resolveAccountUid = uid => 
         }
       }
     }
-    return {id,files,transcripts};
+    return {id,files,transcripts,registered:rows.has(id)};
   }
   function collect(id,options={}) {
     if(options && options.recordsOnly) {

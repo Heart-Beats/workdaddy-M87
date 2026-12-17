@@ -152,6 +152,9 @@ const CAPABILITY_MATRIX = {
     // 改快捷方式图标、按进程路径 SendMessage(WM_SETICON)，宿主形态不参与。
     // 曾经和毛玻璃机器人共用 avatarLibrary，导致 CodeDaddy 整卡消失、后端接口却一直可用。
     programIcon: true,
+    // 客户端临时文件清理四产品同源：Windows 启动时都把 TEMP/TMP 指到
+    // <dataDir>/client-tmp/<profile.id>，面板与后台接口按同一目录统计和续清。
+    clientTempCleanup: true,
   },
   differences: {
     apiTransport: {
@@ -239,11 +242,6 @@ const CAPABILITY_MATRIX = {
       overrides: { 'workbuddy-ai': true },
       reason: '软件渲染 闪屏兼容 开关只对 WorkDaddy AI 在 Windows 生效 国内 WorkBuddy 与 CodeDaddy 宿主不提供该启动参数',
     },
-    clientTempCleanup: {
-      defaultValue: true,
-      overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: '客户端临时文件清理只针对 WorkBuddy 的数据目录布局 CodeDaddy 是 IDE 临时文件由宿主自身管理 面板不提供清理卡',
-    },
     hideEmptyDraftSessions: {
       defaultValue: false,
       overrides: { 'codebuddy-cn': true, 'codebuddy-intl': true },
@@ -328,7 +326,7 @@ const BUILD_RUNTIME_FILES = [
   'automation-model.js', 'automation-packages.js', 'automation-compatibility.js',
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',
   'automation-zip.js', 'automation.js', 'automation-account-sync.js',
-  'automation-session-retention.js',
+  'automation-session-retention.js', 'automation-failure.js',
   'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js',
   'session-db.js', 'session-fork.js', 'session-sync.js', 'session-hash-worker.js',
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js', 'session-ops.js',
@@ -342,7 +340,7 @@ const BUILD_RUNTIME_FILES = [
   'session-owner-ledger.js',
   'growth-daily.js', 'atomic-file-write.js', 'client-launch-settings.js',
   'codebuddy-launch-workspace.js',
-  'client-temp.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
+  'client-temp.js', 'storage-usage.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
   'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',

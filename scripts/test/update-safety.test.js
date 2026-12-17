@@ -2,7 +2,9 @@
 
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('node:events');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
@@ -859,6 +861,257 @@ test('VBS 启动参数双写引号转义，并拒绝含 CR/LF 的参数', () => 
     const argv = parseWindowsCommandLine('powershell.exe -File ' + quoteArgument(sample));
     assert.deepEqual(argv, ['powershell.exe', '-File', sample], '转义后必须还原成同一个参数: ' + sample);
   }
+});
+
+test('apply-update.vbs 保持纯 ASCII 与 CRLF，避免 WSH 按 ANSI 代码页解析吞掉换行', (t) => {
+  // 5.2.0.11/5.2.0.12 的回归：WSH 用系统 ANSI 代码页（中文 Windows 为 CP936）读取 .vbs，
+  // UTF-8 中文注释在 CP936 下会把换行吞进双字节字符，导致编译阶段就报「缺少语句」，
+  // 更新脚本根本起不来（wscript 弹窗，daemon 30 秒后判 apply-never-started）。
+  const raw = fs.readFileSync(path.join(root, 'apply-update.vbs'));
+  assert.equal(
+    Array.from(raw).some((byte) => byte > 0x7f),
+    false,
+    'apply-update.vbs 不能包含非 ASCII 字节，中文文案用 ChrW() 拼装'
+  );
+  const latin = raw.toString('latin1');
+  assert.equal((latin.match(/(?<!\r)\n/g) || []).length, 0, 'apply-update.vbs 必须使用 CRLF 换行');
+  assert.ok(latin.includes('\r\n'), 'apply-update.vbs 不能是单行文件');
+  if (process.platform !== 'win32') return;
+  const dir = temporaryDir(t);
+  const copy = path.join(dir, 'apply-update-check.vbs');
+  fs.writeFileSync(copy, raw);
+  const result = spawnSync('cscript.exe', ['//nologo', copy], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  if (result.error && result.error.code === 'ENOENT') return;
+  assert.equal(result.error, undefined, 'cscript 编译检查不应抛出异常: ' + (result.error && result.error.message));
+  assert.equal((result.stderr || '').trim(), '', 'apply-update.vbs 必须能通过 VBScript 编译: ' + result.stderr);
+  // 无参数运行只走 WScript.Quit 1，不创建任何外部进程。
+  assert.equal(result.status, 1);
+});
+
+// ── ISSUE #79：安装阶段 verify 超时、Setup code=1、VBS 弹窗与日志乱码 ─────────
+function writePowerShellHarness(dir, name, body) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, '\uFEFF' + body, 'utf8');
+  return file;
+}
+
+function runPowerShellHarness(dir, name, body) {
+  const file = writePowerShellHarness(dir, name, body);
+  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], {
+    encoding: 'utf8',
+    timeout: 30000,
+    windowsHide: true,
+  });
+  assert.equal(result.error, undefined, 'PowerShell 测试不应抛错: ' + (result.error && result.error.message));
+  return result;
+}
+
+function runPowerShellHarnessAsync(dir, name, body) {
+  const file = writePowerShellHarness(dir, name, body);
+  return new Promise((resolve, reject) => {
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], {
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('PowerShell 测试超时'));
+    }, 30000);
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8'); });
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8'); });
+    child.on('error', (error) => { clearTimeout(timer); reject(error); });
+    child.on('close', (status) => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+  });
+}
+
+test('verify 等待容忍慢响应、按 DataDir 重读 token，避免 2 秒超时与无 token 误报', async (t) => {
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /\[string\]\$DataDir = ''/);
+  assert.match(apply, /function Read-ApplyApiToken/);
+  assert.match(apply, /-TimeoutSec \$probeTimeoutSec/);
+  assert.match(apply, /\$probeMaxTimeoutSec = 8/);
+  assert.doesNotMatch(apply, /-TimeoutSec 2\b/, '2 秒超时会误判正在启动的新版 daemon');
+  assert.match(apply, /X-WorkDaddy-Token/);
+  assert.match(apply, /-TokenAvailable \$tokenAvailable/);
+  assert.match(daemon, /'-DataDir', DATA_DIR,/);
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const token = 'a'.repeat(64);
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    requests.push({ url: req.url, token: req.headers['x-workdaddy-token'] || '' });
+    // 模拟 daemon 启动期事件循环阻塞：超过旧脚本 2 秒超时，但小于新脚本 8 秒。
+    setTimeout(() => {
+      const authed = (req.headers['x-workdaddy-token'] || '') === token;
+      res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+      res.end(JSON.stringify({
+        ok: true,
+        version: '5.2.0.13',
+        buildId: 'build-1',
+        privilege: 'standard',
+        profile: { id: 'codebuddy-cn' },
+        ...(authed ? { pid: 12345 } : {}),
+      }));
+    }, 3200);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  });
+  const port = server.address().port;
+  const dataDir = path.join(dir, 'data');
+  const appDir = path.join(dir, 'app');
+  fs.mkdirSync(path.join(appDir, 'scripts'), { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(path.join(dataDir, '.api-token'), token + '\n');
+  fs.writeFileSync(path.join(dataDir, 'ui-port.json'), JSON.stringify({ profileId: 'codebuddy-cn', port }));
+  fs.writeFileSync(path.join(appDir, 'scripts', 'daemon.js'), '// placeholder');
+
+  const start = apply.indexOf('function Read-ApplyApiToken');
+  const end = apply.indexOf('function Invoke-ApplySetupInstaller');
+  assert.ok(start >= 0 && end > start, '等待 daemon 的函数段必须可定位');
+  const waitFunctions = apply.slice(start, end);
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    `$Profile = 'codebuddy-cn'`,
+    `$Port = ${port}`,
+    `$DataDir = '${dataDir.replace(/'/g, "''")}'`,
+    `$AppDir = '${appDir.replace(/'/g, "''")}'`,
+    'function Write-ApplyLog { param([string]$Message) }',
+    'function Assert-DaemonStatusIdentity {',
+    '  param($Status, $Port, $ExpectedProfile, $ExpectedVersion, $ExpectedDaemonScript, [string]$ExpectedBuildId = "", [bool]$TokenAvailable = $true, [string]$TokenFile = "")',
+    '  if (-not $TokenAvailable) { throw "missing token" }',
+    '  if ($null -eq $Status -or $Status.pid -isnot [int]) { throw "missing pid" }',
+    '  if ($Status.profile.id -cne $ExpectedProfile) { throw "profile mismatch" }',
+    '  if ($Status.version -cne $ExpectedVersion) { throw "version mismatch" }',
+    '}',
+    waitFunctions,
+    `$deadline = [DateTimeOffset]::UtcNow.AddSeconds(15)`,
+    `try {`,
+    `  $status = Wait-ApplyDaemonReady -ExpectedVersion '5.2.0.13' -ExpectedBuildId 'build-1' -Deadline $deadline`,
+    `  Write-Output ('READY pid=' + $status.pid)`,
+    `} catch {`,
+    `  Write-Output ('FAILED ' + $_.Exception.Message)`,
+    `  exit 1`,
+    `}`,
+  ].join('\n');
+  const result = await runPowerShellHarnessAsync(dir, 'wait-daemon.ps1', harness);
+  assert.equal(result.status, 0, '慢响应 daemon 应通过 verify: ' + result.stdout + result.stderr);
+  assert.match(result.stdout, /READY pid=12345/);
+  assert.ok(requests.length >= 1, '必须实际请求 /api/status');
+  assert.equal(requests[0].token, token, '请求必须携带从 DataDir 读取的 X-WorkDaddy-Token');
+});
+
+test('无 .api-token 时身份校验给出明确错误而不是笼统字段错误', (t) => {
+  const boundary = readSource('windows-process-boundary.ps1');
+  assert.match(boundary, /未读到 \.api-token，无法验证 daemon 身份/);
+  assert.match(boundary, /TokenAvailable/);
+  if (process.platform !== 'win32') return;
+  const fn = boundary.match(/function Assert-DaemonStatusIdentity \{[\s\S]*?\n\}\n/);
+  assert.ok(fn, 'Assert-DaemonStatusIdentity 必须可定位');
+  const dir = temporaryDir(t);
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+    fn[0],
+    `$status = '{"ok":true,"version":"5.2.0.13","privilege":"standard","profile":{"id":"workbuddy-cn"}}' | ConvertFrom-Json`,
+    `try {`,
+    `  Assert-DaemonStatusIdentity -Status $status -Port 47832 -ExpectedProfile 'workbuddy-cn' -ExpectedVersion '5.2.0.13' -ExpectedDaemonScript 'C:\\WorkDaddy\\scripts\\daemon.js' -TokenAvailable $false -TokenFile 'C:\\Data\\.api-token'`,
+    `  Write-Output 'NO_ERROR'`,
+    `  exit 1`,
+    `} catch {`,
+    `  Write-Output ('ERR=' + $_.Exception.Message)`,
+    `}`,
+  ].join('\n');
+  const result = runPowerShellHarness(dir, 'assert-identity.ps1', harness);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stdout, /NO_ERROR/);
+  assert.match(result.stdout, /ERR=.*\.api-token/);
+});
+
+test('Setup.exe 静默安装 code=1 会延迟重试并给出手动安装包路径', () => {
+  const apply = readSource('apply-update.ps1');
+  assert.match(apply, /function Invoke-ApplySetupInstaller/);
+  assert.match(apply, /\/LOG="' \+ \$setupLog \+ '"/, '必须保留 Inno 安装日志便于定位 code=1');
+  assert.match(apply, /\$exitCode -eq 1 -and \$installAttempt -lt 2/, 'code=1 必须延迟重试一次');
+  const helper = apply.slice(apply.indexOf('function Invoke-ApplySetupInstaller'), apply.indexOf('function Rollback-App'));
+  assert.match(helper, /Stop-WorkBuddyForUpdate/, '重试前必须再次清理可能残留的客户端进程');
+  assert.match(helper, /请手动运行安装包/, '最终失败必须附上安装包路径');
+  assert.match(apply, /Invoke-ApplySetupInstaller -Package \$SrcPackage -TargetDir \$AppDir -LogDir \$LogDir/);
+});
+
+test('apply-update.vbs 全局错误保护、无弹窗，UTF-8 写入不带 BOM', (t) => {
+  const rawVbs = fs.readFileSync(path.join(root, 'apply-update.vbs'), 'utf8');
+  const vbs = readSource('apply-update.vbs');
+  assert.match(vbs, /On Error Resume Next\r?\nSet shell = CreateObject\("WScript\.Shell"\)/,
+    '全局初始化必须先开启 On Error Resume Next');
+  assert.match(vbs, /If Err\.Number <> 0 Then\r?\n\s*FailAndQuit/, 'COM 创建失败必须写失败回执并退出');
+  assert.match(vbs, /Sub FailAndQuit/);
+  assert.doesNotMatch(vbs, /On Error GoTo 0/, '不能关闭错误保护让 WSH 弹出运行时错误窗口');
+  assert.doesNotMatch(vbs, /MsgBox/, 'apply-update.vbs 不得弹窗');
+  assert.match(vbs, /AppendUtf8/, '失败回执必须走统一编码写入');
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const helperStart = rawVbs.indexOf('Sub AppendUtf8');
+  const helperEnd = rawVbs.indexOf('Sub WriteSpawnFailureReceipt');
+  assert.ok(helperStart >= 0 && helperEnd > helperStart, 'UTF-8 写入函数必须可定位');
+  const harness = [
+    'Option Explicit',
+    rawVbs.slice(helperStart, helperEnd),
+    'WriteUtf8 WScript.Arguments(0), "first " & ChrW(&H4E2D) & vbCrLf',
+    'AppendUtf8 WScript.Arguments(0), "second " & ChrW(&H6587) & vbCrLf',
+  ].join('\r\n');
+  const scriptPath = path.join(dir, 'utf8-helpers.vbs');
+  const outputPath = path.join(dir, 'utf8-helpers.log');
+  fs.writeFileSync(scriptPath, harness, 'latin1');
+  const result = spawnSync('cscript.exe', ['//nologo', scriptPath, outputPath], {
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const bytes = fs.readFileSync(outputPath);
+  assert.notEqual(bytes[0], 0xEF, 'UTF-8 输出不能带 BOM');
+  assert.equal(bytes.toString('utf8'), 'first 中\r\nsecond 文\r\n');
+});
+
+test('apply.log 统一写 UTF-8 无 BOM，并清理旧版本残留 BOM', (t) => {
+  const apply = readSource('apply-update.ps1');
+  assert.doesNotMatch(apply, /Add-Content[^\n]*-Encoding UTF8/);
+  assert.match(apply, /\[IO\.File\]::AppendAllText/);
+  assert.match(apply, /New-Object System\.Text\.UTF8Encoding\(\$false\)/);
+  assert.match(apply, /Remove-Utf8Bom/);
+  if (process.platform !== 'win32') return;
+
+  const dir = temporaryDir(t);
+  const logPath = path.join(dir, 'apply.log');
+  fs.writeFileSync(logPath, '\uFEFF第一行\r\n', 'utf8');
+  const start = apply.indexOf('function Write-ApplyLog');
+  const end = apply.indexOf('function Stop-ApplyTranscript');
+  assert.ok(start >= 0 && end > start, '日志函数段必须可定位');
+  const harness = [
+    "$ErrorActionPreference = 'Stop'",
+    `$script:LogPath = '${logPath.replace(/'/g, "''")}'`,
+    apply.slice(start, end),
+    'Remove-Utf8Bom -Path $script:LogPath',
+    "Write-ApplyLog 'line-two'",
+  ].join('\n');
+  const result = runPowerShellHarness(dir, 'apply-log.ps1', harness);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const bytes = fs.readFileSync(logPath);
+  assert.notEqual(bytes[0], 0xEF, '日志文件不能残留 BOM');
+  const text = bytes.toString('utf8');
+  assert.ok(text.includes('第一行'), '已有 UTF-8 中文不能被破坏');
+  assert.ok(text.includes('line-two'));
 });
 
 // ── Task 6.3：更新阶段枚举（F15）───────────────────────────────────────────

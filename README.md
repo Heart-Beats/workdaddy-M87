@@ -6,7 +6,7 @@ WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版�
 
 - 仓库：<https://github.com/M87shaonv/workdaddy-M87>
 - 镜像：<https://gitee.com/M87monster/workdaddy-M87>
-- 当前版本：`5.2.0.12`（`DAEMON_BUILD_ID = release-5.2.0.12-official-space-groups`）
+- 当前版本：`5.2.0.13`（`DAEMON_BUILD_ID = release-5.2.0.13-official-space-groups`）
 - 产品：`workbuddy-cn`（WorkDaddy）、`workbuddy-ai`（WorkDaddy AI）、`codebuddy-cn`（CodeDaddy CN）、`codebuddy-intl`（CodeDaddy）
 - 源码：`scripts/` 是唯一运行时，核心逻辑使用 Node.js 与浏览器端 JavaScript，原生启动器使用 Go，打包脚本使用 PowerShell、Inno Setup 与 Shell
 - 平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -62,7 +62,7 @@ WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版�
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\workdaddy-Setup-5.2.0.12.exe -Algorithm SHA256
+Get-FileHash .\workdaddy-Setup-5.2.0.13.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -187,7 +187,7 @@ daddy 小窗在 ChatGPT、Gemini、Claude、DeepSeek、Kimi、MiniMax 六种主�
 ## 增强功能
 
 - **免打扰**：提供五个开关，分别是沙箱外写文件免确认、常用命令行免确认、大批量删除免确认、系统级工具放行与弹窗自动点允许，支持一键全部开启。开启大批量删除免确认后，删除的文件仍然会先进入废纸篓或回收站，可以恢复。
-- **会话增强**：包括继续异常中断会话、暂存提示词、会话消息索引、分支到新会话与快捷短语。暂存提示词会进入官方消息队列并在发送后自动删除；会话消息索引在会话左侧显示消息索引，悬浮可以预览，点击或拖动可以快速定位；快捷短语可以在发送按钮面板直接发送，支持批量管理与导入导出。
+- **会话增强**：包括继续异常中断会话、灵感暂存、会话消息索引、分支到新会话与快捷短语。灵感暂存可将当前输入按会话保存，每会话最多 5 条且跨账号可见，悬浮按钮查看列表，点击正文填入输入框、点击纸飞机立即发送，发送后自动删除；会话消息索引在会话左侧显示消息索引，悬浮可以预览，点击或拖动可以快速定位；快捷短语可以在发送按钮面板直接发送，支持批量管理与导入导出。
 - **外观增强**：支持自定义程序与任务栏图标，悬浮机器人提供白色、黑色、毛玻璃三种外观，并支持闲置自动贴边。
 
 增强功能面板如下：
@@ -245,7 +245,7 @@ daddy 小窗在 ChatGPT、Gemini、Claude、DeepSeek、Kimi、MiniMax 六种主�
 ## 自动更新
 
 - **双源更新**：支持从 Gitee 国内镜像与 GitHub 双源检查更新，Gitee 可用时优先走 Gitee 加速源，不可用或资产缺失时回退 GitHub；其余源按上次成功的源排序。Windows 安装版与便携版、macOS dmg、Linux deb 会按安装形态与架构匹配对应的安装包，并校验 SHA-256 摘要。启动时会自动检查更新，也可以在关于页手动检查更新。
-- **关于页**：还提供语言切换与客户端临时文件清理。临时文件清理只统计和清理当前客户端中 7 天未修改的临时项目，保留近期文件与官方更新缓存。
+- **关于页**：提供语言切换；电脑页提供客户端数据占用统计，以及客户端临时文件、旧日志与旧同步备份清理，清理前先列出清单与大小，客户端数据与模型备份只展示不清理。
 
 ## 安全与隐私
 
@@ -349,7 +349,7 @@ git config core.hooksPath .githooks
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.12
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.13
 
 # 只打一个产品的便携包（不清理 release/）
 WORKDADDY_BUILD_PROFILE=codebuddy-cn bash scripts/build-win-zip.sh
@@ -365,5 +365,5 @@ bash scripts/build-mac-dmg.sh
 
 - `release/` 是产物目录，修改必须落在 `scripts/` 后重新构建。全量构建会先清理旧产物，单产品打包默认不清场。
 - 界面文案只写状态、数值和操作，不写机制解释；`scripts/test/build-and-bridge.test.js` 会检查新增文案。
-- 版本发布说明写在 `docs/releases/v<版本>.md`，并须遵循统一格式：一级标题为版本号（如 `# v5.2.0.12`），其下依次且仅含 `## 更新` 与 `## 修复` 两个板块，内容只写本次变更；格式不符时发布流水线会拒绝该文件并中止发布。发布流水线检测到该文件且格式正确时，会优先将它作为 GitHub Release 的说明正文，缺失或内容为空时沿用 GitHub 自动生成的说明；Gitee 发行版沿用 GitHub Release 的正文。
+- 版本发布说明写在 `docs/releases/v<版本>.md`，并须遵循统一格式：一级标题为版本号（如 `# v5.2.0.12`），其下依次且仅含 `## 更新` 与 `## 修复` 两个板块，内容只写本次变更；格式不符时发布流水线会拒绝该文件并中止发布。发布流水线检测到该文件且格式正确时，会优先将它作为 GitHub Release 的说明正文，缺失或内容为空时沿用 GitHub 自动生成的说明。CI 只发布 GitHub Release；Gitee 发行版在 GitHub 发布完成后由本地脚本沿用发行版说明并上传校验文件：`node scripts/gitee-publish-local.js --version <版本>`（需要 `GITEE_TOKEN` 环境变量或本地令牌文件，`--dry-run` 可先预览）。
 - `scripts/node_modules/ws` 是唯一内置依赖。新增依赖时同时提交 `package.json` 和锁文件。

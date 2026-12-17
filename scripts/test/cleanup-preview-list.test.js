@@ -68,6 +68,7 @@ function tempDataDir(t) {
 
 test('客户端临时文件预览返回匿名清单，不回传文件名', async (t) => {
   const dataDir = tempDataDir(t);
+  const systemTemp = tempDataDir(t);
   const root = path.join(dataDir, 'client-tmp', 'workbuddy-cn');
   fs.mkdirSync(root, { recursive: true });
   const old = new Date(Date.now() - 10 * 86400000);
@@ -83,7 +84,7 @@ test('客户端临时文件预览返回匿名清单，不回传文件名', async
   fs.utimesSync(path.join(root, 'workbuddy-update-123', 'Setup.exe'), old, old);
   fs.utimesSync(path.join(root, 'workbuddy-update-123'), old, old);
 
-  const data = await clientTemp.inspectClientTemp(dataDir, { id: 'workbuddy-cn' }, 'win32');
+  const data = await clientTemp.inspectClientTemp(dataDir, { id: 'workbuddy-cn' }, 'win32', { systemTempDir: systemTemp });
   assert.equal(data.supported, true);
   assert.equal(data.pending, false);
   assert.equal(data.cleanableCount, 2, '只有超过 7 天未修改的项目可清理');
@@ -100,11 +101,52 @@ test('客户端临时文件预览返回匿名清单，不回传文件名', async
   assert.doesNotMatch(serialized, /fresh\.txt/, '近期文件不在清理范围，也不应出现在清单里');
 });
 
-test('不支持的平台不扫描目录也不给清单', async (t) => {
+test('CodeDaddy 使用独立临时目录与系统临时目录里的产品前缀目录，清理范围与匿名清单与 WorkDaddy 一致', async (t) => {
   const dataDir = tempDataDir(t);
-  const data = await clientTemp.inspectClientTemp(dataDir, { id: 'codebuddy-cn' }, 'win32');
-  assert.equal(data.supported, false);
-  assert.equal(data.cleanableItems, undefined);
+  const systemTemp = tempDataDir(t);
+  const root = path.join(dataDir, 'client-tmp', 'codebuddy-cn');
+  fs.mkdirSync(root, { recursive: true });
+  const old = new Date(Date.now() - 10 * 86400000);
+  fs.writeFileSync(path.join(root, 'secret-code-artifact.bin'), Buffer.alloc(4096, 4));
+  fs.utimesSync(path.join(root, 'secret-code-artifact.bin'), old, old);
+  fs.mkdirSync(path.join(root, 'codebuddy-update-42'));
+  fs.writeFileSync(path.join(root, 'codebuddy-update-42', 'Setup.exe'), Buffer.alloc(2048, 5));
+  fs.utimesSync(path.join(root, 'codebuddy-update-42', 'Setup.exe'), old, old);
+  fs.utimesSync(path.join(root, 'codebuddy-update-42'), old, old);
+  fs.writeFileSync(path.join(root, 'fresh.tmp'), 'new');
+  // 未通过启动器隔离时 CodeDaddy 会把临时文件写进系统临时目录的 codebuddy-* 目录。
+  fs.mkdirSync(path.join(systemTemp, 'codebuddy-system-cache'));
+  fs.writeFileSync(path.join(systemTemp, 'codebuddy-system-cache', 'secret-system.bin'), Buffer.alloc(1024, 6));
+  fs.utimesSync(path.join(systemTemp, 'codebuddy-system-cache', 'secret-system.bin'), old, old);
+  fs.utimesSync(path.join(systemTemp, 'codebuddy-system-cache'), old, old);
+  fs.mkdirSync(path.join(systemTemp, 'workbuddy-other'));
+  fs.writeFileSync(path.join(systemTemp, 'workbuddy-other', 'other.bin'), Buffer.alloc(512, 7));
+  fs.utimesSync(path.join(systemTemp, 'workbuddy-other', 'other.bin'), old, old);
+  fs.utimesSync(path.join(systemTemp, 'workbuddy-other'), old, old);
+
+  const data = await clientTemp.inspectClientTemp(dataDir, { id: 'codebuddy-cn' }, 'win32', { systemTempDir: systemTemp });
+  assert.equal(data.supported, true);
+  assert.equal(data.cleanableCount, 2, 'CodeDaddy 也按 7 天清理过期项目并保留更新缓存');
+  assert.equal(data.cleanableBytes, 4096 + 1024);
+  assert.equal(data.cleanableItems.length, 2);
+  assert.equal(data.files, 4, '只统计隔离目录与 codebuddy- 前缀，不混入 workbuddy- 与更新缓存外内容');
+  assert.deepEqual(Object.keys(data.cleanableItems[0]).sort(), ['bytes', 'modifiedAt']);
+  const serialized = JSON.stringify(data);
+  assert.doesNotMatch(serialized, /secret-code-artifact|codebuddy-update-42|fresh\.tmp|secret-system|workbuddy-other/,
+    '接口响应不能泄露 CodeDaddy 临时项目名称');
+});
+
+test('不支持的平台或自定义目标不扫描目录也不给清单', async (t) => {
+  const dataDir = tempDataDir(t);
+  for (const [profile, platform] of [
+    [{ id: 'codebuddy-cn' }, 'darwin'],
+    [{ id: 'codebuddy-cn', customTarget: true }, 'win32'],
+    [{ id: 'unknown-client' }, 'win32'],
+  ]) {
+    const data = await clientTemp.inspectClientTemp(dataDir, profile, platform);
+    assert.equal(data.supported, false);
+    assert.equal(data.cleanableItems, undefined);
+  }
 });
 
 function cleanupEmptyHarness(options = {}) {
@@ -163,7 +205,7 @@ test('空壳会话清理先预览再列清单，截断说明与确认请求一�
   const confirm = h.calls.confirms[0];
   assert.equal(confirm.title, '清理空壳会话');
   assert.equal(confirm.okText, '清理');
-  assert.ok(confirm.lines.includes('只清理没有标题也没有正文的会话 删除后先进入回收站 7 天后永久删除'));
+  assert.ok(confirm.lines.includes('只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后先进入回收站 7 天后永久删除'));
   assert.ok(confirm.lines.includes('将清理 12 个空壳会话'));
   assert.equal(confirm.list.length, 1);
   assert.equal(confirm.list[0].title, '空壳会话 s1');
@@ -212,8 +254,8 @@ test('空壳会话清理在 CodeDaddy 文案与本批还有更多分支下给出
   await flush();
   assert.equal(h.calls.confirms.length, 1);
   const confirm = h.calls.confirms[0];
-  assert.ok(confirm.lines.includes('只清理没有标题也没有正文的会话 删除后无法恢复'), 'CodeDaddy 没有回收站，提示无法恢复');
-  assert.ok(!confirm.lines.includes('只清理没有标题也没有正文的会话 删除后先进入回收站 7 天后永久删除'), '不能误用带回收站的文案');
+  assert.ok(confirm.lines.includes('只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后无法恢复'), 'CodeDaddy 没有回收站，提示无法恢复');
+  assert.ok(!confirm.lines.includes('只清理没有标题也没有实际消息的会话 只处理创建超过 24 小时的会话 删除后先进入回收站 7 天后永久删除'), '不能误用带回收站的文案');
   assert.equal(confirm.listMore, '本批之后还有更多空壳会话', '总数与清单条数相同但 hasMore 时给下一批说明');
   assert.equal(h.cleanEmptyButton.disabled, false, '弹确认后按钮恢复可用');
 });
@@ -233,7 +275,7 @@ test('自动化保留调整取消时不提交清理并恢复档位与按钮', as
   assert.equal(h.calls.confirms.length, 1);
   const confirm = h.calls.confirms[0];
   assert.equal(confirm.title, '调整自动化会话保留');
-  assert.ok(confirm.lines.includes('自动化任务新建的会话只保留最近几次 更早的直接删除 该客户端没有回收站'));
+  assert.ok(confirm.lines.includes('自动化任务新建的会话只保留最近几次 更早的直接删除 最近一次与运行中的会话不自动清理 失败会话最多保留最近 5 条 该客户端没有回收站'));
   assert.equal(h.cleanEmptyButton.disabled, true, '等待确认期间清理按钮禁用');
   assert.equal(h.retentionSelect.disabled, true, '等待确认期间档位下拉禁用');
   assert.equal(typeof confirm.onCancel, 'function', '确认框必须提供取消回调');
@@ -642,18 +684,16 @@ test('运行日志为空或预览失败时不弹确认也不清除', async () =>
 function tempHarness(options = {}) {
   const calls = { api: [], toasts: [], disposers: [] };
   const status = makeElement();
-  const scan = makeElement();
   const clean = makeElement();
   const card = makeElement();
   card._q = {
     '#wbs-client-temp-status': status,
-    '#wbs-client-temp-scan': scan,
     '#wbs-client-temp-clean': clean,
   };
   const rootChildren = [];
   const createdMasks = [];
   const sandbox = {
-    aboutPane: {
+    pcPane: {
       querySelector: function (sel) { return sel === '#wbs-client-temp-card' ? card : null; },
     },
     document: {
@@ -708,7 +748,6 @@ function tempHarness(options = {}) {
     calls: calls,
     card: card,
     status: status,
-    scan: scan,
     clean: clean,
     rootChildren: rootChildren,
     createdMasks: createdMasks,

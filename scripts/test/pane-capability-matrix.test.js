@@ -43,6 +43,7 @@ function extractRegion(startMarker, endMarker) {
 
 const THEME_SOURCE = extractRegion('function buildThemePane()', 'function buildEnhancePane()');
 const ENHANCE_SOURCE = extractRegion('function buildEnhancePane()', 'function buildPcPane()');
+const PC_SOURCE = extractRegion('function buildPcPane()', 'function wirePcPane()');
 const ABOUT_SOURCE = extractRegion('function buildAboutPane()', 'function wireClientTempCleanup()');
 
 function capsFor(id, overrides) {
@@ -92,6 +93,22 @@ function renderEnhancePane(caps) {
   vm.createContext(sandbox);
   vm.runInContext(ENHANCE_SOURCE + '\nbuildEnhancePane();', sandbox, { filename: 'buildEnhancePane.extracted.js' });
   return sandbox.enhancePane.innerHTML;
+}
+
+function renderPcPane(caps, platform) {
+  const sandbox = {
+    CAPS: caps,
+    WBS_PLATFORM: platform || 'win32',
+    WBS_LANGUAGE: 'zh',
+    pcPane: { dataset: {}, innerHTML: '' },
+    wirePcPane() {},
+    esc: (value) => String(value),
+    escAttr: (value) => String(value),
+    root: {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(PC_SOURCE + '\nbuildPcPane();', sandbox, { filename: 'buildPcPane.extracted.js' });
+  return sandbox.pcPane.innerHTML;
 }
 
 function renderAboutPane(caps, platform) {
@@ -177,38 +194,47 @@ const EXPECTATIONS = [
   { pane: 'enhance', selector: '#wbs-sess-stash', expected: PRODUCTS },
   { pane: 'enhance', selector: '#wbs-sess-phrase', expected: PRODUCTS },
   { pane: 'enhance', selector: '#wbs-devtools-card', expected: PRODUCTS },
+  // 电脑页：占用清理卡四产品一致，客户端临时文件子项四产品在 Windows 显示
+  { pane: 'pc', selector: '#wbs-storage-card', expected: PRODUCTS },
+  { pane: 'pc', selector: '#wbs-storage-logs', expected: PRODUCTS },
+  { pane: 'pc', selector: '#wbs-storage-backups', expected: PRODUCTS },
+  { pane: 'pc', selector: '#wbs-storage-client-data', expected: PRODUCTS },
+  { pane: 'pc', platform: 'win32', selector: '#wbs-client-temp-card', expected: PRODUCTS, cap: 'clientTempCleanup' },
+  { pane: 'pc', platform: 'win32', selector: '#wbs-client-temp-clean', expected: PRODUCTS },
+  { pane: 'pc', platform: 'darwin', selector: '#wbs-client-temp-card', expected: [] },
   // 关于页（Windows）
   { pane: 'about', platform: 'win32', selector: '#wbs-software-rendering', expected: ['workbuddy-ai'], cap: 'softwareRendering' },
   { pane: 'about', platform: 'win32', selector: '.wbs-rendering-card', expected: ['workbuddy-ai'], cap: 'softwareRendering' },
-  { pane: 'about', platform: 'win32', selector: '#wbs-client-temp-card', expected: WORKBUDDY, cap: 'clientTempCleanup' },
   { pane: 'about', platform: 'win32', selector: '#wbs-update-check-card', expected: PRODUCTS },
   { pane: 'about', platform: 'win32', selector: '.wbs-language-card', expected: PRODUCTS },
   { pane: 'about', platform: 'win32', selector: '#wbs-about-badge', expected: PRODUCTS },
-  // 关于页（非 Windows）：两张设置卡连宿主门禁都过不了，四产品一致缺席
+  // 关于页（非 Windows）：设置卡连宿主门禁都过不了，四产品一致缺席
   { pane: 'about', platform: 'darwin', selector: '#wbs-software-rendering', expected: [] },
+  { pane: 'about', platform: 'win32', selector: '#wbs-client-temp-card', expected: [] },
   { pane: 'about', platform: 'darwin', selector: '#wbs-client-temp-card', expected: [] },
 ];
 
 const PANES = [
   { name: 'theme', render: renderThemePane },
   { name: 'enhance', render: renderEnhancePane },
+  { name: 'pc', render: renderPcPane },
   { name: 'about', render: renderAboutPane },
 ];
 
-function renderPane(paneName, productId) {
+function renderPane(paneName, productId, platform) {
   const pane = PANES.find((item) => item.name === paneName);
   assert.ok(pane, `未登记 pane: ${paneName}`);
   const caps = capsFor(productId);
-  if (paneName === 'about') return pane.render(caps, 'win32');
+  if (paneName === 'about' || paneName === 'pc') return pane.render(caps, platform || 'win32');
   return pane.render(caps);
 }
 
 // 每个产品每种 pane 只渲染一次：渲染器是纯函数，重复渲染只会拖慢门禁。
 function buildRenderCache() {
   const cache = new Map();
-  return (paneName, productId) => {
-    const key = `${paneName}:${productId}`;
-    if (!cache.has(key)) cache.set(key, renderPane(paneName, productId));
+  return (paneName, productId, platform) => {
+    const key = `${paneName}:${productId}:${platform || ''}`;
+    if (!cache.has(key)) cache.set(key, renderPane(paneName, productId, platform));
     return cache.get(key);
   };
 }
@@ -280,14 +306,12 @@ test('用真实能力取值渲染：每张卡/入口只出现在期望的产品�
   const mismatches = [];
   for (const row of EXPECTATIONS) {
     for (const productId of PRODUCTS) {
-      const html = row.pane === 'about'
-        ? renderAboutPane(capsFor(productId), row.platform || 'win32')
-        : render(row.pane, productId);
+      const html = render(row.pane, productId, row.platform || 'win32');
       const present = matches(html, row.selector);
       const wanted = row.expected.includes(productId);
       if (present !== wanted) {
         mismatches.push(
-          `${row.pane}${row.platform && row.pane === 'about' ? `@${row.platform}` : ''} ${row.selector} 在 ${productId} `
+          `${row.pane}${row.platform && (row.pane === 'about' || row.pane === 'pc') ? `@${row.platform}` : ''} ${row.selector} 在 ${productId} `
           + `${present ? '出现' : '缺席'}，期望${wanted ? '出现' : '缺席'}`
           + (row.cap ? `（cap=${row.cap}=${JSON.stringify(PROFILES[productId].capabilities[row.cap])}）` : '')
         );
@@ -333,5 +357,17 @@ test('图标卡不是差异项：四产品能力与渲染都必须为 true', () 
   for (const productId of PRODUCTS) {
     assert.equal(PROFILES[productId].capabilities.programIcon, true, `${productId} 必须支持图标卡`);
     assert.ok(matches(renderThemePane(capsFor(productId)), '#wbs-avatar-upload'), `${productId} 图标卡必须能添加图标`);
+  }
+});
+
+test('客户端临时文件按钮与日志备份一样位于标题右侧', () => {
+  for (const productId of PRODUCTS) {
+    const html = renderPcPane(capsFor(productId), 'win32');
+    const head = /<div class="wbs-storage-head"><span class="wbs-storage-name">客户端临时文件<\/span>([\s\S]*?)<\/div>/.exec(html);
+    assert.ok(head, `${productId}: 客户端临时文件标题必须存在`);
+    assert.match(head[1], /id="wbs-client-temp-clean"/, `${productId}: 下次启动清理按钮必须在标题行内`);
+    assert.doesNotMatch(html, /id="wbs-client-temp-scan"/, `${productId}: 不提供独立的临时文件统计按钮，统一由刷新统计触发`);
+    assert.doesNotMatch(html, /统计占用/, `${productId}: 客户端临时文件标题行不能出现统计占用文案`);
+    assert.doesNotMatch(html, /wbs-client-temp-actions/, `${productId}: 按钮不能留在标题下方单独换行`);
   }
 });

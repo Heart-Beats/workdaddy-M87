@@ -173,6 +173,40 @@ function missedSlotFor(row, nowMs) {
   return slot;
 }
 
+// 列表与补跑共用同一套槽位/错过判定，避免补跑去重看的是另一个槽位。
+function groupRunState(live, canonical, scope, runtimeState, now) {
+  const nextValues = live
+    .map(row => row.next_run_at)
+    .filter(value => typeof value === 'number' && Number.isFinite(value));
+  // 共享执行语义下全组只有一个槽位，取最大值才是真正会跑的那次；
+  // 每账号各跑一次时取最小值，代表最近一次会发生的执行。
+  const nextRunAt = nextValues.length
+    ? (scope === 'once' ? Math.max(...nextValues) : Math.min(...nextValues))
+    : null;
+  const running = live.some(row => (runtimeState.get(String(row.id || '')) || {}).running === true);
+  // 最近一次真实运行时间取「运行时状态」和副本上 last_run_at 的较大值：
+  // 宿主有时只更新其中一处。
+  let lastRunAt = 0;
+  for (const row of live) {
+    lastRunAt = Math.max(lastRunAt, Number(row.last_run_at) || 0, (runtimeState.get(String(row.id || '')) || {}).lastRunAt || 0);
+  }
+  // 两个错过判据：
+  //  a) 槽位停在过去（客户端退出期间到点，宿主没补跑）；
+  //  b) 槽位已被宿主推到未来，但按 RRULE 最近一次该跑的时间没有运行记录
+  //     （整点空跳：时间跳了、台帐没有）。
+  const stalledSlot = nextRunAt != null && nextRunAt <= now - MISSED_GRACE_MS ? nextRunAt : null;
+  const scheduledSlot = missedSlotFor(canonical, now);
+  const skippedSlot = scheduledSlot != null
+    && now - scheduledSlot >= MISSED_GRACE_MS
+    && now - scheduledSlot <= MISSED_LOOKBACK_MS
+    && lastRunAt > 0
+    && lastRunAt < scheduledSlot
+    ? scheduledSlot
+    : null;
+  const missedAt = running ? null : (stalledSlot != null ? stalledSlot : skippedSlot);
+  return { nextRunAt, running, lastRunAt, missedAt };
+}
+
 function readMapping(file) {
   try {
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -751,35 +785,19 @@ function createOfficialAutomationSync(options = {}) {
       const perOwner = owners
         .map((owner) => live.filter(row => row.owner_user_id === owner).sort(freshnessOrder(''))[0])
         .filter(Boolean);
-      const nextValues = live
-        .map(row => row.next_run_at)
-        .filter(value => typeof value === 'number' && Number.isFinite(value));
-      // 共享执行语义下全组只有一个槽位，取最大值才是真正会跑的那次；
-      // 每账号各跑一次时取最小值，代表最近一次会发生的执行。
-      const nextRunAt = nextValues.length
-        ? (scope === 'once' ? Math.max(...nextValues) : Math.min(...nextValues))
+      const runState = groupRunState(live, canonical, scope, runtimeState, now);
+      const nextRunAt = runState.nextRunAt;
+      const running = runState.running;
+      const lastRunAt = runState.lastRunAt;
+      const missedAt = runState.missedAt;
+      const manualRerun = state.manualReruns && typeof state.manualReruns === 'object' && !Array.isArray(state.manualReruns)
+        ? state.manualReruns[groupId]
         : null;
-      const running = perOwner.some(row => (runtimeState.get(String(row.id || '')) || {}).running === true);
-      // 最近一次真实运行时间取「运行时状态」和副本上 last_run_at 的较大值：
-      // 宿主有时只更新其中一处。
-      let lastRunAt = 0;
-      for (const row of live) {
-        lastRunAt = Math.max(lastRunAt, Number(row.last_run_at) || 0, (runtimeState.get(String(row.id || '')) || {}).lastRunAt || 0);
-      }
-      // 两个错过判据：
-      //  a) 槽位停在过去（客户端退出期间到点，宿主没补跑）；
-      //  b) 槽位已被宿主推到未来，但按 RRULE 最近一次该跑的时间没有运行记录
-      //     （整点空跳：时间跳了、台帐没有）。
-      const stalledSlot = nextRunAt != null && nextRunAt <= now - MISSED_GRACE_MS ? nextRunAt : null;
-      const scheduledSlot = missedSlotFor(canonical, now);
-      const skippedSlot = scheduledSlot != null
-        && now - scheduledSlot >= MISSED_GRACE_MS
-        && now - scheduledSlot <= MISSED_LOOKBACK_MS
-        && lastRunAt > 0
-        && lastRunAt < scheduledSlot
-        ? scheduledSlot
-        : null;
-      const missedAt = running ? null : (stalledSlot != null ? stalledSlot : skippedSlot);
+      const rerunSlot = manualRerun && Number.isFinite(Number(manualRerun.slot)) ? Number(manualRerun.slot) : null;
+      const rerunAt = manualRerun && Number.isFinite(Number(manualRerun.at)) ? Number(manualRerun.at) : null;
+      // 补跑标记只在没有更新的运行记录前展示；同一错过槽位重复补跑时按钮置灰/拦截。
+      const rerunVisible = rerunAt != null && rerunAt > 0 && (!lastRunAt || rerunAt > lastRunAt);
+      const rerunBlocked = missedAt != null && rerunSlot != null && rerunSlot === missedAt;
       list.push({
         id: groupId,
         name: String(canonical.name || ''),
@@ -796,6 +814,9 @@ function createOfficialAutomationSync(options = {}) {
         nextRunAt,
         missed: missedAt != null,
         missedAt,
+        manualRerunAt: rerunVisible ? rerunAt : null,
+        manualRerunSlot: rerunVisible ? rerunSlot : null,
+        rerunBlocked,
         lastRunAt: lastRunAt || null,
         running,
         accounts: perOwner.map(row => ({
@@ -903,25 +924,60 @@ function createOfficialAutomationSync(options = {}) {
     if (!members) throw new Error('找不到这个定时任务');
     const live = members.filter(isLive);
     writeMapping(mappingFile, mapping);
-    if (!live.length) return { groupId, updated: 0, accounts: 0 };
+    if (!live.length) return { groupId, updated: 0, accounts: 0, manualRerun: false, missedSlot: null, manualRerunAt: null };
     const fallbackScope = readScope() === 'once' ? 'once' : 'per-account';
     const scope = resolveGroupScope(registry[groupId], fallbackScope);
     const currentUid = cleanUid(extraUid);
     const sortedLive = [...live].sort(freshnessOrder(currentUid));
+    const canonical = [...live].sort(freshnessOrder(''))[0];
+    const runtimeState = await readRuntimeState();
+    const now = Number(readNow());
+    const missedAt = groupRunState(live, canonical, scope, runtimeState, now).missedAt;
+    const syncState = mapping.__syncState && typeof mapping.__syncState === 'object' && !Array.isArray(mapping.__syncState)
+      ? mapping.__syncState
+      : {};
+    const manualReruns = syncState.manualReruns && typeof syncState.manualReruns === 'object' && !Array.isArray(syncState.manualReruns)
+      ? { ...syncState.manualReruns }
+      : {};
+    const previousRerun = manualReruns[groupId];
+    // 同一分组同一个错过槽位只允许补跑一次，重复请求在写库前直接拒绝。
+    if (missedAt != null && previousRerun && typeof previousRerun === 'object' && Number(previousRerun.slot) === missedAt) {
+      const error = new Error('这次错过的执行已经补跑过 同一周期只补跑一次');
+      error.code = 'WBS_RERUN_ALREADY_DONE';
+      throw error;
+    }
     // 共享执行只推一份副本时优先当前登录账号：另一账号的副本即使 updated_at
     // 更新，也不能让当前账号错过立即执行。
     const preferred = currentUid ? sortedLive.find(row => row.owner_user_id === currentUid) : null;
     const targets = scope === 'once'
       ? [preferred || sortedLive[0]].filter(Boolean)
       : live;
-    const now = Number(readNow());
     await db.transaction(targets.map(row => ({
       sql: `UPDATE automations SET next_run_at = ? WHERE id = ? AND ${schema.ownerColumn} = ?`,
       params: [now, row.id, row.owner_user_id],
     })));
+    let manualRerunAt = null;
+    if (missedAt != null) {
+      manualReruns[groupId] = { slot: missedAt, at: now };
+      const keys = Object.keys(manualReruns);
+      if (keys.length > 500) {
+        for (const key of keys.slice(0, keys.length - 500)) delete manualReruns[key];
+      }
+      mapping.__syncState = { ...syncState, manualReruns };
+      writeMapping(mappingFile, mapping);
+      manualRerunAt = now;
+    }
     log('[automation-sync] 手动补跑 ' + groupId + ' ' + targets.length + ' 份副本的执行时间改为现在'
+      + (missedAt != null ? ' 槽位 ' + stampText(missedAt) : '')
       + ' 任务 ' + String(live[0].name || ''));
-    return { groupId, updated: targets.length, accounts: targets.length };
+    return {
+      groupId,
+      updated: targets.length,
+      accounts: targets.length,
+      manualRerun: missedAt != null,
+      missedSlot: missedAt,
+      manualRerunAt,
+    };
   }
 
   // 启动与切号对齐的开关判定：全局默认或任一分组选了共享执行才需要跑。
