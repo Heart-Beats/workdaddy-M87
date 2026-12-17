@@ -6347,6 +6347,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       // 模型列表由模型行悬浮展开：只有悬停打开的菜单在指针离开「模型行 + 列表」联合区后立即收起，
       // 键盘聚焦打开的菜单交给 Esc 与点外关闭，不被鼠标移动误伤。
       modelMenuHoverOpen: false,
+      // 「已删除」分组默认收起，展开状态只在本轮菜单打开期间保留。
+      modelRemovedOpen: false,
       // 模型悬浮说明：浮层与指针位置同样挂在本实例上，重注入/关闭菜单时一起摘掉。
       modelTip: null,
       modelTipRow: null,
@@ -8793,6 +8795,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!menu || !official || !(official.modelOptions || []).length) return;
       menu.hidden = false;
       menu.removeAttribute('data-sig');
+      conversationUsage.modelRemovedOpen = false;
       conversationUsage.modelMenuHoverOpen = !!byHover;
       // 打开下拉时补一次额度取数，节流由 usageModelQuotaRefresh 自己挡。
       try { usageModelQuotaRefresh(); } catch (_) {}
@@ -9126,6 +9129,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       row.appendChild(action);
       return row;
     }
+    // 「已删除」分组按钮：收起时只露这一行，点开再列出删掉的模型。
+    function usageModelRemovedGroup(removedCount, open) {
+      var group = el('button', 'wbs-usage-model-group');
+      group.type = 'button';
+      group.setAttribute('data-usage-model-removed-toggle', '1');
+      group.setAttribute('aria-expanded', open ? 'true' : 'false');
+      var caret = el('span', 'wbs-usage-model-group-caret');
+      caret.setAttribute('aria-hidden', 'true');
+      caret.innerHTML = usageIcon('chevron-down');
+      group.appendChild(caret);
+      group.appendChild(el('span', 'wbs-usage-model-group-label', '已删除'));
+      group.appendChild(el('span', 'wbs-usage-model-group-count', String(removedCount)));
+      return group;
+    }
     function renderUsageModelMenu(force) {
       var menu = conversationUsage.modelMenu;
       var official = conversationUsage.modelOfficial;
@@ -9150,15 +9167,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         });
         if (!choices.visible.length) menu.appendChild(el('div', 'wbs-usage-model-empty', '没有可用模型'));
         if (choices.removed.length) {
-          menu.appendChild(el('div', 'wbs-usage-model-group', '已删除'));
-          choices.removed.forEach(function (entry) {
-            menu.appendChild(usageModelMenuRow(entry, entry.item.id === activeId, true));
-          });
+          // 已删除分组默认收起：只露一行按钮与数量，点开才渲染已删除模型行。
+          var removedOpen = !!conversationUsage.modelRemovedOpen;
+          menu.appendChild(usageModelRemovedGroup(choices.removed.length, removedOpen));
+          if (removedOpen) {
+            choices.removed.forEach(function (entry) {
+              menu.appendChild(usageModelMenuRow(entry, entry.item.id === activeId, true));
+            });
+          }
         }
       } finally {
         positionUsageModelMenu();
       }
       syncUsageModelInfoTip();
+    }
+    function toggleUsageModelRemoved() {
+      conversationUsage.modelRemovedOpen = !conversationUsage.modelRemovedOpen;
+      renderUsageModelMenu(true);
     }
     function positionUsageModelMenu() {
       var menu = conversationUsage.modelMenu;
@@ -9462,6 +9487,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
       sparkles: '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
       plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
+      'chevron-down': '<path d="m6 9 6 6 6-6"/>',
       'trash-2': '<path d="M10 11v6"/><path d="M14 11v6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
     };
     function usageIcon(name, className) {
@@ -14347,6 +14373,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (modelMenu && !modelMenu.hidden && conversationUsage.modelMenuHoverOpen) closeUsageModelMenu();
         });
         listen(modelMenu, 'click', function (event) {
+          var removedToggle = event.target.closest('[data-usage-model-removed-toggle]');
+          if (removedToggle) {
+            toggleUsageModelRemoved();
+            return;
+          }
           var pick = event.target.closest('[data-usage-model-pick]');
           if (pick) {
             var nextModelId = pick.getAttribute('data-usage-model-pick');
@@ -43085,7 +43116,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-usage-model-del,.wbs-usage-model-add{flex:0 0 auto;width:20px;height:20px;margin-right:0;border:0;border-radius:5px;background:transparent;color:var(--wbs-usage-text-tertiary,#8a8f99);font:inherit;font-size:13px;line-height:1;cursor:pointer}',
     '.wbs-usage-model-del:hover{color:#e5484d;background:rgba(229,72,77,.12)}',
     '.wbs-usage-model-add:hover{color:var(--wbs-usage-accent,#4d6bfe);background:color-mix(in srgb,var(--wbs-usage-accent,#4d6bfe) 12%,transparent)}',
-    '.wbs-usage-model-group{padding:5px 6px 2px;border-top:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.2));margin-top:3px;font-size:10px;color:var(--wbs-usage-text-tertiary,#8a8f99)}',
+    '.wbs-usage-model-group{display:flex;align-items:center;gap:4px;width:100%;box-sizing:border-box;padding:5px 6px 3px;border:0;border-top:1px solid var(--wbs-usage-border-subtle,rgba(127,127,127,.2));margin-top:3px;border-radius:0;background:transparent;font:inherit;font-size:10px;line-height:1.4;color:var(--wbs-usage-text-tertiary,#8a8f99);text-align:left;cursor:pointer}',
+    '.wbs-usage-model-group:hover,.wbs-usage-model-group:focus-visible{color:var(--wbs-usage-text-secondary,var(--wbs-usage-text,#5f6368))}',
+    '.wbs-usage-model-group:focus-visible{outline:2px solid var(--wbs-usage-accent,#4d6bfe);outline-offset:-2px}',
+    '.wbs-usage-model-group-caret{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:12px;height:12px;transition:transform .15s ease}',
+    '.wbs-usage-model-group-caret svg{display:block;width:12px;height:12px}',
+    '.wbs-usage-model-group[aria-expanded="true"] .wbs-usage-model-group-caret{transform:rotate(180deg)}',
+    '.wbs-usage-model-group-label,.wbs-usage-model-group-count{flex:0 0 auto}',
+    '.wbs-usage-model-group-count{font-variant-numeric:tabular-nums}',
     '.wbs-usage-model-empty{padding:6px;font-size:12px;line-height:1.5;color:var(--wbs-usage-text-secondary,var(--wb-color-text-secondary,#666))}',
     '.wbs-session-usage-chip.wbs-usage-think-chip{color:#8b5cf6}',
     '.wbs-ask-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 14px}',

@@ -17048,8 +17048,168 @@ async function clearComposerByCdp() {
 }
 
 /**
+ * 新版 WorkBuddy（5.13+）输入框由官方 composer store 驱动：只有走 store.dispatch
+ * 才会更新 React/Slate 视图并把内容落进当前会话草稿。CDP 直接键入只改到旧式 DOM，
+ * 结果输入框不实时显示（切会话回来才被草稿恢复出来）、官方发送按钮也处于不可用态。
+ * 这里生成在页面内执行的表达式，沿可见输入框的 React fiber 找到官方 store：
+ *  - fill：setText 并聚焦，内容立即出现在当前会话输入框
+ *  - prepare：校验 requireEmpty 后 setText，等待 submit 阶段提交
+ *  - submit：调用官方 store.api.send() 并确认草稿清空
+ * 找不到 store（CodeDaddy 原生输入框 / 旧版 WorkBuddy）返回 { unavailable: true }，
+ * 调用方回退到原有 CDP 键入链路。
+ */
+function composerStoreTransferExpr(mode, text, options) {
+  const payload = JSON.stringify({
+    mode: String(mode || ''),
+    text: String(text == null ? '' : text),
+    requireEmpty: !!(options && options.requireEmpty),
+    allowEmpty: !!(options && options.allowEmpty),
+  });
+  return `(async function(){
+    try {
+      var P = ${payload};
+      function visibleEditor(el) {
+        if (!el || (el.closest && el.closest('.wbs-root'))) return false;
+        var r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && r.bottom > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+      }
+      function findEditor() {
+        var mic = document.querySelector('.voice-mic-wrap');
+        if (mic) {
+          var p = mic.parentElement;
+          for (var up = 0; up < 6 && p; up++) {
+            var e = p.querySelector('[contenteditable="true"],textarea') || p.querySelector('[data-slate-editor="true"]');
+            if (visibleEditor(e)) return e;
+            p = p.parentElement;
+          }
+        }
+        var all = Array.prototype.slice.call(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visibleEditor);
+        if (!all.length) return null;
+        if (mic) {
+          var mr = mic.getBoundingClientRect(), best = null, bd = Infinity;
+          for (var i = 0; i < all.length; i++) {
+            var r = all[i].getBoundingClientRect();
+            if (r.height > 0 && r.bottom > 0 && r.bottom <= mr.top + 40) {
+              var d = mr.top - r.bottom;
+              if (d >= 0 && d < bd) { bd = d; best = all[i]; }
+            }
+          }
+          if (best) return best;
+        }
+        return all.find(function(el){ return !!(el.closest && el.closest('.cr-input-box,.wb-home-composer')); }) ||
+          all.sort(function(a, b){ return b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom; })[0];
+      }
+      function findStore(ed) {
+        if (!ed) return null;
+        var node = ed;
+        for (var up = 0; up < 20 && node; up++) {
+          var fk = Object.keys(node).find(function(k){ return k.indexOf('__reactFiber$') === 0 || k.indexOf('__reactInternalInstance') === 0; });
+          if (fk) {
+            var cur = node[fk], seen = 0;
+            while (cur && seen < 140) {
+              var p = cur.memoizedProps;
+              var store = p && p.store;
+              if (store && store.api && typeof store.getSnapshot === 'function' &&
+                  typeof store.api.setText === 'function' && typeof store.api.getDraft === 'function' &&
+                  typeof store.api.isEmpty === 'function' && typeof store.api.send === 'function') {
+                try {
+                  var snap = store.getSnapshot();
+                  if (snap && String(snap.activeSessionId || '').trim()) return store;
+                } catch (_) {}
+              }
+              cur = cur.return; seen++;
+            }
+          }
+          node = node.parentElement;
+        }
+        return null;
+      }
+      function normText(value) {
+        return String(value == null ? '' : value).replace(/[\\uFEFF\\u200B\\u00A0]/g, '').replace(/\\s+/g, '');
+      }
+      function draftText(store) {
+        try {
+          var d = store.api.getDraft();
+          var blocks = d && d.content && Array.isArray(d.content.blocks) ? d.content.blocks : (d && Array.isArray(d.blocks) ? d.blocks : []);
+          var out = '';
+          for (var i = 0; i < blocks.length; i++) {
+            var b = blocks[i];
+            if (b && b.type === 'text' && typeof b.text === 'string') out += (out ? '\\n' : '') + b.text;
+          }
+          return out;
+        } catch (_) { return ''; }
+      }
+      function isEmpty(store) {
+        try { return !!store.api.isEmpty(); } catch (_) { return false; }
+      }
+      if (P.mode === 'submit') {
+        var pending = window.__wbsComposerTransfer;
+        var store = pending && pending.store && pending.store.api && typeof pending.store.api.send === 'function' ? pending.store : findStore(findEditor());
+        if (!store) return { ok: false, error: '未找到输入框' };
+        var expectSubmit = normText(pending && typeof pending.text === 'string' ? pending.text : P.text);
+        if (expectSubmit && normText(draftText(store)) !== expectSubmit) {
+          return { ok: false, error: '输入框内容已变化 未发送' };
+        }
+        var sendResult = null, sendError = null;
+        try {
+          sendResult = await store.api.send();
+        } catch (error) {
+          sendError = String(error && error.message || error);
+        }
+        try { delete window.__wbsComposerTransfer; } catch (_) { window.__wbsComposerTransfer = null; }
+        if (sendError) return { ok: false, error: sendError };
+        if (sendResult && sendResult.ok === false) {
+          return { ok: false, error: String(sendResult.reason || sendResult.error || sendResult.message || '发送未确认') };
+        }
+        var cleared = false;
+        for (var t = 0; t < 30; t++) {
+          cleared = isEmpty(store);
+          if (cleared) break;
+          await new Promise(function(resolve){ setTimeout(resolve, 100); });
+        }
+        if (!cleared) return { ok: false, error: '输入框仍有内容 未确认发送 不会自动重发' };
+        return { ok: true, handled: true, sent: true, textLen: expectSubmit.length, mode: 'store' };
+      }
+      var ed = findEditor();
+      var targetStore = findStore(ed);
+      if (!targetStore) return { unavailable: true };
+      var hasContent = !isEmpty(targetStore);
+      if (P.requireEmpty && hasContent) return { ok: false, handled: true, error: '会话输入框非空 未覆盖草稿 未发送' };
+      var want = normText(P.text);
+      if (!want && !P.allowEmpty) return { ok: false, handled: true, error: '暂存内容为空' };
+      try {
+        if (!want && P.allowEmpty) targetStore.api.clear();
+        else targetStore.api.setText(P.text);
+      } catch (error) {
+        return { unavailable: true };
+      }
+      var accepted = !want;
+      for (var check = 0; check < 6 && !accepted; check++) {
+        accepted = normText(draftText(targetStore)) === want;
+        if (accepted) break;
+        await new Promise(function(resolve){ setTimeout(resolve, 40); });
+      }
+      if (!accepted) return { unavailable: true };
+      var len = String(P.text || '').trim().length;
+      if (P.mode === 'fill') {
+        try {
+          if (typeof targetStore.api.focusAtEnd === 'function') targetStore.api.focusAtEnd();
+          else if (typeof targetStore.api.focus === 'function') targetStore.api.focus();
+        } catch (_) {}
+        return { ok: true, handled: true, filled: true, textLen: len, mode: 'store' };
+      }
+      window.__wbsComposerTransfer = { store: targetStore, text: P.text };
+      return { ok: true, handled: true, prepared: true, textLen: len, mode: 'store' };
+    } catch (error) {
+      return { unavailable: true };
+    }
+  })()`;
+}
+
+/**
  * 通过 CDP 把暂存内容发送到 WorkBuddy 输入框：
  * 0) 等待 AI 空闲（避免回复中输入框状态异常导致还原失败、消息进队列自动发送）
+ * 0.5) 纯文本优先走官方 composer store 写入/发送（新版输入框实时刷新与真实提交）
  * 1) 聚焦输入框（与 inject.js findComposer 相同策略，独立实现，不依赖注入组件）
  * 2) Input.insertText 真实键入文本（触发 beforeinput，Slate/React 完全感知）
  * 3) 找到发送按钮（操作栏最右圆形可点击元素，与 inject.js findSendButton 相同算法）并真实鼠标点击
@@ -17097,6 +17257,54 @@ async function sendStashToComposer(record) {
   // 规整：折叠连续空行（保留至多 2 行）、去掉零宽字符与首尾空白
   text = text.replace(/\n{3,}/g, '\n\n').replace(/[\uFEFF\u200B]+/g, '').replace(/\s+$/g, '').trimStart();
   if (!text && !allItems.length && !record.allowEmpty) throw new Error('暂存内容为空');
+
+  // 纯文本优先走官方 composer store：新版 WorkBuddy 输入框只认真实 store 状态，
+  // 老链路（CDP 聚焦 + Input.insertText）在 5.13+ 会出现不实时显示、发送按钮不可用。
+  // store 不存在或不支持（CodeDaddy 原生输入框 / 旧版客户端）时原样回退到下方链路。
+  if (!allItems.length) {
+    if (record.guard) await record.guard();
+    let storeValue = null;
+    let storeEvalError = null;
+    try {
+      const storeExpr = composerStoreTransferExpr(record.noSend ? 'fill' : 'prepare', text, {
+        requireEmpty: !!record.requireEmpty,
+        allowEmpty: !!record.allowEmpty,
+      });
+      const storeRes = await guardedSend('Runtime.evaluate', { expression: storeExpr, returnByValue: true, awaitPromise: true });
+      storeValue = storeRes && storeRes.result && storeRes.result.value;
+    } catch (error) {
+      storeEvalError = error;
+    }
+    if (storeValue && storeValue.unavailable !== true) {
+      if (!storeValue.ok) throw new Error(storeValue.error || (record.noSend ? '填入失败' : '发送未确认'));
+      if (record.noSend) {
+        const filled = { sent: false, filled: true, textLen: storeValue.textLen || 0, itemCount: 0, imagesRestored: 0, imagesFailed: 0, blocksRestored: 0, blocksFailed: 0, via: 'composer-store' };
+        log('[inspiration] 仅填入输入框 ' + JSON.stringify({ textLen: filled.textLen, itemCount: 0 }));
+        return filled;
+      }
+      if (record.beforeSubmit) await record.beforeSubmit();
+      if (record.guard) await record.guard();
+      let submitted = null;
+      try {
+        const submitRes = await guardedSend('Runtime.evaluate', {
+          expression: composerStoreTransferExpr('submit', text, { requireEmpty: false, allowEmpty: false }),
+          returnByValue: true, awaitPromise: true,
+        });
+        submitted = submitRes && submitRes.result && submitRes.result.value;
+      } catch (error) {
+        throw new Error('发送确认失败 未自动重试 ' + String(error && error.message || error));
+      }
+      if (!submitted || !submitted.ok) throw new Error((submitted && submitted.error) || '发送未确认');
+      const result = { sent: true, textLen: submitted.textLen || 0, itemCount: 0, imagesRestored: 0, imagesFailed: 0, blocksRestored: 0, blocksFailed: 0, via: 'composer-store' };
+      log('[quick-phrase-diagnostics] composer:finish ' + JSON.stringify({ ok: true, result: { sent: result.sent, textLen: result.textLen, itemCount: 0 } }));
+      return result;
+    }
+    if (storeEvalError) {
+      // 提交尚未发生：填入可安全回退旧链路；真正发送不再重试，避免重复发消息。
+      if (!record.noSend) throw new Error('输入框同步失败 未确认发送 ' + String(storeEvalError && storeEvalError.message || storeEvalError));
+      log('[quick-phrase-diagnostics] composer-store:fallback ' + String(storeEvalError && storeEvalError.message || storeEvalError));
+    }
+  }
 
   const focusExpr = `(function(){
     try {
@@ -24658,6 +24866,7 @@ function handleApi(req, res) {
         log(`[inspiration] 填入输入框 -> ${key} (textLen=${filled.textLen})`);
         return json(res, 200, { ok: true, key, filled: true, textLen: filled.textLen });
       } catch (e) {
+        log('[inspiration] 发送或填入失败: ' + redactDiagnosticText(String(e && e.message || e), 200));
         return json(res, 500, { ok: false, error: e.message });
       }
     });

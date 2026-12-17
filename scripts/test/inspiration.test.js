@@ -398,3 +398,231 @@ test('删除灵感与账号页删除账号同款两击确认：首次点击进�
   assert.match(injectSource, /'再次点击确认删除该灵感 删除后不可恢复': 'Click again to confirm deleting this idea\. This cannot be undone\.'/, '二次确认提示有英文翻译');
   assert.match(injectSource, /\.wbs-insp-del-btn\.armed,\.wbs-insp-del-btn\.armed:hover\{background:#f53f3f;color:#fff\}/, '确认态与账号页删除按钮同为 #f53f3f 红底白图标');
 });
+
+// ===== 新版 WorkBuddy composer store 链路：真实源码切片 + 页面沙箱直接执行 =====
+// 在 5.13+ 中直接 CDP 键入只改 DOM，不更新官方 store → 输入框不实时显示且发送按钮不可用。
+// 这里把 daemon 的 sendStashToComposer 和 composerStoreTransferExpr 抽到 VM 里，用假
+// CDP 页面沙箱执行真实源码，锁定「填入实时写入 store」「立即发送调用官方 send 并确认清空」。
+
+function composerStoreHarness(pageOptions = {}) {
+  const page = { calls: null, state: null };
+  const state = page.state = {
+    blocks: Array.isArray(pageOptions.blocks) ? pageOptions.blocks.map((b) => ({ ...b })) : [],
+    activeSessionId: pageOptions.activeSessionId === undefined ? 'conv-1' : pageOptions.activeSessionId,
+    storeFound: pageOptions.storeFound !== false,
+    calls: { setText: [], clear: 0, send: 0, focusAtEnd: 0, focus: 0 },
+    sendHandler: pageOptions.sendHandler || null,
+  };
+  const store = {
+    getSnapshot() { return { activeSessionId: state.activeSessionId, draft: { content: { blocks: state.blocks } } }; },
+    api: {
+      getDraft() { return { content: { blocks: state.blocks.map((b) => ({ ...b })) } }; },
+      isEmpty() { return !state.blocks.some((b) => b && b.type === 'text' && String(b.text || '').trim()); },
+      setText(text) { state.calls.setText.push(text); state.blocks = text ? [{ type: 'text', text }] : []; },
+      clear() { state.calls.clear += 1; state.blocks = []; },
+      focusAtEnd() { state.calls.focusAtEnd += 1; },
+      focus() { state.calls.focus += 1; },
+      async send() {
+        state.calls.send += 1;
+        if (state.sendHandler) return state.sendHandler(state);
+        state.blocks = [];
+        return { ok: true };
+      },
+    },
+  };
+  const editor = {
+    getBoundingClientRect() { return { width: 600, height: 48, top: 400, left: 100, bottom: 448, right: 700 }; },
+    closest() { return null; },
+    parentElement: null,
+  };
+  if (state.storeFound) editor.__reactFiber$test = { memoizedProps: { store }, return: null };
+  const windowObj = {};
+  const sandbox = {
+    window: windowObj,
+    document: {
+      querySelector(sel) { return sel === '.voice-mic-wrap' ? null : null; },
+      querySelectorAll(sel) { return /contenteditable/.test(sel) ? [editor] : []; },
+    },
+    getComputedStyle() { return { display: 'block', visibility: 'visible' }; },
+    setTimeout(fn) { fn(); return 0; },
+  };
+  vm.createContext(sandbox);
+  page.sandbox = sandbox;
+  page.window = windowObj;
+  page.store = store;
+  return page;
+}
+
+function loadComposerTransferExpr() {
+  const fnSrc = slice(
+    daemonSource,
+    'function composerStoreTransferExpr(mode, text, options) {',
+    '/**\n * 通过 CDP 把暂存内容发送到 WorkBuddy 输入框：',
+    'composerStoreTransferExpr'
+  );
+  const box = {};
+  vm.createContext(box);
+  vm.runInContext(fnSrc + '\nthis.expr = composerStoreTransferExpr;', box);
+  return box.expr;
+}
+
+function loadSendStashToComposer(page, options = {}) {
+  const exprFn = loadComposerTransferExpr();
+  const sendFnSrc = slice(
+    daemonSource,
+    'async function sendStashToComposer(record) {',
+    '// 读取当前会话输入框纯文本',
+    'sendStashToComposer'
+  );
+  const calls = { evaluate: 0, insertText: 0, mouseClick: 0, waitIdle: 0, beforeSubmit: 0, beforeSendCalledAt: -1, sendAt: -1 };
+  const box = {
+    cdp: { connected: true, targetUrl: 'sandbox' },
+    PROFILE: { id: 'workbuddy-cn' },
+    log: () => {},
+    waitAiIdle: async () => { calls.waitIdle += 1; return true; },
+    cdpMouseClick: async () => { calls.mouseClick += 1; throw new Error('旧链路鼠标点击不应执行'); },
+    cdpSend: async (method, params) => {
+      if (method === 'Input.insertText' || method === 'Input.dispatchKeyEvent') {
+        calls.insertText += 1;
+        throw new Error('旧链路 CDP 键入不应执行: ' + method);
+      }
+      if (method !== 'Runtime.evaluate') {
+        calls.insertText += 1;
+        throw new Error('旧链路 CDP 指令不应执行: ' + method);
+      }
+      calls.evaluate += 1;
+      const value = await vm.runInContext(params.expression, page.sandbox);
+      return { result: { value } };
+    },
+  };
+  vm.createContext(box);
+  box.composerStoreTransferExpr = exprFn;
+  // 记录 beforeSubmit 与 store.send 的先后顺序。
+  const originalSend = page.store.api.send;
+  page.store.api.send = async function () {
+    calls.sendAt = calls.beforeSubmit;
+    return originalSend.apply(this, arguments);
+  };
+  vm.runInContext(sendFnSrc + '\nthis.sendStashToComposer = sendStashToComposer;', box);
+  return {
+    calls,
+    async send(record) {
+      if (record && typeof record.beforeSubmit === 'function') {
+        const userBefore = record.beforeSubmit;
+        record = { ...record, beforeSubmit: async () => { calls.beforeSubmit += 1; return userBefore(); } };
+      }
+      return box.sendStashToComposer(record);
+    },
+  };
+}
+
+test('新版输入框：填入实时写入官方 composer store 并聚焦，不走旧 CDP 键入', async () => {
+  const page = composerStoreHarness();
+  const harness = loadSendStashToComposer(page);
+  const result = await harness.send({ content: { text: '第一行\n第二行', items: [] }, noSend: true });
+  assert.equal(result.filled, true, '返回已填入');
+  assert.equal(result.sent, false, '不发送');
+  assert.deepEqual(page.state.calls.setText, ['第一行\n第二行'], '内容经 store.api.setText 写入，React 立即重渲染');
+  assert.equal(page.state.calls.focusAtEnd, 1, '写入后聚焦输入框末尾');
+  assert.equal(page.state.calls.send, 0, '仅填入不触发发送');
+  assert.equal(harness.calls.insertText, 0, '不调用 Input.insertText');
+  assert.equal(harness.calls.mouseClick, 0, '不点击发送按钮');
+  assert.equal(page.state.blocks[0].text, '第一行\n第二行', 'store 草稿已是填入内容');
+});
+
+test('新版输入框：立即发送走官方 store.api.send，发送成功清空草稿才算成功', async () => {
+  const page = composerStoreHarness();
+  const harness = loadSendStashToComposer(page);
+  const result = await harness.send({ content: { text: '立即发送测试', items: [] } });
+  assert.equal(result.sent, true, '返回已发送');
+  assert.equal(page.state.calls.setText[0], '立即发送测试', '先写入待发送文本');
+  assert.equal(page.state.calls.send, 1, '调用官方 store.api.send');
+  assert.equal(page.state.blocks.length, 0, '发送后草稿清空');
+  assert.equal(harness.calls.insertText, 0, '不依赖旧 CDP 键入');
+  assert.equal(harness.calls.mouseClick, 0, '不依赖旧发送按钮点击');
+  assert.equal(page.window.__wbsComposerTransfer, undefined, '提交后清理暂存引用');
+});
+
+test('新版输入框：发送前才调用 beforeSubmit，且 store 内容变化后拒绝误发', async () => {
+  const page = composerStoreHarness();
+  const harness = loadSendStashToComposer(page);
+  let flag = false;
+  await harness.send({
+    content: { text: '发送顺序', items: [] },
+    beforeSubmit: () => { flag = true; assert.equal(page.state.calls.send, 0, 'beforeSubmit 时尚未发送'); },
+  });
+  assert.equal(flag, true, 'beforeSubmit 已调用');
+  assert.equal(harness.calls.beforeSubmit, 1, '只调用一次');
+  assert.equal(page.state.calls.send, 1, '随后发送');
+
+  const page2 = composerStoreHarness();
+  const harness2 = loadSendStashToComposer(page2);
+  let mutated = false;
+  await assert.rejects(
+    () => harness2.send({
+      content: { text: '原始内容', items: [] },
+      beforeSubmit: () => { mutated = true; page2.state.blocks = [{ type: 'text', text: '被用户改写' }]; },
+    }),
+    /输入框内容已变化 未发送/,
+    'prepare 与 submit 之间内容被改动时拒绝发送'
+  );
+  assert.equal(mutated, true);
+  assert.equal(page2.state.calls.send, 0, '未调用官方发送');
+});
+
+test('新版输入框：requireEmpty 保护已有草稿；allowEmpty 清空草稿', async () => {
+  const page = composerStoreHarness({ blocks: [{ type: 'text', text: '用户草稿' }] });
+  const harness = loadSendStashToComposer(page);
+  await assert.rejects(
+    () => harness.send({ content: { text: '新内容', items: [] }, requireEmpty: true }),
+    /会话输入框非空 未覆盖草稿 未发送/,
+    '非空草稿不被覆盖'
+  );
+  assert.equal(page.state.calls.setText.length, 0, '未写入任何文本');
+  assert.equal(page.state.calls.send, 0, '未发送');
+
+  const page2 = composerStoreHarness({ blocks: [{ type: 'text', text: '旧草稿' }] });
+  const harness2 = loadSendStashToComposer(page2);
+  const filled = await harness2.send({ content: { text: '', items: [] }, noSend: true, allowEmpty: true });
+  assert.equal(filled.filled, true, '允许空草稿回填');
+  assert.equal(page2.state.calls.clear, 1, '通过官方 store.api.clear 清空');
+  assert.equal(page2.state.blocks.length, 0, '草稿已清空');
+});
+
+test('新版输入框：宿主拒绝发送、返回失败或草稿未清空时不报发送成功（灵感不被删除）', async () => {
+  for (const [label, sendHandler, pattern] of [
+    ['reject', async () => { throw new Error('host-rejected'); }, /host-rejected/],
+    ['ok:false', async () => ({ ok: false, reason: 'before-send-rejected' }), /before-send-rejected/],
+    ['未清空', async () => ({ ok: true }), /输入框仍有内容 未确认发送 不会自动重发/],
+  ]) {
+    const page = composerStoreHarness({ sendHandler });
+    const harness = loadSendStashToComposer(page);
+    await assert.rejects(
+      () => harness.send({ content: { text: '会失败的内容', items: [] } }),
+      pattern,
+      label + ' 时必须抛出失败，不能返回 sent:true'
+    );
+    assert.equal(page.state.calls.send, 1, label + ' 只尝试发送一次，不自动重发');
+    assert.ok(page.state.blocks.length > 0, label + ' 时草稿保留供重试');
+  }
+});
+
+test('新版输入框：找不到官方 store 时返回 unavailable，交给旧链路回退', async () => {
+  const page = composerStoreHarness({ storeFound: false });
+  const exprFn = loadComposerTransferExpr();
+  const value = await vm.runInContext(exprFn('fill', '文本', {}), page.sandbox);
+  assert.equal(value.unavailable, true, '无 store 明确标记回退');
+});
+
+test('sendStashToComposer：纯文本先走 store 链路，rich items 与旧版仍保留原链路', () => {
+  const fn = slice(daemonSource, 'async function sendStashToComposer(record) {', '// 读取当前会话输入框纯文本', 'sendStashToComposer');
+  const storeAt = fn.indexOf('composerStoreTransferExpr(record.noSend ? \'fill\' : \'prepare\'');
+  const legacyAt = fn.indexOf('const focusExpr =');
+  assert.ok(storeAt > 0, '接入 store 写入/准备');
+  assert.ok(legacyAt > 0 && storeAt < legacyAt, 'store 链路在旧 CDP 聚焦/键入之前');
+  assert.match(fn, /if \(!allItems\.length\) \{[\s\S]*?composerStoreTransferExpr\(record\.noSend \? 'fill' : 'prepare'/, '仅纯文本走 store，含图片/块的内容保留原链路');
+  assert.match(fn, /if \(record\.beforeSubmit\) await record\.beforeSubmit\(\);\s*if \(record\.guard\) await record\.guard\(\);\s*let submitted = null;/, '提交前执行 beforeSubmit/guard 钩子');
+  assert.match(fn, /composerStoreTransferExpr\('submit'/, '提交阶段调用官方 store.api.send');
+  assert.match(fn, /storeValue\.unavailable !== true/, 'store 不可用时回退旧链路');
+  assert.match(fn, /via: 'composer-store'/, '返回结果标记 store 链路');
+});

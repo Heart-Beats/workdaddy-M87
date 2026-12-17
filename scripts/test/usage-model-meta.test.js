@@ -374,6 +374,134 @@ test('没有倍率的模型不会把下拉菜单渲染带崩', () => {
     '行渲染异常也要定位菜单');
 });
 
+// 真实执行菜单渲染与按钮切换：已删除模型默认收起，点按钮展开，再点收起，重开菜单恢复默认。
+test('已删除模型分组默认收起，点击按钮展开，再次点击收起，重新打开菜单恢复默认收起', () => {
+  const start = injectSource.indexOf('function closeUsageModelMenu() {');
+  const end = injectSource.indexOf('function positionUsageModelMenu() {');
+  assert.ok(start > 0 && end > start, '模型菜单渲染段落必须保持独立边界');
+
+  function makeNode(tag, className, text) {
+    const node = {
+      tagName: String(tag || '').toUpperCase(),
+      className: className || '',
+      innerHTML: '',
+      hidden: false,
+      attributes: {},
+      children: [],
+      parentNode: null,
+      _text: text === undefined ? '' : String(text),
+      setAttribute(key, value) { this.attributes[key] = String(value); },
+      getAttribute(key) { return Object.prototype.hasOwnProperty.call(this.attributes, key) ? this.attributes[key] : null; },
+      removeAttribute(key) { delete this.attributes[key]; },
+      appendChild(child) { this.children.push(child); child.parentNode = this; return child; },
+      classList: { add() {}, remove() {}, toggle() {} },
+    };
+    Object.defineProperty(node, 'textContent', {
+      get() { return this._text; },
+      set(value) { this._text = String(value); this.children.length = 0; },
+    });
+    return node;
+  }
+
+  const menu = makeNode('div', 'wbs-usage-model-menu');
+  const trigger = {
+    attributes: {},
+    setAttribute(key, value) { this.attributes[key] = String(value); },
+  };
+  const state = {
+    modelMenu: menu,
+    modelOfficial: { modelId: 'a', modelOptions: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }] },
+    modelRemovedOpen: false,
+    modelMenuHoverOpen: false,
+    popover: { querySelector(selector) { return selector === '.wbs-session-usage-model-trigger' ? trigger : null; } },
+  };
+  let positionCalls = 0;
+  const sandbox = {
+    conversationUsage: state,
+    WBS_LANGUAGE: 'zh',
+    wbsTranslateString: (value) => value,
+    document: { createElement(tag) { return makeNode(tag); } },
+    el(tag, cls, text) {
+      const node = makeNode(tag, cls);
+      if (text !== undefined) node.textContent = String(text);
+      return node;
+    },
+    usageModelChoices() {
+      return {
+        visible: [{ item: { id: 'a', name: 'A' }, count: 3, removed: false }],
+        removed: [
+          { item: { id: 'b', name: 'B' }, count: 0, removed: true },
+          { item: { id: 'c', name: 'C' }, count: 0, removed: true },
+        ],
+        counts: {},
+      };
+    },
+    usageModelRowInfo() {
+      return { icon: '<svg></svg>', tag: '', rate: 0.5, meta: null, rateSource: 'official', discount: null };
+    },
+    usageModelRateText() { return '×0.5'; },
+    usagePopoverQuotaKey() { return ''; },
+    usageModelQuotaRefresh() {},
+    usageIcon(name) { return '<svg class="lucide lucide-' + name + '"></svg>'; },
+    positionUsageModelMenu() { positionCalls++; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    injectSource.slice(start, end) +
+      '\nthis.__api = { renderUsageModelMenu, toggleUsageModelRemoved, openUsageModelMenu, closeUsageModelMenu };',
+    sandbox,
+    { filename: 'usage-model-menu.extracted.js' },
+  );
+  const api = sandbox.__api;
+  const hasClass = (node, name) => String(node.className || '').split(/\s+/).includes(name);
+  const classes = () => menu.children.map((child) => (hasClass(child, 'wbs-usage-model-group') ? 'wbs-usage-model-group' : 'wbs-usage-model-row'));
+  const addButtons = () => menu.children
+    .filter((child) => hasClass(child, 'wbs-usage-model-row'))
+    .map((row) => row.children[1] && row.children[1].attributes['data-usage-model-add'])
+    .filter(Boolean);
+  const groupButton = () => menu.children.find((child) => hasClass(child, 'wbs-usage-model-group'));
+
+  api.openUsageModelMenu(true);
+  assert.equal(menu.hidden, false, '菜单打开');
+  assert.deepEqual(classes(), ['wbs-usage-model-row', 'wbs-usage-model-group'],
+    '默认只渲染未删除模型与已删除按钮，不渲染已删除模型行');
+  assert.deepEqual(addButtons(), [], '收起时不出现已删除模型行');
+  let group = groupButton();
+  assert.equal(group.tagName, 'BUTTON', '已删除分组是一个按钮');
+  assert.equal(group.type, 'button', '按钮不触发提交');
+  assert.equal(group.attributes['data-usage-model-removed-toggle'], '1', '按钮带切换标记');
+  assert.equal(group.attributes['aria-expanded'], 'false', '默认 aria-expanded 为 false');
+  assert.deepEqual(group.children.map((child) => child.textContent), ['', '已删除', '2'], '按钮显示名称与已删除数量');
+  assert.match(group.children[0].innerHTML, /lucide-chevron-down/, '按钮带下拉箭头');
+  assert.equal(menu.children[0].children[0].attributes['data-usage-model-pick'], 'a', '未删除模型行照常显示');
+  assert.equal(menu.children[0].children[1].attributes['data-usage-model-del'], 'a', '未删除模型仍可删除');
+
+  api.toggleUsageModelRemoved();
+  assert.equal(state.modelRemovedOpen, true, '点击后展开');
+  assert.deepEqual(classes(), ['wbs-usage-model-row', 'wbs-usage-model-group', 'wbs-usage-model-row', 'wbs-usage-model-row'],
+    '展开后已删除模型行排在按钮下方');
+  assert.deepEqual(addButtons(), ['b', 'c'], '展开后显示全部已删除模型');
+  assert.equal(groupButton().attributes['aria-expanded'], 'true', '展开后 aria-expanded 为 true');
+  assert.equal(menu.children[0].children[0].attributes['data-usage-model-pick'], 'a', '展开不改变未删除模型行');
+
+  api.toggleUsageModelRemoved();
+  assert.equal(state.modelRemovedOpen, false, '再次点击收起');
+  assert.deepEqual(classes(), ['wbs-usage-model-row', 'wbs-usage-model-group'], '收起后已删除模型行隐藏');
+  assert.equal(groupButton().attributes['aria-expanded'], 'false', '收起后 aria-expanded 为 false');
+  assert.deepEqual(addButtons(), [], '收起后不再渲染已删除模型');
+
+  api.toggleUsageModelRemoved();
+  api.closeUsageModelMenu();
+  api.openUsageModelMenu(true);
+  assert.equal(state.modelRemovedOpen, false, '重新打开菜单恢复默认收起');
+  assert.deepEqual(classes(), ['wbs-usage-model-row', 'wbs-usage-model-group'], '重新打开后只显示按钮');
+  assert.ok(positionCalls >= 4, '每次重建菜单都重新定位');
+  assert.match(injectSource, /var removedToggle = event\.target\.closest\('\[data-usage-model-removed-toggle\]'\);[\s\S]{0,120}toggleUsageModelRemoved\(\);/,
+    '点击已删除分组按钮切换展开收起');
+  assert.match(injectSource, /\.wbs-usage-model-group\[aria-expanded="true"\] \.wbs-usage-model-group-caret\{transform:rotate\(180deg\)\}/,
+    '展开时箭头翻转');
+});
+
 test('下拉菜单参考官方拉长宽度，名称标签单行不拆字', () => {
   // 参考官方列表：菜单从 300px 档拉长到 360–440px，名称与活动标签并排一行，行高统一。
   assert.match(injectSource, /var width = Math\.min\(Math\.max\(360, Math\.round\(triggerRect\.width\) \+ 140\), 440, Math\.max\(220, vw - 24\)\);/,
