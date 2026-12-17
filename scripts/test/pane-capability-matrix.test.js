@@ -255,10 +255,10 @@ test('外框页签集合与顺序四产品一致，且不按能力增删', () =>
   const shellHtml = vm.runInContext(shellExpression, sandbox, { filename: 'panel-shell.extracted.js' });
   const tabOrder = [...shellHtml.matchAll(/data-tab="([a-z]+)"/g)].map((match) => match[1]);
   const paneOrder = [...shellHtml.matchAll(/data-pane="([a-z]+)"/g)].map((match) => match[1]);
-  assert.deepEqual(tabOrder, ['account', 'theme', 'sessions', 'models', 'enhance', 'automations', 'pc', 'about'], '页签集合与顺序不能变');
+  assert.deepEqual(tabOrder, ['account', 'theme', 'sessions', 'enhance', 'automations', 'pc', 'about'], '页签集合与顺序不能变');
   assert.deepEqual(paneOrder, tabOrder, '每个页签必须有同名 pane');
 
-  // 真实的删页签分支：只有 CAPS.theme / models / accounts / enhance 能移除，
+  // 真实的删页签分支：只有 CAPS.theme / accounts / enhance 能移除，
   // 且四产品这四项全为 true，因此四产品实际留下的页签必须完全相同。
   const removalSource = extractRegion('if (!CAPS.theme) {', '// ===== 暂存提示词');
   for (const productId of PRODUCTS) {

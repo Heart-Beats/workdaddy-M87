@@ -331,7 +331,7 @@ test('危险确认先置灰 700ms，焦点压在取消上', () => {
 });
 
 test('取消确认退回真实档位，点确认先撤回退钩子', () => {
-  const show = sliceSource('    function showSessModal(show) {', '    // ===== 模型 pane', 'showSessModal');
+  const show = sliceSource('    function showSessModal(show) {', '    // 模型额度：守护进程给的整张表按行渲染', 'showSessModal');
   assert.match(show, /if \(wasOpen && sessionsState\.syncRiskCancel\)/, '只有真开着才回退，重复关闭不触发');
   assert.match(show, /sessionsState\.syncRiskCancel = null;\s*\n\s*riskCancel\(\);/, '关闭弹窗要执行回退钩子');
   const okPath = riskSource().slice(riskSource().indexOf('okBtn.onclick = function () {'));

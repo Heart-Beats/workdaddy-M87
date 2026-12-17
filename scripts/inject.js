@@ -5514,10 +5514,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/>' +
     '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
     '<path d="M10 11v6"/><path d="M14 11v6"/></svg>';
-  var MODEL_BACKUP_SVG =
-    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2Z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>';
-  var MODEL_TEST_SVG =
-    '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 11 14 10 22 21 10 13 10 13 2"/></svg>';
   var MODEL_COPY_SVG =
     '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V6a2 2 0 0 1 2-2h10"/></svg>';
   var MODEL_EDIT_SVG =
@@ -15930,7 +15926,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       '<button class="wbs-tab active" type="button" data-tab="account"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span>账号</span></button>',
       '<button class="wbs-tab" type="button" data-tab="theme"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a10 10 0 1 0 10 10c0-1.5-1-2-2-2h-3a2 2 0 0 1-2-2c0-1.5 1-2 1-2h2c0-3-2-4-6-4z"/><circle cx="13.5" cy="6.5" r="1"/><circle cx="17.5" cy="10.5" r="1"/><circle cx="8.5" cy="7.5" r="1"/><circle cx="6.5" cy="12.5" r="1"/></svg><span>主题</span></button>',
       '<button class="wbs-tab" type="button" data-tab="sessions"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>会话</span></button>',
-      '<button class="wbs-tab" type="button" data-tab="models"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 5-9 5-9-5 9-5Z"/><path d="m3 12 9 5 9-5"/><path d="m3 17 9 5 9-5"/></svg><span>模型</span></button>',
       '<button class="wbs-tab" type="button" data-tab="enhance"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg><span>增强</span></button>',
       '<button class="wbs-tab" type="button" data-tab="automations">' + AUTO_TAB_SVG + '<span>自动化</span></button>',
       '<button class="wbs-tab" type="button" data-tab="pc"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg><span>电脑</span></button>',
@@ -15940,7 +15935,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       '<div class="wbs-pane active" data-pane="account"></div>',
       '<div class="wbs-pane" data-pane="theme"></div>',
       '<div class="wbs-pane" data-pane="sessions"></div>',
-      '<div class="wbs-pane" data-pane="models"></div>',
       '<div class="wbs-pane" data-pane="enhance"></div>',
       '<div class="wbs-pane" data-pane="automations"></div>',
       '<div class="wbs-pane" data-pane="pc"></div>',
@@ -16006,12 +16000,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var themePane = root.querySelector('[data-pane="theme"]');
       if (themeTab) themeTab.remove();
       if (themePane) themePane.remove();
-    }
-    if (!CAPS.models) {
-      var modelsTab = root.querySelector('[data-tab="models"]');
-      var modelsPane = root.querySelector('[data-pane="models"]');
-      if (modelsTab) modelsTab.remove();
-      if (modelsPane) modelsPane.remove();
     }
     if (!CAPS.accounts) {
       var accountTab = root.querySelector('[data-tab="account"]');
@@ -19253,7 +19241,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var accountsPane = root.querySelector('[data-pane="account"]');
     var themePane = root.querySelector('[data-pane="theme"]');
     var sessionsPane = root.querySelector('[data-pane="sessions"]');
-    var modelsPane = root.querySelector('[data-pane="models"]');
     var enhancePane = root.querySelector('[data-pane="enhance"]');
     var automationPane = root.querySelector('[data-pane="automations"]');
     var pcPane = root.querySelector('[data-pane="pc"]');
@@ -22103,7 +22090,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var PANE_BY_TAB = {
       theme: themePane,
       sessions: sessionsPane,
-      models: modelsPane,
       enhance: enhancePane,
       automations: automationPane,
       pc: pcPane,
@@ -22112,7 +22098,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var PANE_BUILDERS = {
       theme: buildThemePane,
       sessions: buildSessionsPane,
-      models: buildModelsPane,
       enhance: buildEnhancePane,
       automations: buildAutomationPane,
       pc: buildPcPane,
@@ -22165,7 +22150,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 首次构建完成发现列表加载；已构建则复用现有发现刷新入口。
         if (!ensurePaneBuilt(name) && automationPane.__wbsRefreshDiscovery) automationPane.__wbsRefreshDiscovery();
       } else {
-        // models/enhance/pc/about/settings 只按需构建，不做额外刷新。
+        // enhance/pc/about/settings 只按需构建，不做额外刷新。
         ensurePaneBuilt(name);
       }
     }
@@ -31953,112 +31938,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
     }
 
-    // ===== 模型 pane（当前模型 + WorkDaddy 本地备份） =====
-    var modelsState = { tab: 'official', official: [], groups: [], imports: [], selected: {}, batch: false, officialError: '' };
-    function buildModelsPane() {
-      if (!modelsPane) return;
-      modelsPane.dataset.built = '1';
-      modelsPane.innerHTML =
-        '<div class="wbs-pcard wbs-model-card">' +
-        '<div class="wbs-model-tabs" role="tablist">' +
-        '<button class="wbs-model-tab active" type="button" data-model-tab="official">当前模型<span class="wbs-model-tab-count" id="wbs-model-official-count">0</span></button>' +
-        '<button class="wbs-model-tab" type="button" data-model-tab="mine">备选模型<span class="wbs-model-tab-count" id="wbs-model-mine-count">0</span></button>' +
-        '</div>' +
-        '<div class="wbs-model-toolbar">' +
-        '<span class="wbs-model-count" id="wbs-model-count"></span>' +
-        '<span class="wbs-model-imports" id="wbs-model-imports"></span>' +
-        '<span class="wbs-model-toolbar-spacer"></span>' +
-        '<button class="wbs-sess-bbtn" type="button" id="wbs-model-batch" style="display:none">批量管理</button>' +
-        '<div class="wbs-model-batchbar" id="wbs-model-batchbar" style="display:none">' +
-        '<button class="wbs-sess-bbtn wbs-model-check-all" type="button" id="wbs-model-check-all">全选</button>' +
-        '<span class="wbs-model-batch-count" id="wbs-model-batch-count">已选 0</span>' +
-        '<button class="wbs-sess-bbtn wbs-model-batch-action" type="button" id="wbs-model-batch-action"></button>' +
-        '<button class="wbs-sess-bbtn wbs-sess-done" type="button" id="wbs-model-done">取消</button>' +
-        '</div>' +
-        '</div>' +
-        '<div class="wbs-model-tip" id="wbs-model-tip" style="display:none"><span class="wbs-model-tip-ico">' + MODEL_TIP_SVG + '</span><strong>小贴士</strong><span>解决 ' + (CAPS.clientName || 'WorkBuddy') + ' 不支持多个同名模型的问题 </span></div>' +
-        '<div class="wbs-model-list" id="wbs-model-list"><div class="wbs-empty">加载中</div></div>' +
-        '</div>' +
-        '<div class="wbs-modal-mask" id="wbs-model-confirm" style="display:none"><div class="wbs-modal"><div class="wbs-modal-title" id="wbs-model-confirm-title">确认操作</div><div class="wbs-modal-body" id="wbs-model-confirm-body"></div><div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" id="wbs-model-confirm-cancel">取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" id="wbs-model-confirm-ok">确定</button></div></div></div>' +
-        '<div class="wbs-modal-mask" id="wbs-model-edit" style="display:none"><div class="wbs-modal wbs-model-edit-modal"><div class="wbs-modal-title">编辑模型</div><div class="wbs-model-edit-form"><label class="wbs-model-edit-field"><span>自定义名称</span><input id="wbs-model-edit-name" type="text" autocomplete="off" placeholder="例如我的 DeepSeek"></label><label class="wbs-model-edit-field"><span>模型名</span><input id="wbs-model-edit-id" type="text" autocomplete="off" placeholder="例如 deepseek-v4-flash"></label><label class="wbs-model-edit-field"><span>URL</span><input id="wbs-model-edit-url" type="url" autocomplete="off"></label><label class="wbs-model-edit-field"><span>API Key</span><span class="wbs-model-secret-wrap"><input id="wbs-model-edit-key" type="password" autocomplete="off"><button class="wbs-model-eye" id="wbs-model-edit-eye" type="button" title="显示或隐藏 API Key" aria-label="显示或隐藏 API Key"><svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Z"/><circle cx="12" cy="12" r="2.5"/></svg></button></span></label></div><div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" id="wbs-model-edit-cancel">取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" id="wbs-model-edit-save">保存</button></div></div></div>';
-      wireModelsPane();
-      loadModels();
-    }
-    // 前端脱敏：与后端 maskApiKey 一致。列表与编辑弹窗拿到的都是脱敏串，
-    // 点「眼睛」时再向 /api/models/reveal 单条取回明文。
-    function maskModelKey(apiKey) {
-      var value = String(apiKey || '');
-      if (!value) return '';
-      if (value.length <= 8) return '••••••';
-      var prefix = value.slice(0, Math.min(3, value.length - 8));
-      return prefix + '••••' + value.slice(-4);
-    }
-    function modelDetailsHtml(model) {
-      var url = model.url || '-';
-      var masked = maskModelKey(model.apiKey);
-      var key = masked || '未设置';
-      return '<div class="wbs-model-details">' +
-        '<div class="wbs-model-field"><span>url</span><strong class="wbs-model-url" title="' + escAttr(url) + '">' + esc(url) + '</strong></div>' +
-        '<div class="wbs-model-field"><span>apiKey</span><strong class="wbs-model-key" title="' + escAttr(key) + '">' + esc(key) + '</strong></div>' +
-        '</div>';
-    }
-    function modelRowHtml(model, options) {
-      options = options || {};
-      var selectionKey = options.selectionKey || '';
-      var checked = selectionKey && modelsState.selected[selectionKey] ? ' checked' : '';
-      var checkbox = modelsState.batch && selectionKey ? '<input class="wbs-model-check" type="checkbox" data-model-select="' + escAttr(selectionKey) + '"' + checked + '>' : '';
-      // 按钮组占流固定在标题行右侧，仅 hover/focus cell 时由透明变不透明，布局与高度恒定
-      var actions = options.official
-        ? '<div class="wbs-model-actions">' +
-          '<button class="wbs-model-icon-action" type="button" data-model-backup="' + escAttr(model.index) + '" title="备份" aria-label="备份">' + MODEL_BACKUP_SVG + '</button>' +
-          '<button class="wbs-model-icon-action" type="button" data-model-test="' + escAttr(model.index) + '" title="连通测试" aria-label="连通测试">' + MODEL_TEST_SVG + '</button>' +
-          '<button class="wbs-model-icon-action wbs-model-danger-action" type="button" data-model-delete-official="' + escAttr(model.index) + '" title="删除" aria-label="删除">' + TRASH_SVG + '</button>' +
-          '</div>'
-        : '<div class="wbs-model-actions">' +
-          '<button class="wbs-model-icon-action" type="button" data-model-copy="' + escAttr(model.backupId) + '" title="复制" aria-label="复制">' + MODEL_COPY_SVG + '</button>' +
-          '<button class="wbs-model-icon-action" type="button" data-model-edit="' + escAttr(model.backupId) + '" title="编辑" aria-label="编辑">' + MODEL_EDIT_SVG + '</button>' +
-          '<button class="wbs-model-action wbs-model-enable" type="button" data-model-enable="' + escAttr(model.backupId) + '" title="启用"><span class="wbs-model-enable-icon">' + MODEL_ENABLE_SVG + '</span><span>启用</span></button>' +
-          '</div>';
-      var tags = '<span class="wbs-model-tag">' + esc(model.vendor || '-') + '</span>' +
-        '<span class="wbs-model-tag wbs-model-tag-id" title="' + escAttr(model.id || '-') + '">' + esc(model.id || '-') + '</span>';
-      return '<div class="wbs-model-row' + (options.official ? '' : ' wbs-model-backup-row') + '">' +
-        '<div class="wbs-model-main">' +
-        '<div class="wbs-model-title-row">' + checkbox +
-        '<div class="wbs-model-name" title="' + escAttr(model.name || model.id || '') + '">' + esc(model.name || model.id || '(未命名)') + '</div>' +
-        actions +
-        '</div>' +
-        '<div class="wbs-model-tag-row">' + tags + '</div>' +
-        modelDetailsHtml(model) +
-        '</div></div>';
-    }
-    function loadModels() {
-      if (!modelsPane) return;
-      var list = modelsPane.querySelector('#wbs-model-list');
-      if (list) list.innerHTML = '<div class="wbs-empty">加载中</div>';
-      api('/api/models').then(function (data) {
-        modelsState.official = data.official || [];
-        modelsState.groups = data.backups || [];
-        modelsState.imports = data.imports || [];
-        modelsState.officialError = data.officialError || '';
-        renderModels();
-      }).catch(function (e) {
-        modelsState.official = [];
-        modelsState.groups = [];
-        modelsState.officialError = e.message || String(e);
-        if (list) list.innerHTML = '<div class="wbs-empty">模型加载失败 ' + esc(e.message || e) + '</div>';
-        updateModelCounts();
-      });
-    }
-    function updateModelCounts() {
-      if (!modelsPane) return;
-      var officialCount = modelsPane.querySelector('#wbs-model-official-count');
-      var mineCount = modelsPane.querySelector('#wbs-model-mine-count');
-      var count = modelsPane.querySelector('#wbs-model-count');
-      var backupCount = modelsState.groups.reduce(function (n, group) { return n + (group.items || []).length; }, 0);
-      if (officialCount) officialCount.textContent = modelsState.official.length;
-      if (mineCount) mineCount.textContent = backupCount;
-      if (count) count.textContent = modelsState.tab === 'official' ? '共 ' + modelsState.official.length + ' 个模型' : '共 ' + backupCount + ' 个备选';
-    }
     // 模型额度：守护进程给的整张表按行渲染。免费行有官方剩余百分比与重置时间，
     // 其余模型按反推额度给出同一套说法，命中限流的带恢复时间。字段缺失的部分不猜，
     // 整张表都读不到时才退到宿主 freeQuota 顶当前模型一行。
@@ -32388,439 +32267,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       tip.hidden = false;
       conversationUsage.quotaTipRow = row;
       positionUsageQuotaTip(tip, row);
-    }
-    function renderModels() {
-      if (!modelsPane) return;
-      var list = modelsPane.querySelector('#wbs-model-list');
-      if (!list) return;
-      modelsPane.querySelectorAll('.wbs-model-tab').forEach(function (tab) {
-        tab.classList.toggle('active', tab.getAttribute('data-model-tab') === modelsState.tab);
-      });
-      var batchBtn = modelsPane.querySelector('#wbs-model-batch');
-      if (batchBtn) batchBtn.style.display = !modelsState.batch ? '' : 'none';
-      var modelCount = modelsPane.querySelector('#wbs-model-count');
-      if (modelCount) modelCount.style.display = modelsState.batch ? 'none' : '';
-      var spacer = modelsPane.querySelector('.wbs-model-toolbar-spacer');
-      if (spacer) spacer.style.display = modelsState.batch ? 'none' : '';
-      var batchbar = modelsPane.querySelector('#wbs-model-batchbar');
-      if (batchbar) batchbar.style.display = modelsState.batch ? 'flex' : 'none';
-      var tip = modelsPane.querySelector('#wbs-model-tip');
-      if (tip) tip.style.display = modelsState.tab === 'mine' && !modelsState.batch ? '' : 'none';
-      var imports = modelsPane.querySelector('#wbs-model-imports');
-      if (imports) {
-        imports.style.display = modelsState.tab === 'official' && !modelsState.batch ? '' : 'none';
-        imports.innerHTML = '<span class="wbs-model-client-import"><button class="wbs-sess-bbtn" id="wbs-model-client-import" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="wbs-model-client-menu">导入</button><span class="wbs-model-source-menu" id="wbs-model-client-menu" role="menu" style="display:none">' + modelsState.imports.filter(function (source) { return source.profileId !== PROFILE_ID; }).map(function (source) {
-          var disabled = source.shared ? ' disabled' : (source.available ? '' : ' disabled');
-          var title = source.shared
-            ? '两个客户端共用同一份模型配置 无需导入 切换客户端即可看到模型'
-            : (source.available ? '只导入当前不存在的模型 同名模型保留当前配置' : '未找到模型配置文件');
-          return '<button class="wbs-model-import" type="button" role="menuitem" data-model-import="' + escAttr(source.profileId) + '" title="' + escAttr(title) + '"' + disabled + '>' + esc(source.name) + '</button>';
-        }).join('') + '</span></span><span class="wbs-model-third-party"><button class="wbs-sess-bbtn" id="wbs-model-third-party" type="button" aria-haspopup="menu" aria-expanded="false">从第三方导入</button><span class="wbs-model-source-menu" id="wbs-model-source-menu" role="menu" style="display:none"><button type="button" role="menuitem" id="wbs-model-source-cc-switch">CC Switch</button></span></span>';
-      }
-      updateModelCounts();
-      if (modelsState.tab === 'official') {
-        if (modelsState.officialError) { list.innerHTML = '<div class="wbs-empty">当前模型加载失败 ' + esc(modelsState.officialError) + '</div>'; return; }
-        if (!modelsState.official.length) { list.innerHTML = '<div class="wbs-empty">当前还未添加模型</div>'; return; }
-        list.innerHTML = modelsState.official.map(function (model) { return modelRowHtml(model, { official: true, selectionKey: 'official:' + model.index }); }).join('');
-        updateModelBatchState();
-        return;
-      }
-      if (!modelsState.groups.length) { list.innerHTML = '<div class="wbs-empty">还没有模型备份</div>'; return; }
-      list.innerHTML = modelsState.groups.map(function (group) {
-        var items = group.items || [];
-        return '<div class="wbs-model-group"><div class="wbs-model-group-head"><span class="wbs-model-group-title">' + esc(group.id || '(未命名模型)') + '</span><span class="wbs-model-group-count">' + items.length + '</span></div>' + items.map(function (model) {
-          return modelRowHtml(model, { selectionKey: 'backup:' + model.backupId });
-        }).join('') + '</div>';
-      }).join('');
-      updateModelBatchState();
-    }
-    function updateModelBatchState() {
-      if (!modelsPane) return;
-      var ids = Object.keys(modelsState.selected).filter(function (id) { return modelsState.selected[id]; });
-      var count = modelsPane.querySelector('#wbs-model-batch-count');
-      var action = modelsPane.querySelector('#wbs-model-batch-action');
-      if (count) count.textContent = '已选 ' + ids.length;
-      if (action) {
-        action.disabled = !ids.length;
-        action.textContent = '删除选中';
-      }
-      var all = modelsState.tab === 'official' ? modelsState.official.map(function (m) { return 'official:' + m.index; }) : modelsState.groups.reduce(function (out, group) { return out.concat((group.items || []).map(function (m) { return 'backup:' + m.backupId; })); }, []);
-      var allSelected = all.length > 0 && all.every(function (id) { return modelsState.selected[id]; });
-      var checkAll = modelsPane.querySelector('#wbs-model-check-all');
-      if (checkAll) checkAll.textContent = allSelected ? '取消全选' : '全选';
-    }
-    function showModelConfirm(title, bodyText, onConfirm) {
-      var mask = modelsPane.querySelector('#wbs-model-confirm');
-      var titleEl = modelsPane.querySelector('#wbs-model-confirm-title');
-      var body = modelsPane.querySelector('#wbs-model-confirm-body');
-      var ok = modelsPane.querySelector('#wbs-model-confirm-ok');
-      var cancel = modelsPane.querySelector('#wbs-model-confirm-cancel');
-      titleEl.textContent = title;
-      body.textContent = bodyText;
-      mask.style.display = '';
-      var close = function () { mask.style.display = 'none'; ok.onclick = null; cancel.onclick = null; };
-      cancel.onclick = close;
-      mask.onclick = function (event) { if (event.target === mask) close(); };
-      ok.onclick = function () { close(); onConfirm(); };
-    }
-    function closeModelClientMenu() {
-      var menu = modelsPane.querySelector('#wbs-model-client-menu');
-      var button = modelsPane.querySelector('#wbs-model-client-import');
-      if (menu) menu.style.display = 'none';
-      if (button) button.setAttribute('aria-expanded', 'false');
-    }
-    function closeThirdPartyMenu() {
-      var menu = modelsPane.querySelector('#wbs-model-source-menu');
-      var button = modelsPane.querySelector('#wbs-model-third-party');
-      if (menu) menu.style.display = 'none';
-      if (button) button.setAttribute('aria-expanded', 'false');
-    }
-    function openThirdPartyModels(data) {
-      var prior = modelsPane.querySelector('#wbs-model-third-party-modal');
-      if (prior) prior.remove();
-      var mask = document.createElement('div');
-      mask.className = 'wbs-modal-mask';
-      mask.id = 'wbs-model-third-party-modal';
-      mask.innerHTML = '<div class="wbs-modal wbs-model-import-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-model-import-title"><div class="wbs-modal-title" id="wbs-model-import-title">从 CC Switch 导入模型</div><div class="wbs-modal-body"></div><div class="wbs-modal-actions"><button class="wbs-modal-btn" type="button" data-third-cancel>取消</button><button class="wbs-modal-btn wbs-modal-ok" type="button" data-third-ok>确定</button></div></div>';
-      modelsPane.appendChild(mask);
-      var body = mask.querySelector('.wbs-modal-body');
-      var title = mask.querySelector('.wbs-modal-title');
-      var ok = mask.querySelector('[data-third-ok]');
-      var cancel = mask.querySelector('[data-third-cancel]');
-      // The preview contains only importable models. It no longer has an available flag.
-      var rows = Array.isArray(data.models) ? data.models : [];
-      var groups = [];
-      rows.forEach(function (row) {
-        var key = row.providerKey || row.key;
-        var group = groups.find(function (item) { return item.key === key; });
-        if (!group) { group = { key: key, provider: row.provider || row.name, appType: row.appType, rows: [] }; groups.push(group); }
-        group.rows.push(row);
-      });
-      var appNames = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini', opencode: 'OpenCode', openclaw: 'OpenClaw' };
-      var apps = Object.keys(appNames).filter(function (app) { return groups.some(function (group) { return group.appType === app; }); });
-      var activeApp = apps[0] || '';
-      var visibleGroups = function () { return groups.filter(function (group) { return group.appType === activeApp; }); };
-      var chosen = {};
-      groups.forEach(function (group) { chosen[group.key] = true; });
-      var step = 'select', pending = false;
-      var selectedGroups = function () { return visibleGroups().filter(function (group) { return chosen[group.key]; }); };
-      var selectedIds = function () { return selectedGroups().reduce(function (ids, group) { return ids.concat(group.rows.map(function (row) { return row.key; })); }, []); };
-      var close = function () {
-        if (pending) return;
-        mask.remove();
-        var trigger = modelsPane.querySelector('#wbs-model-third-party');
-        if (trigger) trigger.focus();
-      };
-      var updateCount = function () {
-        var count = selectedGroups().length;
-        var all = body.querySelector('[data-third-all]');
-        var total = visibleGroups().length;
-        if (all) { all.checked = total > 0 && count === total; all.indeterminate = count > 0 && count < total; all.disabled = !total; }
-        var label = body.querySelector('[data-third-count]');
-        if (label) label.textContent = '已选 ' + count + ' / ' + total;
-        ok.disabled = !count;
-      };
-      body.innerHTML = '<div class="wbs-third-toolbar"><select class="wbs-sess-select" data-third-app aria-label="来源客户端">' + apps.map(function (app) { return '<option value="' + escAttr(app) + '">' + esc(appNames[app]) + '</option>'; }).join('') + '</select><label class="wbs-third-all"><input type="checkbox" data-third-all><span>全选</span><span data-third-count></span></label></div><div data-third-list></div>';
-      var renderGroups = function () {
-        var visible = visibleGroups();
-        body.querySelector('[data-third-list]').innerHTML = visible.length ? visible.map(function (group) {
-          var credentials = [];
-          group.rows.forEach(function (row) {
-            if (!credentials.some(function (item) { return item.url === row.url && item.apiKey === row.apiKey; })) credentials.push(row);
-          });
-          return '<label class="wbs-third-row"><input type="checkbox" data-third-key="' + escAttr(group.key) + '"' + (chosen[group.key] ? ' checked' : '') + '><span class="wbs-third-text"><strong>' + esc(group.provider || '未命名供应商') + '</strong><span>' + esc(group.rows.map(function (row) { return row.id; }).join(' / ')) + '</span>' + credentials.map(function (row) { return (row.url ? '<span>' + esc(row.url) + '</span>' : '') + (row.apiKey ? '<span>apiKey ' + esc(row.apiKey) + '</span>' : ''); }).join('') + '</span></label>';
-        }).join('') : '<div class="wbs-empty">未找到可导入的模型配置</div>';
-        updateCount();
-      };
-      renderGroups();
-      body.onchange = function (event) {
-        if (pending) return;
-        var input = event.target;
-        if (input.hasAttribute('data-third-app')) {
-          activeApp = input.value;
-          renderGroups();
-          return;
-        }
-        if (input.hasAttribute('data-third-all')) {
-          visibleGroups().forEach(function (group) { chosen[group.key] = input.checked; });
-          body.querySelectorAll('[data-third-key]').forEach(function (box) { box.checked = input.checked; });
-        } else if (input.hasAttribute('data-third-key')) chosen[input.getAttribute('data-third-key')] = input.checked;
-        updateCount();
-      };
-      cancel.onclick = close;
-      mask.addEventListener('click', function (event) { event.stopPropagation(); if (event.target === mask) close(); });
-      ['pointerdown', 'mousedown', 'keyup'].forEach(function (name) { mask.addEventListener(name, function (event) { event.stopPropagation(); }); });
-      mask.addEventListener('keydown', function (event) {
-        event.stopPropagation();
-        if (event.key === 'Escape') { event.preventDefault(); close(); }
-        if (event.key === 'Tab') {
-          var controls = Array.from(mask.querySelectorAll('button:not(:disabled),select:not(:disabled),input:not(:disabled)'));
-          var first = controls[0], last = controls[controls.length - 1];
-          if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-          else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-        }
-      });
-      ok.onclick = function () {
-        if (pending) return;
-        var ids = selectedIds();
-        if (!ids.length) return;
-        pending = true;
-        ok.disabled = true;
-        cancel.disabled = true;
-        body.querySelectorAll('input,select').forEach(function (input) { input.disabled = true; });
-        ok.textContent = '导入中';
-        api('/api/models/third-party/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ snapshot: data.snapshot, ids: ids, confirmed: step === 'confirm' }) })
-          .then(function (result) {
-            pending = false;
-            if (result.confirmationRequired) {
-              step = 'confirm';
-              mask.querySelector('.wbs-modal').classList.add('wbs-model-import-confirm');
-              title.textContent = '确认覆盖同名模型';
-              body.onchange = null;
-              body.textContent = (result.replaced ? '将覆盖 ' + result.replaced + ' 个现有模型' : '') +
-                (result.duplicateIds ? '所选配置中有 ' + result.duplicateIds + ' 个重复模型 ID 当前模型将采用最后一项' : '') +
-                '导入前会自动备份 所选配置也会保存到备选模型';
-              ok.disabled = false;
-              cancel.disabled = false;
-              ok.textContent = '确认导入';
-              cancel.focus();
-              return;
-            }
-            close();
-            toast('已导入 ' + result.imported + ' 个模型' + (result.replaced ? ' 覆盖 ' + result.replaced + ' 个现有模型' : '') + ' 所选配置已保存到备选模型', false, root);
-            loadModels();
-          }).catch(function (error) {
-            pending = false;
-            ok.disabled = false;
-            cancel.disabled = false;
-            body.querySelectorAll('input,select').forEach(function (input) { input.disabled = false; });
-            ok.textContent = step === 'confirm' ? '确认导入' : '确定';
-            toast(error.message || '导入失败 请重新读取模型列表', true, root);
-          });
-      };
-      cancel.focus();
-    }
-    function wireModelsPane() {
-      listen(document, 'click', function (event) { if (!event.target.closest || !event.target.closest('.wbs-model-third-party')) closeThirdPartyMenu(); });
-      listen(document, 'click', function (event) { if (!event.target.closest || !event.target.closest('.wbs-model-client-import')) closeModelClientMenu(); });
-      modelsPane.addEventListener('keydown', function (event) {
-        var clientMenu = modelsPane.querySelector('#wbs-model-client-menu');
-        if (event.key === 'Escape' && clientMenu && clientMenu.style.display !== 'none') {
-          event.preventDefault(); event.stopPropagation(); closeModelClientMenu();
-          modelsPane.querySelector('#wbs-model-client-import').focus();
-        }
-        var menu = modelsPane.querySelector('#wbs-model-source-menu');
-        if (event.key === 'Escape' && menu && menu.style.display !== 'none') {
-          event.preventDefault(); event.stopPropagation(); closeThirdPartyMenu();
-          modelsPane.querySelector('#wbs-model-third-party').focus();
-        }
-      });
-      modelsPane.addEventListener('click', function (event) {
-        var clientImport = event.target.closest ? event.target.closest('#wbs-model-client-import') : null;
-        if (clientImport && !clientImport.disabled) {
-          var clientMenu = modelsPane.querySelector('#wbs-model-client-menu');
-          if (clientMenu.style.display !== 'none') { closeModelClientMenu(); return; }
-          closeThirdPartyMenu();
-          clientMenu.style.display = '';
-          clientImport.setAttribute('aria-expanded', 'true');
-          var firstSource = clientMenu.querySelector('button:not(:disabled)');
-          if (firstSource) firstSource.focus();
-          return;
-        }
-        var third = event.target.closest ? event.target.closest('#wbs-model-third-party') : null;
-        if (third && !third.disabled) {
-          closeModelClientMenu();
-          var menu = modelsPane.querySelector('#wbs-model-source-menu');
-          if (menu.style.display !== 'none') { closeThirdPartyMenu(); return; }
-          third.disabled = true;
-          api('/api/models/third-party').then(function (result) {
-            if (!(result.sources || []).some(function (source) { return source.id === 'cc-switch'; })) { toast('未检测到 CC Switch 本地模型配置', true, root); return; }
-            menu.style.display = '';
-            third.setAttribute('aria-expanded', 'true');
-            menu.querySelector('button').focus();
-          }).catch(function (error) { toast(error.message || '读取第三方配置失败', true, root); }).finally(function () { third.disabled = false; });
-          return;
-        }
-        var cc = event.target.closest ? event.target.closest('#wbs-model-source-cc-switch') : null;
-        if (cc && !cc.disabled) {
-          closeThirdPartyMenu();
-          cc.disabled = true;
-          api('/api/models/third-party/preview', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source: 'cc-switch' }) })
-            .then(openThirdPartyModels).catch(function (error) { toast(error.message || '读取 CC Switch 模型失败', true, root); }).finally(function () { cc.disabled = false; });
-          return;
-        }
-        var tab = event.target.closest ? event.target.closest('.wbs-model-tab') : null;
-        if (tab) { modelsState.tab = tab.getAttribute('data-model-tab') || 'official'; modelsState.batch = false; modelsState.selected = {}; renderModels(); return; }
-        var backup = event.target.closest ? event.target.closest('[data-model-backup]') : null;
-        if (backup) {
-          api('/api/models/backup', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ index: Number(backup.getAttribute('data-model-backup')) }) })
-            .then(function () { toast('模型已备份到备选模型', false, root); modelsState.tab = 'mine'; modelsState.batch = false; modelsState.selected = {}; loadModels(); })
-            .catch(function (e) { toast('模型备份失败 ' + (e.message || e), true, root); });
-          return;
-        }
-        var modelImport = event.target.closest ? event.target.closest('[data-model-import]') : null;
-        if (modelImport && !modelImport.disabled) {
-          closeModelClientMenu();
-          var importProfileId = modelImport.getAttribute('data-model-import');
-          modelImport.disabled = true;
-          api('/api/models/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ profileId: importProfileId }) })
-            .then(function (data) {
-              if (data && data.shared) {
-                toast('两个客户端共用同一份模型配置 无需导入', false, root);
-              } else {
-                var imported = (data && data.imported || []).length;
-                var skipped = (data && data.skipped || []).length;
-                toast('已导入 ' + imported + ' 个模型' + (skipped ? ' 跳过同名模型 ' + skipped + ' 个' : ''), false, root);
-              }
-              loadModels();
-            })
-            .catch(function (e) { toast('导入模型失败 ' + (e.message || e), true, root); renderModels(); });
-          return;
-        }
-        var modelTest = event.target.closest ? event.target.closest('[data-model-test]') : null;
-        if (modelTest) {
-          var testIndex = Number(modelTest.getAttribute('data-model-test'));
-          modelTest.disabled = true;
-          api('/api/models/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ index: testIndex }) })
-            .then(function (data) {
-              var result = data && data.result || {};
-              toast(result.message || ('接口返回 HTTP ' + (result.status || '-')), !(result.authorized), root);
-            })
-            .catch(function (e) { toast('连通测试失败 ' + (e.message || e), true, root); })
-            .finally(function () { modelTest.disabled = false; });
-          return;
-        }
-        var officialDelete = event.target.closest ? event.target.closest('[data-model-delete-official]') : null;
-        if (officialDelete) {
-          var officialIndex = Number(officialDelete.getAttribute('data-model-delete-official'));
-          showModelConfirm('删除当前模型', '删除后会直接修改官方 models.json 已备份到备选模型的配置不会受影响', function () {
-            api('/api/models/delete-official', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexes: [officialIndex] }) })
-              .then(function () { toast('当前模型已删除', false, root); loadModels(); })
-              .catch(function (e) { toast('删除当前模型失败 ' + (e.message || e), true, root); });
-          });
-          return;
-        }
-        var copy = event.target.closest ? event.target.closest('[data-model-copy]') : null;
-        if (copy) {
-          var copyId = copy.getAttribute('data-model-copy');
-          copy.disabled = true;
-          api('/api/models/copy', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupId: copyId }) })
-            .then(function () { toast('模型已复制', false, root); loadModels(); })
-            .catch(function (e) { toast('复制模型失败 ' + (e.message || e), true, root); copy.disabled = false; });
-          return;
-        }
-        var edit = event.target.closest ? event.target.closest('[data-model-edit]') : null;
-        if (edit) { openModelEdit(edit.getAttribute('data-model-edit')); return; }
-        var enable = event.target.closest ? event.target.closest('[data-model-enable]') : null;
-        if (enable) {
-          var backupId = enable.getAttribute('data-model-enable');
-          showModelConfirm('启用模型配置', '这会把该备份覆盖到官方 models.json 中 同 id 的旧配置将被移除', function () {
-            enable.disabled = true;
-            api('/api/models/enable', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupId: backupId }) })
-              .then(function () { toast('模型已启用', false, root); loadModels(); })
-              .catch(function (e) { toast('启用模型失败 ' + (e.message || e), true, root); renderModels(); });
-          });
-          return;
-        }
-        var batch = event.target.closest ? event.target.closest('#wbs-model-batch') : null;
-        if (batch) { modelsState.batch = true; modelsState.selected = {}; renderModels(); return; }
-        var checkAll = event.target.closest ? event.target.closest('#wbs-model-check-all') : null;
-        if (checkAll) {
-          var all = modelsState.tab === 'official' ? modelsState.official.map(function (m) { return 'official:' + m.index; }) : modelsState.groups.reduce(function (out, group) { return out.concat((group.items || []).map(function (m) { return 'backup:' + m.backupId; })); }, []);
-          var allSelected = all.length > 0 && all.every(function (id) { return modelsState.selected[id]; });
-          all.forEach(function (id) { modelsState.selected[id] = !allSelected; });
-          renderModels();
-          return;
-        }
-        var done = event.target.closest ? event.target.closest('#wbs-model-done') : null;
-        if (done) { modelsState.batch = false; modelsState.selected = {}; renderModels(); return; }
-        var batchAction = event.target.closest ? event.target.closest('#wbs-model-batch-action') : null;
-        if (batchAction && !batchAction.disabled) {
-          var ids = Object.keys(modelsState.selected).filter(function (id) { return modelsState.selected[id]; });
-          if (modelsState.tab === 'official') {
-            showModelConfirm('删除当前模型', '删除后会直接修改官方 models.json 已备份到备选模型的配置不会受影响', function () {
-              var indexes = ids.map(function (id) { return Number(id.slice('official:'.length)); });
-              api('/api/models/delete-official', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ indexes: indexes }) })
-                .then(function () { toast('已删除 ' + indexes.length + ' 个当前模型', false, root); modelsState.batch = false; modelsState.selected = {}; loadModels(); })
-                .catch(function (e) { toast('删除当前模型失败 ' + (e.message || e), true, root); });
-            });
-          } else {
-            showModelConfirm('删除模型备份', '删除后无法恢复 但不会影响官方 models.json', function () {
-              var backupIds = ids.map(function (id) { return id.slice('backup:'.length); });
-              api('/api/models/delete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupIds: backupIds }) })
-                .then(function (data) {
-                  var deleted = Number(data && data.deleted) || 0;
-                  var requested = Number(data && data.requested) || backupIds.length;
-                  toast('已删除 ' + deleted + ' 个模型备份' + (deleted < requested ? ' ' + (requested - deleted) + ' 个已不存在' : ''), false, root);
-                  modelsState.batch = false; modelsState.selected = {}; loadModels();
-                })
-                .catch(function (e) { toast('删除模型备份失败 ' + (e.message || e), true, root); });
-            });
-          }
-        }
-      });
-      modelsPane.addEventListener('change', function (event) {
-        var checkbox = event.target.closest ? event.target.closest('.wbs-model-check') : null;
-        if (!checkbox) return;
-        modelsState.selected[checkbox.getAttribute('data-model-select')] = checkbox.checked;
-        updateModelBatchState();
-      });
-    }
-
-    function findModelBackup(backupId) {
-      for (var i = 0; i < modelsState.groups.length; i++) {
-        var item = (modelsState.groups[i].items || []).find(function (m) { return m.backupId === backupId; });
-        if (item) return item;
-      }
-      return null;
-    }
-    function openModelEdit(backupId) {
-      var item = findModelBackup(backupId);
-      var mask = modelsPane.querySelector('#wbs-model-edit');
-      if (!item || !mask) return;
-      var id = modelsPane.querySelector('#wbs-model-edit-id');
-      var name = modelsPane.querySelector('#wbs-model-edit-name');
-      var url = modelsPane.querySelector('#wbs-model-edit-url');
-      var key = modelsPane.querySelector('#wbs-model-edit-key');
-      var eye = modelsPane.querySelector('#wbs-model-edit-eye');
-      var save = modelsPane.querySelector('#wbs-model-edit-save');
-      var cancel = modelsPane.querySelector('#wbs-model-edit-cancel');
-      id.value = item.id || item.name || '';
-      name.value = item.name || item.id || '';
-      url.value = item.url || '';
-      key.value = item.apiKey || '';
-      key.type = 'password';
-      key.dataset.originalMask = item.apiKey || '';
-      var revealed = false;
-      save.disabled = false;
-      mask.style.display = '';
-      var close = function () { mask.style.display = 'none'; };
-      cancel.onclick = close;
-      mask.onclick = function (event) { if (event.target === mask) close(); };
-      // 密钥默认脱敏：第一次点眼睛才取回明文；取回失败保持脱敏，不覆盖用户已输入的内容。
-      eye.onclick = function () {
-        if (key.type === 'text' || revealed) { key.type = key.type === 'password' ? 'text' : 'password'; return; }
-        eye.disabled = true;
-        api('/api/models/reveal', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupId: backupId }) })
-          .then(function (data) {
-            revealed = true;
-            if (key.value === key.dataset.originalMask) {
-              key.value = data.apiKey || '';
-              key.dataset.originalMask = key.value;
-            }
-            key.type = 'text';
-          })
-          .catch(function (e) { toast('读取 API Key 失败 ' + (e.message || e), true, root); })
-          .then(function () { eye.disabled = false; });
-      };
-      save.onclick = function () {
-        var patch = { id: id.value, name: name.value, url: url.value };
-        if (key.value !== key.dataset.originalMask) patch.apiKey = key.value;
-        save.disabled = true;
-        api('/api/models/edit', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ backupId: backupId, patch: patch }) })
-          .then(function () { close(); toast('模型已保存', false, root); loadModels(); })
-          .catch(function (e) { toast('保存模型失败 ' + (e.message || e), true, root); save.disabled = false; });
-      };
     }
 
     // ===== 主题 pane（构建：头像 + 悬浮机器人 + 主题选择 + WorkDaddy 壁纸）=====
@@ -42626,7 +42072,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-title-wrap{display:flex;flex-direction:column;align-items:flex-start;min-width:0}',
     '.wbs-title-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px 9px;min-width:0}',
     '.wbs-title{font-family:"Avenir Next",Avenir,"Segoe UI Variable Display","Segoe UI",sans-serif;font-size:14px;line-height:1.15;font-weight:700;letter-spacing:-.3px;color:var(--wb-color-text-primary,#1f1f1f);white-space:nowrap;user-select:none}',
-    '.wbs-model-shared-hint{align-self:center;font-size:12px;color:var(--wb-color-text-secondary,#666);line-height:1.5}',
     '.wbs-version-line{margin:0;color:var(--wb-color-text-tertiary,#a3a6ad);font-size:10px;font-weight:400;line-height:1.2;letter-spacing:0;font-variant-numeric:tabular-nums;white-space:nowrap}',
     /* 元素检查拾取按钮（隐藏入口，连点标题 5 次显示） */
     '.wbs-pick-btn{flex:0 0 auto;width:22px;height:22px;border:none;border-radius:7px;background:color-mix(in srgb,var(--wb-accent-blue,#4f86ff) 14%,transparent);color:var(--wb-accent-blue,#4f86ff);font-size:12px;line-height:1;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;transition:background .15s}',
@@ -43355,8 +42800,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-pane[data-pane="sessions"]{padding-bottom:1px}',
     '.wbs-pane[data-pane="sessions"] > .wbs-pcard{margin-bottom:0;padding-bottom:4px}',
     '.wbs-pane[data-pane="sessions"] .wbs-sess-list{margin-bottom:0}',
-    '.wbs-pane[data-pane="models"]{padding-bottom:1px}',
-    '.wbs-pane[data-pane="models"] > .wbs-pcard{margin-bottom:0;padding-bottom:4px}',
     /* 批量操作行按钮与「批量操作」按钮同高 */
     '.wbs-sess-toolbar .wbs-sess-bbtn,#wbs-sess-batchbar .wbs-sess-bbtn{height:30px;padding:0 12px}',
     /* 会话页卡片纵向撑满面板剩余高度，列表 flex 吸收多余空间 */
@@ -43838,91 +43281,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 确认框压在深色遮罩上要有个轮廓，否则和背景同色分不出边界。
     '#wbs-sess-modal .wbs-modal{border:1px solid var(--wb-border-default,#e5e5e5);box-shadow:0 18px 48px rgba(0,0,0,.45)}',
     '@media(max-width:420px){.wbs-sess-filters>.wbs-sess-filter-row{flex:1 1 100%}.wbs-sess-filters .wbs-sess-select{max-width:none;width:100%}}',
-    '.wbs-model-card{display:flex;flex:1;flex-direction:column;min-height:0;padding:10px 12px 12px}',
-    '.wbs-model-tabs{display:flex;gap:4px;padding:3px;margin-bottom:10px;border-radius:10px;background:var(--wb-bg-tertiary,#f0f0f0)}',
-    '.wbs-model-tab{display:flex;align-items:center;justify-content:center;gap:7px;flex:1;min-width:0;padding:9px 8px;border:0;border-radius:8px;background:transparent;color:var(--wb-icon-secondary,#666);font-size:13px;font-weight:650;line-height:1;font-family:inherit;cursor:pointer;transition:background .15s,color .15s}',
-    '.wbs-model-tab:hover{color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-model-tab.active{background:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff);box-shadow:0 1px 4px rgba(0,0,0,.16)}',
-    '.wbs-model-tab-count{font-size:12px;opacity:.72;font-variant-numeric:tabular-nums}',
-    '.wbs-model-toolbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-height:28px;margin-bottom:7px}',
-    '.wbs-model-toolbar-spacer{flex:1}',
-    '.wbs-model-imports{display:flex;align-items:center;gap:5px;flex-wrap:wrap}',
-    '.wbs-model-import:disabled{opacity:.5;cursor:not-allowed}',
-    '.wbs-model-third-party,.wbs-model-client-import{position:relative;display:inline-flex}',
-    '.wbs-model-source-menu{position:absolute;right:0;top:calc(100% + 4px);z-index:10;min-width:120px;padding:4px;border:1px solid var(--wb-border-default,#ddd);border-radius:8px;background:var(--wb-bg-popover,#fff);box-shadow:0 6px 20px rgba(0,0,0,.16)}',
-    '.wbs-model-source-menu button{width:100%;padding:8px;text-align:left;border:0;border-radius:5px;background:transparent;color:var(--wb-color-text-primary,#222);font:inherit;font-size:12px;cursor:pointer}',
-    '.wbs-model-source-menu button:hover,.wbs-model-source-menu button:focus-visible{background:var(--wb-bg-hover,#f3f3f3)}',
-    '.wbs-modal.wbs-model-import-modal{width:640px;max-width:calc(100vw - 32px);box-sizing:border-box;max-height:88vh;display:flex;flex-direction:column}',
-    '.wbs-modal.wbs-model-import-confirm{width:380px}',
-    '.wbs-model-import-modal .wbs-modal-body{min-height:0;max-height:min(520px,65vh);flex-shrink:1;overflow-wrap:anywhere;font-size:12px;line-height:1.5}',
-    '.wbs-third-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:12px;position:sticky;top:0;background:var(--wb-bg-popover,#fff);z-index:1;padding-bottom:6px}',
-    '.wbs-third-toolbar .wbs-third-all{flex:1}',
-    '.wbs-third-toolbar select{max-width:100%;font-size:12px}',
-    '.wbs-third-all{display:flex;align-items:center;gap:8px;padding:4px 2px;font-size:12px}',
-    '.wbs-third-all [data-third-count]{margin-left:auto;color:var(--wb-icon-secondary,#666)}',
-    '.wbs-third-row{display:flex;align-items:flex-start;gap:8px;padding:8px 5px;border-bottom:1px solid var(--wb-border-default,#eee);cursor:pointer}',
-    '.wbs-third-row:hover{background:var(--wb-bg-hover,#f3f3f3)}',
-    '.wbs-third-row input{flex-shrink:0;margin-top:3px}',
-    '.wbs-third-text{display:flex;flex-direction:column;gap:3px;min-width:0;color:var(--wb-icon-secondary,#666);font-size:11px;overflow-wrap:anywhere}',
-    '.wbs-third-text strong{color:var(--wb-color-text-primary,#222);font-size:12px;font-weight:600}',
-    '.wbs-third-note{color:var(--wb-color-text-primary,#333)}',
-    '.wbs-third-unavailable{opacity:.6;cursor:default}',
-    '.wbs-model-import-modal input{accent-color:var(--wb-button-primary-bg,#333)}',
-    '.wbs-model-import-modal button:disabled{opacity:.45;cursor:default}',
-
-    '.wbs-model-count{font-size:12px;color:var(--wb-icon-tertiary,#888)}',
-    '.wbs-model-batchbar{display:flex;align-items:center;gap:5px;flex-wrap:nowrap;margin:0;padding:0;border:none;background:transparent}',
-    '.wbs-model-batch-count{font-size:11px;color:var(--wb-icon-tertiary,#999);white-space:nowrap}',
-    '.wbs-model-batch-action:disabled{opacity:.45;cursor:not-allowed}',
-    '.wbs-model-toolbar .wbs-sess-bbtn,#wbs-model-batchbar .wbs-sess-bbtn{height:30px;padding:0 12px}',
     '.wbs-sess-batch-count{font-size:12px;color:var(--wb-icon-tertiary,#999);white-space:nowrap}',
-    '.wbs-model-list{display:flex;flex:1;min-height:0;flex-direction:column;gap:6px;max-height:none;overflow-y:auto;scrollbar-width:thin;scrollbar-color:transparent transparent}',
-    '.wbs-model-list:hover{scrollbar-color:rgba(128,128,128,.45) transparent}',
-    '.wbs-model-list::-webkit-scrollbar{width:6px}',
-    '.wbs-model-list::-webkit-scrollbar-thumb{background:transparent;border-radius:3px}',
-    '.wbs-model-list:hover::-webkit-scrollbar-thumb{background:rgba(128,128,128,.45)}',
-    '.wbs-model-row{display:flex;align-items:flex-start;box-sizing:border-box;width:100%;gap:10px;padding:10px 8px;border:0;border-radius:10px;background:transparent;transition:background .15s}',
-    '.wbs-model-row:hover{background:var(--wb-bg-hover,#f5f5f5)}',
-    '.wbs-model-main{min-width:0;flex:1}',
-    // 第一行：自定义名（左）+ 操作按钮组（右，占流固定；hover/focus cell 时由透明变不透明）
-    '.wbs-model-title-row{display:flex;align-items:center;gap:9px;min-width:0;margin-bottom:6px}',
-    '.wbs-model-name{min-width:0;flex:0 1 auto;font-size:13px;font-weight:650;color:var(--wb-color-text-primary,#1f1f1f);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '.wbs-model-details{display:flex;flex-direction:column;gap:4px;min-width:0}',
-    // 第二行：vendor 标签 + 模型 id 标签
-    '.wbs-model-tag-row{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;margin-bottom:6px}',
-    '.wbs-model-tag{display:inline-flex;align-items:center;max-width:100%;padding:2px 8px;border:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 85%,transparent);border-radius:999px;background:var(--wb-bg-tertiary,#f0f0f0);color:var(--wb-icon-secondary,#555);font-size:11px;font-weight:500;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '.wbs-model-tag-id{color:var(--wb-icon-secondary,#666);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
-    '.wbs-model-field{display:grid;grid-template-columns:52px minmax(0,1fr);align-items:center;gap:6px;min-width:0;font-size:12px;line-height:1.35}',
-    '.wbs-model-field span{min-width:0;color:var(--wb-icon-tertiary,#999);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}',
-    '.wbs-model-field strong{display:block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--wb-icon-secondary,#666);font-weight:500;text-align:left}',
-    // url 与 apiKey：完整展示，允许换行，不做省略截断（批量/悬浮切换不影响宽度与行高）
-    '.wbs-model-field strong.wbs-model-url,.wbs-model-field strong.wbs-model-key{white-space:normal;overflow-wrap:anywhere;word-break:break-all}',
-    '.wbs-model-key{letter-spacing:.2px}',
-    // 按钮组占流于标题行右侧，位置恒定；仅 hover/focus cell 时透明度 0→1
-    '.wbs-model-actions{display:flex;align-items:center;gap:4px;flex:0 0 auto;margin-left:auto;opacity:0;transition:opacity .15s}',
-    '.wbs-model-row:hover .wbs-model-actions,.wbs-model-row:focus-within .wbs-model-actions{opacity:1}',
-    '.wbs-model-action{display:inline-flex;align-items:center;justify-content:center;gap:4px;flex:0 0 auto;min-height:28px;padding:6px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:8px;background:var(--wb-bg-popover,#fff);color:var(--wb-icon-secondary,#555);font-size:11px;font-weight:600;line-height:1;font-family:inherit;cursor:pointer;transition:background .15s,color .15s,border-color .15s}',
-    '.wbs-model-action:hover{background:var(--wb-button-primary-bg,#1f1f1f);border-color:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff)}',
-    '.wbs-model-icon-action{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:1px solid transparent;border-radius:7px;background:var(--wb-bg-hover,#f7f8fa);color:var(--wb-icon-secondary,#555);cursor:pointer;transition:background .15s,color .15s,border-color .15s}',
-    '.wbs-model-icon-action:hover{background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 12%,transparent);border-color:transparent;color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-model-icon-action:disabled{opacity:.45;cursor:wait}',
-    '.wbs-model-danger-action{background:var(--wb-bg-hover,#f7f8fa);color:var(--wb-icon-secondary,#555)}',
-    '.wbs-model-danger-action:hover{background:#ffecec;color:#f53f3f;border-color:transparent}',
-    '.wbs-model-enable{color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-tertiary,#f0f0f0)}',
-    '.wbs-model-enable:hover{background:var(--wb-button-primary-bg,#1f1f1f);border-color:var(--wb-button-primary-bg,#1f1f1f);color:var(--wb-button-primary-fg,#fff)}',
-    '.wbs-model-enable-icon{display:inline-flex;align-items:center}',
-    '.wbs-model-group{display:flex;flex-direction:column;gap:3px}',
-    // 备选模型组与组之间：浅色细分隔线（仅出现在组间，首个组无）
-    '.wbs-model-group + .wbs-model-group{border-top:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 55%,transparent);padding-top:9px}',
-    '.wbs-model-group-head{display:flex;align-items:center;gap:7px;padding:5px 4px 4px}',
-    '.wbs-model-group-title{display:inline-flex;align-items:center;max-width:calc(100% - 30px);padding:3px 9px;border-radius:999px;background:var(--wb-bg-tertiary,#f0f0f0);color:var(--wb-icon-secondary,#555);font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
-    '.wbs-model-group-count{margin-left:auto;flex:0 0 auto;padding:2px 7px;border-radius:999px;background:var(--wb-bg-tertiary,#f0f0f0);color:var(--wb-icon-tertiary,#999);font-size:11px}',
-    '.wbs-model-check{margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f);flex:0 0 auto}',
-    // 小贴士：tips 通知条样式（圆角浅底 + 灯泡图标 + 标题）
-    '.wbs-model-tip{display:flex;align-items:center;gap:8px;margin:0 0 8px;padding:7px 11px;border:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 82%,transparent);border-radius:10px;background:var(--wb-bg-tertiary,#f0f0f0);color:var(--wb-icon-tertiary,#777);font-size:11px;line-height:1.5;box-shadow:0 1px 3px rgba(0,0,0,.05)}',
-    '.wbs-model-tip-ico{display:inline-flex;align-items:center;flex:0 0 auto;color:var(--wb-icon-secondary,#555)}',
-    '.wbs-model-tip strong{flex:0 0 auto;color:var(--wb-color-text-secondary,#555);font-weight:650}',
-    '.wbs-model-tip span{min-width:0}',
     // 模型额度：行结构只在小窗里用（daddy 小窗浮层的额度块），模型页不再有额度块。
     '.wbs-model-quota-row{display:flex;flex-direction:column;gap:6px;padding:5px 0;border-top:1px solid color-mix(in srgb,var(--wb-border-default,#e5e5e5) 55%,transparent)}',
     '.wbs-model-quota-row:first-child{padding-top:0;border-top:0}',
@@ -43949,16 +43308,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-model-quota-hint{font-size:12px;line-height:1.5;color:var(--wbs-usage-text-secondary,var(--wb-color-text-secondary,#666))}',
     // 深色宿主下徽标底加深一点；数值色由 --wbs-usage-*-ink 在深色档位直接给本色，不再混白。
     ':is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-model-quota-badge{background:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 24%,transparent);color:color-mix(in srgb,var(--wbs-usage-success,#4fae76) 68%,#fff)}',
-    '.wbs-model-edit-modal{width:min(390px,calc(100vw - 36px))}',
-    '.wbs-model-edit-form{display:flex;flex-direction:column;gap:11px;margin-bottom:20px}',
-    '.wbs-model-edit-field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--wb-icon-secondary,#666)}',
-    '.wbs-model-edit-field input{box-sizing:border-box;width:100%;min-height:32px;padding:6px 9px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:8px;background:var(--wb-bg-secondary,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;outline:none}',
-    '.wbs-model-edit-field input:focus{border-color:var(--wb-button-primary-bg,#1f1f1f);box-shadow:0 0 0 2px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 16%,transparent)}',
-    '.wbs-secret-wrap,.wbs-model-secret-wrap{position:relative;display:block}',
-    '.wbs-model-secret-wrap input{padding-right:34px}',
-    '.wbs-model-eye{position:absolute;right:4px;top:3px;width:27px;height:27px;display:flex;align-items:center;justify-content:center;border:0;border-radius:6px;background:transparent;color:var(--wb-icon-tertiary,#888);cursor:pointer}',
-    '.wbs-model-eye:hover{background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-model-edit-field small{font-size:10px;color:var(--wb-icon-tertiary,#999)}',
     '.wbs-sess-list{flex:1 1 auto;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:6px;margin-bottom:8px;scrollbar-width:thin;scrollbar-color:transparent transparent}',
     '.wbs-sess-list:hover{scrollbar-color:rgba(128,128,128,.45) transparent}',
     '.wbs-sess-list::-webkit-scrollbar{width:6px}',

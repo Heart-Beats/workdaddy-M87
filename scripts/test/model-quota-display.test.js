@@ -379,7 +379,7 @@ test('额度行与额度灯共用同色系主题变量，深色档位直接给�
   assert.match(rule('.wbs-model-quota-row.is-crit .wbs-model-quota-track i'), /background:var\(--wbs-usage-danger,#d96b62\)/, '红档进度段与红灯同色');
   const dark = injectSource.slice(
     injectSource.indexOf('// 深色宿主下徽标底加深一点'),
-    injectSource.indexOf("'.wbs-model-edit-modal{"),
+    injectSource.indexOf("'.wbs-sess-list{"),
   );
   assert.match(dark, /\.wbs-model-quota-badge\{/, '深色只保留徽标底加深');
   assert.doesNotMatch(dark, /wbs-model-quota-track|wbs-model-quota-value/, '深色不再另写额度条与数值的抬亮色');

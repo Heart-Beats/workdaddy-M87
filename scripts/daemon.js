@@ -23,7 +23,6 @@
 'use strict';
 
 const http = require('http');
-const dns = require('dns');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -220,25 +219,12 @@ const {
   migrateAutoCopyTargetRevisions: migrateAutoCopyTargetRevisionsFromMeta,
   setAutoCopyMapping,
   deleteAutoCopyMapping,
-  workbuddyModelsFile,
-  listOfficialModels,
-  readOfficialModel,
-  readModelBackup,
-  deleteOfficialModels,
-  listModelBackups,
-  backupOfficialModel,
-  copyModelBackup,
-  editModelBackup,
-  deleteModelBackups,
-  enableModelBackup,
-  importModels,
   checkinDisplayValue,
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
   recoverCorruptMetaFromBackup,
 } = require('./lib.js');
-const { createThirdPartyImport } = require('./third-party-models.js');
 const { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, ENTERPRISE_EDITIONS } = require('./credit-segments.js');
 const { buildCreditResourceBody } = require('./credit-resource-queries.js');
 const { fetchUsageSinceAnchor, startOfLocalDay } = require('./credit-request-usage.js');
@@ -268,7 +254,7 @@ const {
   telemetryEnvironmentOverride,
 } = require('./sentry-report.js');
 const { createUsageReporter } = require('./usage-report.js');
-const { PROFILES, getProfile, profileDataDir, listInstalledModelSources, sharedDataDir, packageNameFor } = require('./profiles.js');
+const { PROFILES, getProfile, profileDataDir, sharedDataDir, packageNameFor } = require('./profiles.js');
 // 账号池互通：只读扫描其他产品的账号备份，导入时按字节复制，不解析 token。
 const accountBridge = require('./account-bridge.js');
 const plat = require('./platform.js');
@@ -602,7 +588,6 @@ function codeBuddyForeignOwnerIds() {
 }
 const codeBuddyNative = PROFILE.kind === 'codebuddy' ? createCodeBuddyNative({profile: PROFILE, WebSocketCtor}) : null;
 const accountCreditCache = createAccountCreditCache(DATA_DIR);
-const thirdPartyModels = createThirdPartyImport({ targetFile: workbuddyModelsFile(), dataDir: DATA_DIR });
 const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.existsSync(accountBackupFile(uid)));
 // 版本号：改动 daemon/inject/theme-patches/builtin 资产后递增，launcher 检测到运行中版本不一致会强制用 app 内置代码重启
 // 0.6.6：品牌 HelloBuddy→WorkDaddy 期间版本号未递增，旧 HelloBuddy daemon 会被 launcher 误判为"同版本"而不重启，导致旧代码继续注入；递增后强制升级
@@ -22581,191 +22566,6 @@ function handleApi(req, res) {
       }
     });
   }
-  // 模型探测的目标地址校验（V-07）：daemon 会把用户配置里的 API Key 作为
-  // Bearer 发出去，必须阻止把凭据射向云元数据、内网和保留地址；回环地址只
-  // 允许字面 localhost/127.x/::1（本机 Ollama/LM Studio 属合法用法），
-  // 防止公网域名解析到回环的 DNS rebinding。
-  function ipv4ToInt(ip) {
-    return ip.split('.').reduce((acc, part) => ((acc << 8) + Number(part)) >>> 0, 0) >>> 0;
-  }
-  function ipv4InCidr(ip, base, bits) {
-    const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
-    return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base) & mask);
-  }
-  // IPv6 统一解析成 8 组 16 位整数再分类：URL 会把 [::ffff:10.0.0.5] 规范化成
-  // [::ffff:a00:5]，只匹配点分形式的正则会把映射地址误判为 public。
-  function ipv6Groups(address) {
-    const value = String(address || '').toLowerCase().split('%')[0];
-    if (!value.includes(':')) return null;
-    const halves = value.split('::');
-    if (halves.length > 2) return null;
-    const parsePart = (part) => {
-      if (!part) return [];
-      const groups = part.split(':');
-      const out = [];
-      for (let i = 0; i < groups.length; i += 1) {
-        const group = groups[i];
-        if (i === groups.length - 1 && group.includes('.')) {
-          const v4 = group.split('.').map(Number);
-          if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-          out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
-          continue;
-        }
-        if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
-        out.push(parseInt(group, 16));
-      }
-      return out;
-    };
-    const head = parsePart(halves[0]);
-    if (!head) return null;
-    if (halves.length === 2) {
-      const tail = parsePart(halves[1]);
-      if (!tail) return null;
-      const missing = 8 - head.length - tail.length;
-      if (missing < 1) return null;
-      return head.concat(new Array(missing).fill(0), tail);
-    }
-    return head.length === 8 ? head : null;
-  }
-  function classifyProbeAddress(address) {
-    const value = String(address || '').toLowerCase().replace(/^\[|\]$/g, '');
-    const version = net.isIP(value);
-    if (!version) return 'unknown';
-    if (version === 4) {
-      if (ipv4InCidr(value, '0.0.0.0', 8) || ipv4InCidr(value, '127.0.0.0', 8)) return 'loopback';
-      if (ipv4InCidr(value, '169.254.0.0', 16)) return 'link-local';
-      if (ipv4InCidr(value, '100.64.0.0', 10)) return 'cgnat';
-      if (ipv4InCidr(value, '10.0.0.0', 8) || ipv4InCidr(value, '172.16.0.0', 12) || ipv4InCidr(value, '192.168.0.0', 16)) return 'private';
-      if (ipv4InCidr(value, '224.0.0.0', 4) || ipv4InCidr(value, '240.0.0.0', 4)) return 'reserved';
-      return 'public';
-    }
-    const groups = ipv6Groups(value);
-    if (!groups) return 'unknown';
-    if (groups.every((group) => group === 0)) return 'loopback';
-    // ::ffff:0:0/96（IPv4 映射）按内嵌 IPv4 重新分类，hex 与点分写法一致处理。
-    if (groups.slice(0, 5).every((group) => group === 0) && groups[5] === 0xffff) {
-      return classifyProbeAddress(`${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`);
-    }
-    if (groups.slice(0, 7).every((group) => group === 0) && groups[7] === 1) return 'loopback';
-    if ((groups[0] & 0xffc0) === 0xfe80) return 'link-local';
-    if ((groups[0] & 0xfe00) === 0xfc00) return 'private';
-    if ((groups[0] & 0xff00) === 0xff00) return 'reserved';
-    return 'public';
-  }
-  const MODEL_PROBE_ALLOW_PRIVATE = /^(1|true|yes)$/i.test(String(process.env.WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE || ''));
-  async function assertProbeTargetAllowed(rawUrl) {
-    const hostname = String(rawUrl.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
-    let addresses = [];
-    if (net.isIP(hostname)) {
-      addresses = [hostname];
-    } else {
-      try {
-        addresses = (await dns.promises.lookup(hostname, { all: true, verbatim: true })).map((item) => item.address);
-      } catch (_) {
-        throw new Error('模型 URL 域名无法解析: ' + hostname);
-      }
-    }
-    if (!addresses.length) throw new Error('模型 URL 域名无法解析: ' + hostname);
-    const allowed = [];
-    for (const address of addresses) {
-      const kind = classifyProbeAddress(address);
-      if (kind === 'public') { allowed.push(address); continue; }
-      if (kind === 'loopback') {
-        if (hostname === 'localhost' || net.isIP(hostname)) { allowed.push(address); continue; }
-        throw new Error('模型 URL 域名解析到回环地址 已拒绝探测');
-      }
-      if (MODEL_PROBE_ALLOW_PRIVATE && (kind === 'private' || kind === 'unknown')) { allowed.push(address); continue; }
-      throw new Error('模型 URL 指向内网 保留地址 已拒绝探测 确需探测内网模型服务时设置 WBSWITCH_MODEL_PROBE_ALLOW_PRIVATE=1');
-    }
-    return allowed;
-  }
-  // 把校验通过的地址固定给本次探测连接，避免连接时再次解析域名被 DNS 重绑定
-  // 换成内网地址（校验与使用必须基于同一组解析结果）。
-  function pinnedProbeLookup(addresses) {
-    return (hostname, options, callback) => {
-      const records = addresses.map((address) => ({ address, family: net.isIP(address) || 4 }));
-      if (options && typeof options === 'object' && options.all) {
-        process.nextTick(callback, null, records);
-        return;
-      }
-      process.nextTick(callback, null, records[0].address, records[0].family);
-    };
-  }
-  // 用 http/https 发起探测：可注入固定 DNS 结果，且不会自动跟随重定向。
-  function probeHttpRequest(target, method, headers, lookup, timeoutMs) {
-    return new Promise((resolve, reject) => {
-      let parsed;
-      try { parsed = new URL(target); } catch (e) { reject(e); return; }
-      const mod = parsed.protocol === 'https:' ? require('https') : require('http');
-      const req = mod.request({
-        protocol: parsed.protocol,
-        hostname: parsed.hostname.replace(/^\[|\]$/g, ''),
-        port: parsed.port || (parsed.protocol === 'https:' ? 443 : 80),
-        path: parsed.pathname + parsed.search,
-        method,
-        headers,
-        lookup,
-        timeout: timeoutMs,
-      }, (res) => {
-        res.resume();
-        res.on('error', reject);
-        res.on('end', () => resolve({ status: res.statusCode || 0 }));
-      });
-      req.on('timeout', () => req.destroy(new Error('请求超时')));
-      req.on('error', reject);
-      req.end();
-    });
-  }
-  // 模型连通测试：只返回网络/HTTP 状态，不记录或回传 URL 查询参数、API Key 等敏感内容。
-  // 大多数 OpenAI 兼容服务的根路径不响应（404），因此按候选顺序探测真实端点：
-  //   {base}/models → {base}/v1/models（base 未带版本前缀时）→ base 本身。
-  // 2xx/3xx/401/403/400/405 视为端点真实命中并立即返回；404/5xx/网络错误则继续尝试下一个候选。
-  async function probeModelEndpoint(model) {
-    // url 可能是完整端点（.../v1/chat/completions），先规约到 base 再按候选探测
-    let base = String(model && model.url || '').trim().replace(/\/+$/, '');
-    if (!/^https?:\/\//i.test(base)) throw new Error('模型 URL 仅支持 http/https');
-    if (/\/chat\/completions$/i.test(base)) base = base.replace(/\/chat\/completions$/i, '');
-    let parsedBase;
-    try { parsedBase = new URL(base); } catch (_) { throw new Error('模型 URL 不是有效地址'); }
-    if (!/^https?:$/.test(parsedBase.protocol)) throw new Error('模型 URL 仅支持 http/https');
-    // 校验阶段解析出的地址直接固定给后续连接，防止 DNS 重绑定。
-    const allowedAddresses = await assertProbeTargetAllowed(parsedBase);
-    const resolvePinned = pinnedProbeLookup(allowedAddresses);
-    const headers = { Accept: 'application/json, text/plain, */*', 'User-Agent': 'WorkDaddy probe/1.0' };
-    if (model.apiKey) headers.Authorization = 'Bearer ' + String(model.apiKey);
-    const candidates = [base + '/models'];
-    if (!/\/v\d+$/i.test(base)) candidates.push(base + '/v1/models');
-    candidates.push(base);
-    let lastStatus = 0;
-    let lastError = '';
-    for (const target of candidates) {
-      let response = null;
-      try {
-        response = await probeHttpRequest(target, 'HEAD', headers, resolvePinned, 6000);
-        if (response.status === 405 || response.status === 501) {
-          response = await probeHttpRequest(target, 'GET', headers, resolvePinned, 6000);
-        }
-      } catch (e) {
-        lastError = (e && e.message) || String(e);
-        continue;
-      }
-      const status = response.status;
-      lastStatus = status;
-      if (status === 404) continue; // 路径不存在：尝试下一个候选
-      if (status >= 200 && status < 500) {
-        return {
-          status,
-          reachable: true,
-          authorized: status >= 200 && status < 300,
-          message: status >= 200 && status < 300
-            ? '接口可用'
-            : (status === 401 || status === 403 ? '接口可达 但 API Key 可能无效' : `接口返回 HTTP ${status}`),
-        };
-      }
-    }
-    const message = lastStatus ? `接口返回 HTTP ${lastStatus}` : (lastError ? `请求失败 ${lastError}` : '无法连接模型服务');
-    return { status: lastStatus, reachable: false, authorized: false, message };
-  }
 
   // 模型额度：宿主模型目录不带 freeQuota、也不带全部模型的倍率，由守护进程按同一份
   // 官方目录与进度代查。查询失败只返回空列表，让面板整块隐藏，不猜测剩余百分比。
@@ -22776,153 +22576,6 @@ function handleApi(req, res) {
         log('[quota] 额度查询失败: ' + redactDiagnosticText(String(error && error.message || error || ''), 200));
         return json(res, 502, { ok: false, uid: '', models: [], account: null, error: '额度查询失败' });
       });
-  }
-  // 模型管理：列表返回供模型页 UI 展示的摘要。apiKey 默认脱敏（与 lib.maskApiKey
-  // 一致），只有用户在编辑弹窗里显式点击「显示」才通过 /api/models/reveal
-  // 单条取回明文，避免密钥随列表响应进入 DOM、诊断日志或截图。
-  if (req.method === 'GET' && p === '/api/models') {
-    let official = [];
-    let officialError = null;
-    try {
-      official = listOfficialModels();
-    } catch (e) {
-      officialError = e.message;
-    }
-    return json(res, 200, { ok: true, file: workbuddyModelsFile(), official, officialError, backups: listModelBackups(DATA_DIR), imports: listInstalledModelSources(PROFILE.id) });
-  }
-  // 单条密钥明文：必须显式 POST 并指定 backupId 或 index，属于用户主动操作。
-  if (req.method === 'POST' && p === '/api/models/reveal') {
-    return readBody(req).then((body) => {
-      try {
-        const backupId = typeof (body && body.backupId) === 'string' ? body.backupId.trim() : '';
-        if (backupId) {
-          const { record } = readModelBackup(DATA_DIR, backupId);
-          return json(res, 200, { ok: true, apiKey: String(record.model.apiKey || '') });
-        }
-        const model = readOfficialModel(workbuddyModelsFile(), Number(body && body.index));
-        return json(res, 200, { ok: true, apiKey: String(model.apiKey || '') });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/import') {
-    return readBody(req).then((body) => {
-      try {
-        const profileId = String((body && body.profileId) || '').trim();
-        const source = listInstalledModelSources(PROFILE.id).find((item) => item.profileId === profileId);
-        if (profileId === PROFILE.id) return json(res, 400, { ok: false, error: '不能从当前客户端导入模型' });
-        if (!source) return json(res, 404, { ok: false, error: '未找到可导入的客户端模型配置' });
-        // 两个 WorkBuddy 桌面端共用同一 models.json：配置天然互通，无需导入
-        if (source.shared) return json(res, 200, { ok: true, shared: true, imported: [], skipped: [] });
-        if (!source.available) return json(res, 404, { ok: false, error: `未找到 ${source.name} 的模型配置文件` });
-        const result = importModels(workbuddyModelsFile(), source.modelsFile);
-        return json(res, 200, { ok: true, imported: result.imported, skipped: result.skipped, official: result.official });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message || String(e) });
-      }
-    });
-  }
-  if (req.method === 'GET' && p === '/api/models/third-party') {
-    try { return json(res, 200, { ok: true, sources: thirdPartyModels.discover() }); }
-    catch (_) { return json(res, 400, { ok: false, error: '无法读取 CC Switch 本地配置位置' }); }
-  }
-  if (req.method === 'POST' && p === '/api/models/third-party/preview') {
-    return readBody(req).then(async (body) => {
-      if (!body || body.source !== 'cc-switch') return json(res, 400, { ok: false, error: '不支持的第三方来源' });
-      try { return json(res, 200, { ok: true, ...await thirdPartyModels.preview() }); }
-      catch (e) { return json(res, 400, { ok: false, error: e.message }); }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/third-party/import') {
-    return readBody(req).then(async (body) => {
-      try {
-        const result = await thirdPartyModels.import(body);
-        return json(res, 200, { ok: true, confirmationRequired: result.confirmationRequired, duplicateIds: result.duplicateIds, imported: result.imported, replaced: result.replaced, sameIdSkipped: result.sameIdSkipped });
-      } catch (_) { return json(res, 400, { ok: false, error: '第三方模型导入失败 请重新读取列表并确认 原配置备份会保留在本地' }); }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/backup') {
-    return readBody(req).then((body) => {
-      try {
-        const backup = backupOfficialModel(DATA_DIR, body && body.index);
-        return json(res, 200, { ok: true, backup });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/delete-official') {
-    return readBody(req).then((body) => {
-      try {
-        const indexes = Array.isArray(body && body.indexes) ? body.indexes : [];
-        const result = deleteOfficialModels(workbuddyModelsFile(), indexes);
-        return json(res, 200, { ok: true, deleted: result.deleted, official: result.official, backups: listModelBackups(DATA_DIR) });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/test') {
-    return readBody(req).then(async (body) => {
-      try {
-        const index = Number(body && body.index);
-        const model = readOfficialModel(workbuddyModelsFile(), index);
-        const result = await probeModelEndpoint(model);
-        return json(res, 200, { ok: true, result });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/copy') {
-    return readBody(req).then((body) => {
-      try {
-        const backupId = String((body && body.backupId) || '');
-        if (!backupId) return json(res, 400, { ok: false, error: '缺少模型备份标识' });
-        const copied = copyModelBackup(DATA_DIR, backupId);
-        return json(res, 200, { ok: true, copied, backups: listModelBackups(DATA_DIR) });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/edit') {
-    return readBody(req).then((body) => {
-      try {
-        const backupId = String((body && body.backupId) || '');
-        if (!backupId) return json(res, 400, { ok: false, error: '缺少模型备份标识' });
-        const patch = body && body.patch && typeof body.patch === 'object' ? body.patch : {};
-        const edited = editModelBackup(DATA_DIR, backupId, patch);
-        return json(res, 200, { ok: true, edited, backups: listModelBackups(DATA_DIR) });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/delete') {
-    return readBody(req).then((body) => {
-      try {
-        const ids = Array.isArray(body && body.backupIds) ? body.backupIds : [];
-        if (!ids.length) return json(res, 400, { ok: false, error: '未选择模型备份' });
-        const deleted = deleteModelBackups(DATA_DIR, ids);
-        return json(res, 200, { ok: true, requested: ids.length, deleted, backups: listModelBackups(DATA_DIR) });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-  if (req.method === 'POST' && p === '/api/models/enable') {
-    return readBody(req).then((body) => {
-      try {
-        const backupId = String((body && body.backupId) || '');
-        if (!backupId) return json(res, 400, { ok: false, error: '缺少模型备份标识' });
-        const enabled = enableModelBackup(DATA_DIR, backupId);
-        return json(res, 200, { ok: true, enabled, official: listOfficialModels(), backups: listModelBackups(DATA_DIR) });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
   }
   // 自动复制规则：POST /api/sessions/auto-copy { uid, kind: session|workspace, key, enabled }
   if (req.method === 'POST' && p === '/api/sessions/auto-copy') {
