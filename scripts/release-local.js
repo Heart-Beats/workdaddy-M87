@@ -158,8 +158,21 @@ function findGitBash({
     }
   }
 
+  // where.exe 在中文安装目录下输出 GBK，Node 以 UTF-8 解码后路径变成乱码，
+  // 逐级回推必然找不到 bash.exe。PATH 来自环境变量（Windows 内部是 UTF-16），
+  // 中文路径不会失真，因此优先从 PATH 找 git.exe，找不到才退回 where.exe。
+  const pathValue = env.PATH || env.Path || '';
   let gitPaths = [];
-  try { gitPaths = whereGit() || []; } catch (_) { gitPaths = []; }
+  for (const rawDir of String(pathValue).split(path.delimiter)) {
+    const dir = rawDir.trim().replace(/^"|"$/g, '');
+    // 只把 git 安装目录当起点：System32 这类 PATH 目录不该被当成 Git 根。
+    if (!dir || !/git/i.test(dir)) continue;
+    const gitExe = path.join(dir, 'git.exe');
+    if (exists(path.resolve(gitExe))) gitPaths.push(gitExe);
+  }
+  if (!gitPaths.length) {
+    try { gitPaths = whereGit() || []; } catch (_) { gitPaths = []; }
+  }
   for (const gitPath of gitPaths) {
     if (!gitPath || !/git\.exe$/i.test(gitPath)) continue;
     let dir = path.dirname(gitPath);
@@ -174,7 +187,6 @@ function findGitBash({
     }
   }
 
-  const pathValue = env.PATH || env.Path || '';
   for (const rawDir of String(pathValue).split(path.delimiter)) {
     const dir = rawDir.trim().replace(/^"|"$/g, '');
     if (!dir) continue;

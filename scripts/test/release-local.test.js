@@ -77,6 +77,20 @@ test('findGitBash 优先 GIT_BASH_PATH，其次常见安装目录与 git 推导�
   assert.equal(isWslBash('C:\\Program Files\\Git\\bin\\bash.exe'), false);
 });
 
+test('findGitBash 从 PATH 的 git.exe 回推，避免中文路径经 where 输出乱码', () => {
+  // 中文目录下的 git.exe 经 where.exe + UTF-8 解码会变成乱码路径，
+  // 逐级回推找不到同目录下的 bash.exe；PATH 环境值本身不会失真。
+  const gitExe = path.resolve('fake-git-root', 'cmd', 'git.exe');
+  const bashExe = path.resolve('fake-git-root', 'bin', 'bash.exe');
+  const exists = (candidate) => [gitExe, bashExe].includes(path.resolve(candidate));
+  const found = findGitBash({
+    env: { PATH: path.dirname(gitExe) },
+    exists,
+    whereGit: () => [],
+  });
+  assert.equal(found, bashExe);
+});
+
 test('buildWindowsCommand 传版本与 Git Bash 路径', () => {
   const cmd = buildWindowsCommand({
     root: ROOT,

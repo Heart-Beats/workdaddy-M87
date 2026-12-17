@@ -62,6 +62,8 @@ const {
   restoreQuarantinedFiles,
 } = require('./session-quarantine.js');
 const sessionOps = require('./session-ops.js');
+const { createSessionDeleteCleanupQueue } = require('./session-delete-cleanup.js');
+const { snapshotSessionDbBeforeDelete } = require('./session-db-snapshot.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const {
   compareVersions,
@@ -400,6 +402,38 @@ if (DETECTED_WORKBUDDY_ROOT && DETECTED_WORKBUDDY_ROOT !== PROFILE.dataRoot) {
   pendingSessionRootNotice = '[sessions] 会话库位于数据目录的嵌套位置 已切换: ' + PROFILE.sessionDb + ' 原配置: ' + path.join(configuredRoot, 'workbuddy.db');
 }
 const DATA_DIR = defaultDataDir();
+// 删除会话时被占用的消息文件延迟清理队列：数据库行先删掉，残留文件定时重试清理。
+const sessionDeleteCleanup = createSessionDeleteCleanupQueue({
+  dataDir: DATA_DIR,
+  removeFiles: (id) => {
+    let skipped = null;
+    deleteSessionFiles(PROFILE.dataRoot, id, {
+      deferCleanup: false,
+      onSkip: (info) => { skipped = info; },
+    });
+    if (skipped) {
+      const error = new Error('会话文件仍被占用或无法删除: ' + String(skipped.path || id));
+      error.code = skipped.code || 'EBUSY';
+      throw error;
+    }
+  },
+  isAlive: async (id) => {
+    const rows = await sqliteQuery('SELECT id FROM sessions WHERE id = ? LIMIT 1;', [id]);
+    return Array.isArray(rows) && rows.length > 0;
+  },
+  log: (message) => log('[sessions-delete-cleanup] ' + message),
+});
+function queueSessionDeleteCleanup(id, reason) {
+  const value = String(id || '').trim();
+  if (!value) return;
+  try {
+    if (sessionDeleteCleanup.enqueue(value)) {
+      log('[sessions-delete] 已登记延迟清理残留文件 ' + value + (reason ? ' (' + reason + ')' : ''));
+    }
+  } catch (error) {
+    log('[sessions-delete] 登记延迟清理失败 ' + value + ': ' + (error && error.message || error));
+  }
+}
 const storageUsage = createStorageUsageService({
   dataDir: DATA_DIR,
   profile: PROFILE,
@@ -6970,13 +7004,15 @@ function isIgnorableAutomationSyncFailure(job) {
   const failed = job.details.filter(item => item && item.status === 'failed');
   return failed.length > 0 && failed.every(item => ['会话消息文件没有消息 未同步', '会话消息文件为空 未同步'].includes(item.error));
 }
-async function assertSessionSyncIdle(sessionIds = []) {
+// 会话忙碌时先轮询等待空闲，超时才报错；原实现立即抛错会中止整轮切号。
+const SESSION_SYNC_IDLE_WAIT_MS = 60000;
+const SESSION_SYNC_IDLE_POLL_MS = 2000;
+async function sessionSyncBusy(sessionIds = []) {
   if (PROFILE.kind === 'codebuddy') {
-    const sessions=(await codeBuddyNative.sessionItems()).map(item=>JSON.parse(item.value));
-    if(sessions.some(s=>(!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working','Planning'].includes(s.status))) throw new Error('当前账号有会话仍在运行 请等待完成或停止后再同步');
-    return;
+    const sessions = (await codeBuddyNative.sessionItems()).map((item) => JSON.parse(item.value));
+    return sessions.some((s) => (!sessionIds.length || sessionIds.includes(s.conversationId)) && ['Working', 'Planning'].includes(s.status));
   }
-  if (PROFILE.kind !== 'workbuddy') return;
+  if (PROFILE.kind !== 'workbuddy') return false;
   if (!cdp.connected) throw new Error('无法确认会话状态 请连接客户端后重试');
   const ids = Array.isArray(sessionIds) ? sessionIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
   const expression = ids.length
@@ -6988,7 +7024,40 @@ async function assertSessionSyncIdle(sessionIds = []) {
   });
   const busy = result && result.result && result.result.value;
   if (result.exceptionDetails || typeof busy !== 'boolean') throw new Error('无法确认会话状态 请等待面板加载后重试');
-  if (busy) throw new Error('当前账号有会话仍在运行 请等待完成或停止后再同步');
+  return busy;
+}
+// options.isCancelled：调用方任务被停止时尽快中断等待；options.timeoutMs / pollMs 供测试覆盖。
+async function assertSessionSyncIdle(sessionIds = [], options = {}) {
+  const timeoutMs = options && Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) >= 0
+    ? Number(options.timeoutMs)
+    : SESSION_SYNC_IDLE_WAIT_MS;
+  const pollMs = options && Number.isFinite(Number(options.pollMs)) && Number(options.pollMs) > 0
+    ? Number(options.pollMs)
+    : SESSION_SYNC_IDLE_POLL_MS;
+  const isCancelled = options && typeof options.isCancelled === 'function' ? options.isCancelled : null;
+  const startedAt = Date.now();
+  let announced = false;
+  for (;;) {
+    if (isCancelled && isCancelled()) throw new Error('任务已停止');
+    const busy = await sessionSyncBusy(sessionIds);
+    if (!busy) {
+      if (announced) log('[sessions-sync] 会话已空闲，继续同步（等待 ' + Math.round((Date.now() - startedAt) / 1000) + ' 秒）');
+      return;
+    }
+    if (Date.now() - startedAt >= timeoutMs) throw new Error('当前账号有会话仍在运行 请等待完成或停止后再同步');
+    if (!announced) {
+      announced = true;
+      log('[sessions-sync] 会话仍在运行，等待空闲后再继续（最多 ' + Math.round(timeoutMs / 1000) + ' 秒）');
+    }
+    // 分段睡眠：等待期间收到停止信号可尽快中断，不必等满整个轮询间隔。
+    let remaining = Math.min(pollMs, Math.max(0, timeoutMs - (Date.now() - startedAt)));
+    while (remaining > 0) {
+      const step = Math.min(200, remaining);
+      await new Promise((resolve) => setTimeout(resolve, step));
+      if (isCancelled && isCancelled()) throw new Error('任务已停止');
+      remaining -= step;
+    }
+  }
 }
 
 async function assertAccountSwitchIdle() {
@@ -9826,7 +9895,7 @@ async function importSessionArchives(payload, targetUid, staged = false) {
   // 动手前预检：官方更新改了表结构、或上次回滚未完成，一个字节都不写。
   const ready = await sessionDataPreflight({ spaces: true, bytes: 0 });
   if (!ready.ok) {
-    const error = new Error(ready.failed[0].error);
+    const error = new Error(sessionPreflightErrorMessage(ready));
     error.statusCode = 409;
     error.checks = ready.checks;
     throw error;
@@ -10298,6 +10367,8 @@ async function copySessionRecord(src, targetUid, options = {}) {
   const sourceUid = String(options.sourceUid || src.user_id || '').trim();
   targetUid = String(targetUid || '').trim();
   if (!sourceUid || !targetUid || sourceUid === targetUid) return { status: 'skipped', sourceId: src.id, targetId: src.id };
+  // 任务传入取消钩子时，等待运行中会话空闲期间可被用户停止及时中断。
+  const idleWaitOptions = typeof options.isCancelled === 'function' ? { isCancelled: options.isCancelled } : {};
   assertSessionAccountIdentity(sourceUid);
   assertSessionAccountIdentity(targetUid);
   // Provenance, not matching titles/timestamps, identifies an existing copy.
@@ -10457,7 +10528,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
       if (PROFILE.kind !== 'workbuddy') return snapshot;
       const row = id === sourceRow.id ? sourceRow : candidates.find(candidate => candidate.id === id);
       const guard = async () => {
-        await assertSessionSyncIdle([id]);
+        await assertSessionSyncIdle([id], idleWaitOptions);
         if (row && JSON.stringify(await readRow(id, row.user_id)) !== JSON.stringify(row)) {
           throw new Error('会话记录正在变化 请稍后重试');
         }
@@ -10503,7 +10574,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
         }
         const from = sourceChanged ? sourceRow : existing;
         const to = sourceChanged ? existing : sourceRow;
-        await assertSessionSyncIdle([sourceRow.id, existing.id]);
+        await assertSessionSyncIdle([sourceRow.id, existing.id], idleWaitOptions);
         if (JSON.stringify(await readRow(sourceRow.id, sourceUid)) !== JSON.stringify(sourceRow) ||
             JSON.stringify(await readRow(existing.id, targetUid)) !== JSON.stringify(existing)) {
           throw new Error('会话记录正在变化 请稍后重试');
@@ -10561,7 +10632,7 @@ async function copySessionRecord(src, targetUid, options = {}) {
     const update = async (from, to, fromRow, toRow, missingOnly = false) => {
       await yieldAutoCopyToRenderer();
       const verifyRows = async () => {
-        await assertSessionSyncIdle([fromRow && fromRow.id, toRow && toRow.id]);
+        await assertSessionSyncIdle([fromRow && fromRow.id, toRow && toRow.id], idleWaitOptions);
         const freshSource = await readRow(fromRow.id, fromRow.user_id);
         const freshTarget = toRow ? await readRow(toRow.id, toRow.user_id) : null;
         if (JSON.stringify(freshSource) !== JSON.stringify(fromRow) || (toRow && JSON.stringify(freshTarget) !== JSON.stringify(toRow))) {
@@ -13410,7 +13481,7 @@ function removeSessionAppCache(wbHome, id) {
 
 // 真实删除会话的消息文件：projects/<项目>/<id>.jsonl + <id>/、workspace/sessions/<id>/、
 // tasks/<id>/、file-history/<id>/、artifact-index/<id>.json（全部按会话 id 精确删除，不可恢复）
-function deleteSessionFiles(wbHome, id) {
+function deleteSessionFiles(wbHome, id, options = {}) {
   if (codeBuddyFiles) return codeBuddyFiles.remove(id);
   if (!isValidSessionId(id)) throw new Error('无效的会话 ID');
   // 配置的数据根允许是 Windows junction；仅解析这一层，内部 managed parent 仍逐级拒绝链接。
@@ -13428,6 +13499,18 @@ function deleteSessionFiles(wbHome, id) {
       return true;
     } catch (e) {
       if (e && e.code === 'ENOENT') return false;
+      // 客户端备份/索引服务会短暂锁住会话文件；整轮删除不能因此回滚到「永远删不掉」。
+      // 跳过这一项并把会话 id 交给延迟清理队列，其它错误照旧向上抛由调用方回滚。
+      if (e && (e.code === 'EBUSY' || e.code === 'EPERM' || e.code === 'EACCES')) {
+        const info = { id, path: String(target || parent || ''), code: e.code, message: String(e && e.message || e) };
+        log('[sessions-delete] 跳过被占用文件 ' + info.path + ': ' + info.message);
+        if (typeof options.onSkip === 'function') {
+          try { options.onSkip(info); } catch (_) {}
+        } else if (options.deferCleanup !== false) {
+          queueSessionDeleteCleanup(id, 'delete-file');
+        }
+        return false;
+      }
       log('[sessions-delete] 删除文件失败 ' + (target || parent) + ': ' + e.message);
       throw e;
     }
@@ -17047,6 +17130,12 @@ async function clearComposerByCdp() {
   return { cleared: true };
 }
 
+// 发送后确认输入框清空的窗口：慢渲染时 2~3 秒容易误判「未确认发送」。
+// store 主链路（composerStoreTransferExpr）与旧 CDP 回退链路共用同一组值，
+// 避免只改一条路径漏掉 5.13+ 的纯文本发送。
+const COMPOSER_SUBMIT_CONFIRM_ATTEMPTS = 60;
+const COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS = 250;
+
 /**
  * 新版 WorkBuddy（5.13+）输入框由官方 composer store 驱动：只有走 store.dispatch
  * 才会更新 React/Slate 视图并把内容落进当前会话草稿。CDP 直接键入只改到旧式 DOM，
@@ -17162,10 +17251,10 @@ function composerStoreTransferExpr(mode, text, options) {
           return { ok: false, error: String(sendResult.reason || sendResult.error || sendResult.message || '发送未确认') };
         }
         var cleared = false;
-        for (var t = 0; t < 30; t++) {
+        for (var t = 0; t < ${COMPOSER_SUBMIT_CONFIRM_ATTEMPTS}; t++) {
           cleared = isEmpty(store);
           if (cleared) break;
-          await new Promise(function(resolve){ setTimeout(resolve, 100); });
+          await new Promise(function(resolve){ setTimeout(resolve, ${COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS}); });
         }
         if (!cleared) return { ok: false, error: '输入框仍有内容 未确认发送 不会自动重发' };
         return { ok: true, handled: true, sent: true, textLen: expectSubmit.length, mode: 'store' };
@@ -17717,9 +17806,9 @@ async function sendStashToComposer(record) {
     } catch (e) { return { ok: false, error: String(e) }; }
   })()`;
   let submitState = null;
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < COMPOSER_SUBMIT_CONFIRM_ATTEMPTS; attempt++) {
     if (record.guard) await record.guard();
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS));
     try {
       const response = await guardedSend('Runtime.evaluate', { expression: submittedComposerExpr, returnByValue: true });
       submitState = response.result && response.result.value;
@@ -19474,9 +19563,11 @@ async function sessionDataPreflight(options = {}) {
   if (options.lock !== false) checks.push(() => sessionOps.checkNoRecoveryLock(DATA_DIR));
   checks.push(() => sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'sessions', ['id', 'user_id', 'cwd']));
   // 模型切换事件表是后期新增能力：旧库没有这张表时相关迁移/清理都跳过，不算结构不兼容。
+  // 每个检查必须返回 { name, ok: true } 或 checkTableColumns 的结果：preflight 把返回
+  // undefined 的检查当失败项，失败项再取 .error 会抛 TypeError，导致删除/导入全挂。
   checks.push(async () => {
-    if (!(await hasSessionModelSwitchEventsTable())) return;
-    await sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'session_model_switch_events', ['session_id', 'user_id']);
+    if (!(await hasSessionModelSwitchEventsTable())) return { name: '表结构 session_model_switch_events', ok: true };
+    return sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'session_model_switch_events', ['session_id', 'user_id']);
   });
   // CodeDaddy 没有 spaces / space_folders 两张表，属已知差异，按能力裁剪；
   // 其它表结构缺失一律视为客户端版本变化，拒绝执行。
@@ -19486,6 +19577,13 @@ async function sessionDataPreflight(options = {}) {
   if (options.dir) checks.push(() => sessionOps.checkWritableDir(options.dir));
   if (options.bytes) checks.push(() => sessionOps.checkFreeBytes(options.dir || PROFILE.dataRoot, Number(options.bytes) * 1.2));
   return sessionOps.preflight(checks);
+}
+
+// 预检失败文案统一兜底：失败项缺少 error 时也不能让路由抛 TypeError 变 500。
+function sessionPreflightErrorMessage(ready) {
+  const failed = ready && Array.isArray(ready.failed) ? ready.failed : [];
+  const first = failed[0];
+  return String(first && first.error || '会话数据预检失败');
 }
 
 async function hasSessionModelSwitchEventsTable() {
@@ -19633,6 +19731,16 @@ async function deleteSessionCopiesTransactional(rows) {
   // CodeDaddy 的正文与官方存储绑定，deleteSessions 自带 journal/undo，这里只裁范围。
   // 排除必须写到 lineage 全部成员账号，否则断联副本后续会被全量同步复活/回写。
   if (codeBuddyFiles) return deleteSessionCopies(ids, list, { excludeLineageMembers: true });
+  // 删前快照：数据库元数据没有隔离区副本，误删靠这份整库快照兜底；失败不阻塞删除。
+  try {
+    snapshotSessionDbBeforeDelete({
+      dbPath: resolveSessionDbPath(),
+      ids,
+      log: (message) => log('[sessions-delete] ' + message),
+    });
+  } catch (error) {
+    log('[sessions-delete] 删前快照异常，继续删除: ' + (error && error.message || error));
+  }
   const placeholders = sqlPlaceholders(ids);
   const metaFile = path.join(DATA_DIR, 'meta.json');
   let metaBefore = null;
@@ -19661,7 +19769,20 @@ async function deleteSessionCopiesTransactional(rows) {
     op.beginApply();
     let filesRemoved = 0;
     for (const id of ids) {
-      const staged = await op.stageSessionFiles(id, (sessionId, dir) => quarantineSessionFiles(PROFILE.dataRoot, sessionId, dir));
+      let skipped = 0;
+      // 在隔离搬运的每个文件上跳过被占用/已消失项，并让 stageSessionFiles 正常清理
+      // 空目录与 files-out 日志；其它错误照旧抛出触发整单回滚。
+      const staged = await op.stageSessionFiles(id, (sessionId, dir) => {
+        const moved = quarantineSessionFiles(PROFILE.dataRoot, sessionId, dir, {
+          skipLocked: true,
+          onSkip: (info) => {
+            skipped += 1;
+            log('[sessions-delete] 跳过被占用文件 ' + String(info && info.path || sessionId) + ': ' + String(info && info.message || ''));
+          },
+        });
+        if (skipped > 0) queueSessionDeleteCleanup(sessionId, 'quarantine-locked');
+        return moved;
+      });
       filesRemoved += staged.moved;
     }
     const rulesRemoved = recordSessionDeletion(DATA_DIR, list, { preserveMembers: true, excludeLineageMembers: true });
@@ -19710,7 +19831,7 @@ async function deleteSessionCopies(memberIds, matchedRows, options = {}) {
     : { preserveMembers: true };
   let filesRemoved = 0;
   // CodeBuddy 的会话文件与官方存储绑定，删除期间必须确保没有复制/迁移在写。
-  if (codeBuddyFiles) await assertSessionSyncIdle(ids);
+  if (codeBuddyFiles) await assertSessionSyncIdle(ids, typeof options.isCancelled === 'function' ? { isCancelled: options.isCancelled } : {});
   if (codeBuddyFiles) {
     const rulesRemoved = record ? recordSessionDeletion(DATA_DIR, rows, deletionOptions) : 0;
     const removeRecords = () => sqliteRun(
@@ -23724,7 +23845,7 @@ function handleApi(req, res) {
         // 动手前预检：结构不符（官方更新改表）或上次回滚未完成，一律不写。
         const ready = await sessionDataPreflight();
         if (!ready.ok) {
-          return json(res, 409, { ok: false, error: ready.failed[0].error, checks: ready.checks });
+          return json(res, 409, { ok: false, error: sessionPreflightErrorMessage(ready), checks: ready.checks });
         }
         const result = await deleteSessionCopiesTransactional(scope.rows);
         // 断联副本保留并独立：从 lineage 摘除，避免它们继续作为同源成员被
@@ -25580,6 +25701,16 @@ try {
 } catch (error) {
   log('[session-ops] 检查未完成的会话操作失败: ' + ((error && error.message) || error));
 }
+// 上次删除时被占用的消息文件：启动后重试清理残留孤儿文件（数据库行已删）。
+try {
+  Promise.resolve()
+    .then(() => sessionDeleteCleanup.start())
+    .then((result) => {
+      if (result && result.cleaned) log('[sessions-delete-cleanup] 启动期已清理残留会话文件 ' + result.cleaned + ' 个');
+      else if (result && result.remaining) log('[sessions-delete-cleanup] 仍有 ' + result.remaining + ' 个会话的残留文件待清理');
+    })
+    .catch((error) => log('[sessions-delete-cleanup] 启动期清理残留文件失败: ' + ((error && error.message) || error)));
+} catch (_) {}
 // 单实例锁已获取，现在可以安全继续上次未完成的归属迁移。
 try {
   if (fs.existsSync(OWNERSHIP_MIGRATION_FILE)) {

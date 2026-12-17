@@ -460,7 +460,10 @@ function loadComposerTransferExpr() {
     '/**\n * 通过 CDP 把暂存内容发送到 WorkBuddy 输入框：',
     'composerStoreTransferExpr'
   );
-  const box = {};
+  const box = {
+    COMPOSER_SUBMIT_CONFIRM_ATTEMPTS: 60,
+    COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS: 250,
+  };
   vm.createContext(box);
   vm.runInContext(fnSrc + '\nthis.expr = composerStoreTransferExpr;', box);
   return box.expr;
@@ -478,6 +481,8 @@ function loadSendStashToComposer(page, options = {}) {
   const box = {
     cdp: { connected: true, targetUrl: 'sandbox' },
     PROFILE: { id: 'workbuddy-cn' },
+    COMPOSER_SUBMIT_CONFIRM_ATTEMPTS: 60,
+    COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS: 250,
     log: () => {},
     waitAiIdle: async () => { calls.waitIdle += 1; return true; },
     cdpMouseClick: async () => { calls.mouseClick += 1; throw new Error('旧链路鼠标点击不应执行'); },

@@ -330,6 +330,7 @@ const BUILD_RUNTIME_FILES = [
   'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js',
   'session-db.js', 'session-fork.js', 'session-sync.js', 'session-hash-worker.js',
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js', 'session-ops.js',
+  'session-delete-cleanup.js', 'session-db-snapshot.js',
   'third-party-models.js', 'secure-transfer.js', 'session-transfer.js',
   'windows-process-boundary.js', 'windows-installer-launch.js',
   'windows-startup-recovery.js', 'workbuddy-compat.js', 'inject.js', 'daddy-ui.css',
