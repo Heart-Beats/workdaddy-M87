@@ -23544,14 +23544,27 @@ function handleApi(req, res) {
       } catch (e) {
         const message = String(e && e.message || '');
         const status = /账号正在切换|会话同步尚未完成|无法可靠区分会话归属/.test(message) || e && e.code === 'WBS_AMBIGUOUS_SESSION_ACCOUNT' ? 409 : 500;
-        log('[sessions-delete] 删除失败: ' + (typeof redactDiagnosticText === 'function' ? redactDiagnosticText(message, 200) : message.slice(0, 120)));
-        return json(res, status, {
-          ok: false,
-          error: status === 409
-            ? (/账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
-              : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '无法可靠区分会话归属 请稍后重试')
-            : '删除会话失败',
-        });
+        const redact = (value) => (typeof redactDiagnosticText === 'function'
+          ? redactDiagnosticText(String(value == null ? '' : value), 200)
+          : String(value == null ? '' : value).slice(0, 120));
+        const detail = redact(message);
+        const extra = [];
+        if (e && e.rollbackError) extra.push('回滚错误=' + redact(e.rollbackError));
+        if (e && e.cause) extra.push('原因=' + redact(e.cause && e.cause.message || e.cause));
+        log('[sessions-delete] 删除失败: ' + detail + (extra.length ? ' ' + extra.join(' ') : ''));
+        return json(res, status, status === 409
+          ? {
+            ok: false,
+            error: /账号正在切换/.test(message) ? '账号正在切换 请稍后重试'
+              : /会话同步尚未完成/.test(message) ? '会话同步尚未完成 请稍后重试' : '无法可靠区分会话归属 请稍后重试',
+          }
+          : {
+            ok: false,
+            error: '删除会话失败',
+            // 500 的原因不再只埋在 daemon.log：脱敏后随响应返回，前端 toast 优先展示。
+            detail,
+            retryable: true,
+          });
       } finally {
         if (releaseSessionSync) releaseSessionSync();
       }

@@ -31791,6 +31791,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         okBtn.classList.remove('is-loading');
         okBtn.removeAttribute('aria-busy');
       }
+      // 删除失败时优先后端脱敏后的真实原因，取不到再退回通用文案，
+      // 避免用户只能看到「删除会话失败」而无法区分是占用、回滚还是数据异常。
+      function deleteFailureText(error) {
+        var payload = error && error.payload;
+        var detail = payload && typeof payload.detail === 'string' ? payload.detail.trim() : '';
+        if (detail) return detail;
+        return String((error && error.message) || error || '未知错误');
+      }
       function loadDeletePreview() {
         previewToken = null;
         confirmed = false;
@@ -31822,7 +31830,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }).catch(function (error) {
           if (okBtn.onclick !== submit) return;
           body.textContent = tr('无法核对删除范围 请关闭后重试');
-          toast('删除失败: ' + (error.message || error), true, root);
+          toast('删除失败: ' + deleteFailureText(error), true, root);
         });
       }
       // 第二级提示：这一屏只讲后果，并让「永久删除」变成红色危险按钮。
@@ -31864,7 +31872,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (okBtn.onclick === submit) showSessModal(false);
           loadSessions();
         }).catch(function (error) {
-          toast('删除失败: ' + (error.message || error), true, root);
+          toast('删除失败: ' + deleteFailureText(error), true, root);
           if (okBtn.onclick === submit) loadDeletePreview();
         }).finally(function () {
           pending = false;
