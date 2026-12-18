@@ -12472,7 +12472,10 @@ async function enableSharedSessionPool(options = {}) {
   let release = null;
   try {
     if (typeof assertAccountSwitchIdle === 'function') release = await assertAccountSwitchIdle();
-    const rows = await sqliteQuery('SELECT id, user_id, updated_at, deleted_at FROM sessions WHERE deleted_at IS NULL;');
+    // space_id / 标题 / 创建时间 / session_settings 供跨 lineage 的逻辑去重使用：
+    // 同一次执行被各账号各存一份时，只有这些字段能把它们认成同一条会话。
+    const rows = await sqliteQuery('SELECT id, user_id, updated_at, created_at, deleted_at,'
+      + ' space_id, custom_title, title, session_settings FROM sessions WHERE deleted_at IS NULL;');
     const ids = rows.map((row) => String(row.id || '')).filter(isValidSessionId);
     // 备份必须先于任何去重/迁移；备份失败则整个开启流程中止。
     const backup = backupSharedPoolState({

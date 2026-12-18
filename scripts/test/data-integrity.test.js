@@ -14,7 +14,10 @@ const secureTransfer = require('../secure-transfer.js');
 const { copyTreeSync } = require('../atomic-file-write.js');
 const quarantine = require('../session-quarantine.js');
 const {
+  LOGICAL_CLUSTER_WINDOW_MS,
   planSharedPoolDedupe,
+  sessionAutomationIdOf,
+  sessionTitleOf,
   sharedPoolFingerprintTargets,
   sessionSnapshotFingerprint,
   assertBackupDbUsable,
@@ -681,4 +684,139 @@ test('中文项目目录跨目录隔离搬移成功且重试幂等', t => {
   const again = quarantine.quarantineSessionFiles(dataRoot, id, dest);
   assert.ok(again.length >= 1);
   assert.equal(fs.existsSync(path.join(projectDir, id + '.jsonl')), false);
+});
+
+// —— 共享池第二层：跨 lineage 的逻辑同一性 ——
+// 共享池把多个账号的会话并到同一个账号后，同一次执行的三份副本会一起显示。
+// 它们来自三条互不相干的 lineage，第一层永远比不到一起，只能靠
+// 「同空间 + 同标题 + 同定时任务 + 创建时间相距不超过一分钟」把副本认出来。
+function logicalRow(id, options = {}) {
+  return {
+    id,
+    user_id: options.uid || 'user-1',
+    updated_at: options.updatedAt || 100,
+    created_at: options.createdAt || 0,
+    deleted_at: null,
+    space_id: options.spaceId === undefined ? 'space-1' : options.spaceId,
+    title: options.title === undefined ? '希音违规预警定时巡查' : options.title,
+    custom_title: options.customTitle || null,
+    session_settings: options.sessionSettings || null,
+  };
+}
+
+function logicalPlan(rows, fingerprints, extra = {}) {
+  const fingerprintById = new Map(fingerprints);
+  return planSharedPoolDedupe(Object.assign({
+    config: { sessions: {} },
+    rows,
+    messageIds: new Set(rows.map((row) => row.id)),
+    sizeById: new Map(rows.map((row) => [row.id, 10])),
+    messageFingerprintById: fingerprintById,
+    currentUid: 'user-1',
+  }, extra));
+}
+
+test('共享池跨 lineage：同空间同标题同任务且创建时间相近的副本合并成一条', () => {
+  const rows = [
+    logicalRow('copy-a', { createdAt: 1000, updatedAt: 300 }),
+    logicalRow('copy-b', { createdAt: 1000, updatedAt: 200 }),
+    logicalRow('copy-c', { createdAt: 30000, updatedAt: 100 }),
+  ];
+  const plan = logicalPlan(rows, [['copy-a', 'same'], ['copy-b', 'same'], ['copy-c', 'same']]);
+  assert.deepEqual(memberIds(plan.keep), ['copy-a']);
+  assert.deepEqual(memberIds(plan.remove), ['copy-b', 'copy-c']);
+  assert.deepEqual(plan.conflicts, []);
+});
+
+test('共享池跨 lineage：创建时间超过一分钟窗口的两次执行不会合并', () => {
+  const rows = [
+    logicalRow('run-1', { createdAt: 1000 }),
+    logicalRow('run-2', { createdAt: 1000 + LOGICAL_CLUSTER_WINDOW_MS + 1 }),
+  ];
+  const plan = logicalPlan(rows, [['run-1', 'same'], ['run-2', 'same']]);
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.keep, []);
+});
+
+test('共享池跨 lineage：内容指纹不同或缺失时整组保留并记为冲突', () => {
+  const different = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000 }),
+    logicalRow('copy-b', { createdAt: 1000 }),
+  ], [['copy-a', 'fp-1'], ['copy-b', 'fp-2']]);
+  assert.deepEqual(different.remove, []);
+  assert.equal(different.conflicts.length, 1);
+  assert.equal(different.conflicts[0].reason, 'different-message-content');
+
+  const missing = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000 }),
+    logicalRow('copy-b', { createdAt: 1000 }),
+  ], [['copy-a', 'fp-1']]);
+  assert.deepEqual(missing.remove, []);
+  assert.equal(missing.conflicts[0].reason, 'missing-message-fingerprint');
+});
+
+test('共享池跨 lineage：不同空间、不同定时任务或空标题都不合并', () => {
+  const otherSpace = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000, spaceId: 'space-1' }),
+    logicalRow('copy-b', { createdAt: 1000, spaceId: 'space-2' }),
+  ], [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(otherSpace.remove, []);
+
+  const otherAutomation = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000, sessionSettings: { conversationTags: { automationId: 'auto-1' } } }),
+    logicalRow('copy-b', { createdAt: 1000, sessionSettings: { conversationTags: { automationId: 'auto-2' } } }),
+  ], [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(otherAutomation.remove, []);
+
+  const untitled = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000, title: '' }),
+    logicalRow('copy-b', { createdAt: 1000, title: '' }),
+  ], [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(untitled.remove, []);
+});
+
+test('共享池分叉副本只在内容与同源副本不同时豁免合并', () => {
+  const config = {
+    sessions: {
+      lineage1: {
+        members: [
+          { id: 'session-a', uid: 'user-1' },
+          { id: 'session-b', uid: 'user-1', branchCopy: true },
+        ],
+      },
+    },
+  };
+  const rows = [
+    logicalRow('session-a', { createdAt: 1000, updatedAt: 300 }),
+    logicalRow('session-b', { createdAt: 1000, updatedAt: 100 }),
+  ];
+  const sameContent = logicalPlan(rows, [['session-a', 'same'], ['session-b', 'same']], { config });
+  assert.deepEqual(memberIds(sameContent.remove), ['session-b']);
+  assert.deepEqual(sameContent.branches, []);
+
+  const forkContent = logicalPlan(rows, [['session-a', 'same'], ['session-b', 'fork']], { config });
+  assert.deepEqual(forkContent.remove, []);
+  assert.deepEqual(memberIds(forkContent.branches), ['session-b']);
+  assert.deepEqual(memberIds(forkContent.detach), ['session-b']);
+});
+
+test('共享池指纹候选包含跨 lineage 的逻辑副本', () => {
+  const rows = [
+    logicalRow('copy-a', { createdAt: 1000 }),
+    logicalRow('copy-b', { createdAt: 1000 }),
+    logicalRow('single', { createdAt: 1000 + LOGICAL_CLUSTER_WINDOW_MS + 1 }),
+  ];
+  const targets = sharedPoolFingerprintTargets({ sessions: {} }, rows);
+  assert.deepEqual(targets.candidateIds.slice().sort(), ['copy-a', 'copy-b']);
+  assert.deepEqual(targets.membersById.get('copy-a'), []);
+});
+
+test('共享池读取标题与定时任务 id：空标题回退到 title，session_settings 允许缺省', () => {
+  assert.equal(sessionTitleOf({ custom_title: '自定义', title: '原标题' }), '自定义');
+  assert.equal(sessionTitleOf({ custom_title: '', title: '原标题' }), '原标题');
+  assert.equal(sessionTitleOf({}), '');
+  assert.equal(sessionAutomationIdOf({ session_settings: { conversationTags: { automationId: 'auto-1' } } }), 'auto-1');
+  assert.equal(sessionAutomationIdOf({ session_settings: '{"conversationTags":{"automationId":"auto-2"}}' }), 'auto-2');
+  assert.equal(sessionAutomationIdOf({ session_settings: 'not json' }), '');
+  assert.equal(sessionAutomationIdOf({}), '');
 });
