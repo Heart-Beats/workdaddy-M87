@@ -9869,7 +9869,7 @@ async function rollbackImportedSessions(created, createdSpaces) {
       created: (Array.isArray(created) ? created : []).map((item) => ({ id: String(item.id), uid: String(item.uid || '') })),
       createdSpaces: (Array.isArray(createdSpaces) ? createdSpaces : []).map(String),
     });
-    throw new Error('导入失败且回滚未完成 请恢复备份或重试补偿 ' + failures[0].message);
+    throw new Error('导入失败且回滚未完成 请恢复备份或重试补偿 ' + String((failures[0] || {}).message || ''));
   }
 }
 
@@ -19548,10 +19548,12 @@ async function sessionDataPreflight(options = {}) {
   if (options.lock !== false) checks.push(() => sessionOps.checkNoRecoveryLock(DATA_DIR));
   checks.push(() => sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'sessions', ['id', 'user_id', 'cwd']));
   // 模型切换事件表是后期新增能力：旧库没有这张表时相关迁移/清理都跳过，不算结构不兼容。
-  // 每个检查必须返回 { name, ok: true } 或 checkTableColumns 的结果：preflight 把返回
-  // undefined 的检查当失败项，失败项再取 .error 会抛 TypeError，导致删除/导入全挂。
+  // 跳过的分支也必须 return 一个 ok:true 的报告：漏 return 会解析成 undefined，
+  // 被 preflight 当成失败项，删除与导入会被永久拦在预检这一步。
   checks.push(async () => {
-    if (!(await hasSessionModelSwitchEventsTable())) return { name: '表结构 session_model_switch_events', ok: true };
+    if (!(await hasSessionModelSwitchEventsTable())) {
+      return { name: '表结构 session_model_switch_events', ok: true, skipped: '表不存在，本项跳过' };
+    }
     return sessionOps.checkTableColumns((sql) => sqliteQuery(sql), 'session_model_switch_events', ['session_id', 'user_id']);
   });
   // CodeDaddy 没有 spaces / space_folders 两张表，属已知差异，按能力裁剪；
@@ -19792,9 +19794,32 @@ async function deleteSessionCopiesTransactional(rows) {
     }
     return { deleted: ids.length, filesRemoved, rulesRemoved };
   } catch (error) {
-    const result = await op.rollback(handlers);
-    if (!result.ok) {
-      error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+    // 一旦提交成功，op 已经关闭：此时再回滚只会抛「操作已结束」，把真正失败的
+    // 那一步顶掉，日志与面板都只剩这句无关的报错。提交后失败只记录，不再回滚。
+    // 抛出来的不一定是 Error（字符串、undefined 都可能），赋值前先确认类型，
+    // 否则这里会再抛一次 TypeError 把原始原因彻底盖掉。
+    if (typeof op.isCommitted === 'function' && op.isCommitted()) {
+      log('[sessions-delete] 提交后收尾失败 操作=' + String(op.id || '') + ' 原因=' + String(error && error.message || error));
+      if (error && typeof error === 'object') error.committed = true;
+      throw error;
+    }
+    try {
+      const result = await op.rollback(handlers);
+      if (!result.ok) {
+        if (error && typeof error === 'object') error.message = String(error.message || error) + ' 回滚未完成 已锁定写入 请恢复备份或重试补偿';
+      }
+    } catch (rollbackError) {
+      // 回滚自身失败不能静默吞掉：路由日志只打 error.message，挂在属性上等于看不见。
+      // 显式记一条日志，再把摘要追加到 message 末尾——原始错误保持在最前面。
+      const rollbackReason = String(rollbackError && rollbackError.message || rollbackError);
+      log('[sessions-delete] 回滚自身失败 操作=' + String(op.id || '') + ' 原因=' + rollbackReason);
+      if (error && typeof error === 'object') {
+        if (Object.isExtensible(error)) error.rollbackError = rollbackReason;
+        // 追加而不是重写：原始错误必须留在 message 最前面。
+        try {
+          error.message = String(error.message || error) + ' 回滚自身失败 请恢复备份或重试补偿（' + rollbackReason + '）';
+        } catch (_) {}
+      }
     }
     throw error;
   }
