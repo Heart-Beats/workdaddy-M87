@@ -35,6 +35,8 @@ test('小窗 / 消息卡 / 下拉 / 主题面板的核心文案都有英文', ()
   const cases = [
     ['daddy小窗', 'Daddy window'],
     ['钉住小窗', 'Pin window'],
+    ['最小化', 'Minimize'],
+    ['折叠', 'Collapse'],
     ['上下文窗口', 'Context window'],
     ['对话消息', 'Messages'],
     ['倍率', 'Rate'],

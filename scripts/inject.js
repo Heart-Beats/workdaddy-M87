@@ -5007,7 +5007,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 英文界面下就整块保持中文。短词（显示/隐藏/点击）只做精确节点匹配，
     // 更长的句子靠「最长优先」先命中自己的整句 key。
     'daddy小窗': 'Daddy window', 'daddy小窗明细': 'Daddy window details',
-    '钉住小窗': 'Pin window', '取消钉住': 'Unpin', '退出设置': 'Exit edit mode',
+    '钉住小窗': 'Pin window', '取消钉住': 'Unpin', '退出设置': 'Exit edit mode', '最小化': 'Minimize', '折叠': 'Collapse',
     '显示内容已全部隐藏': 'All visible modules are hidden',
     '到侧边栏主题页的 daddy小窗 卡片 点一下要显示的项就能加回来': 'Open the Daddy window card in the side panel theme page and turn a module back on',
     '选择模型': 'Select model', '当前会话没有可选模型列表': 'No model list in this conversation',
@@ -7792,6 +7792,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       return rows;
     }
+    // 新建任务还没有任何对话与用量：上下文模块只留标题与液罐，
+    // 大数字读数与下方统计默认收起；开始任务（live）或已有历史用量后再显示。
+    function usageTaskStarted(state, metrics) {
+      if (state) {
+        if (state.live || state.liveSession || state.liveTurn) return true;
+        if (Array.isArray(state.records) && state.records.length) return true;
+        if (Array.isArray(state.turns) && state.turns.length) return true;
+        if (Array.isArray(state.models) && state.models.length) return true;
+        if (usageNumber(state.calls) > 0 || usageNumber(state.tokens) > 0) return true;
+      }
+      return !!(metrics && usageNumber(metrics.usedTokens) > 0);
+    }
     // 浮层顶部：上下文大数字 + 已用 / 上限，类目配色只用在分段条与图例上。
     function renderUsageContextHero(state, metrics) {
       var popover = conversationUsage.popover;
@@ -7805,6 +7817,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var heroVisible = wbsUsagePlacement('context') !== 'off';
       hero.hidden = !heroVisible;
       hero.className = 'wbs-session-usage-hero ' + metrics.contextLevel + (metrics.contextPct === null ? ' is-unknown' : '') + (metrics.contextPct !== null && metrics.contextPct >= 100 ? ' is-full' : '');
+      // 新任务还没有开始：读数与下方统计先不显示，发出第一条消息或有用量后再显示。
+      hero.classList.toggle('is-task-idle', !usageTaskStarted(state, metrics));
       var pct = hero.querySelector('.wbs-session-usage-hero-pct');
       if (pct) {
         pct.textContent = metrics.contextPct === null
@@ -8426,6 +8440,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!popover || popover.hidden) return;
       var metrics = conversationUsage.metrics;
       if (!metrics) return;
+      // 新任务还没开始，没有任何统计可看：悬浮不弹空网格。
+      var heroNode = popover.querySelector ? popover.querySelector('.wbs-session-usage-hero') : null;
+      if (heroNode && heroNode.classList && heroNode.classList.contains('is-task-idle')) return;
       var node = usageGridNode();
       node.hidden = false;
       renderUsageContextGrid(metrics);
@@ -9480,6 +9497,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       pin: '<path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>',
       copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
       check: '<path d="M20 6 9 17l-5-5"/>',
+      'minimize-2': '<polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" x2="21" y1="10" y2="3"/><line x1="3" x2="10" y1="21" y2="14"/>',
+      'maximize-2': '<polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" x2="14" y1="3" y2="10"/><line x1="3" x2="10" y1="21" y2="14"/>',
       x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
       sparkles: '<path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z"/><path d="M20 2v4"/><path d="M22 4h-4"/><circle cx="4" cy="20" r="2"/>',
       plus: '<path d="M5 12h14"/><path d="M12 5v14"/>',
@@ -9634,12 +9653,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var USAGE_POPOVER_DEFAULT_WIDTH = 300;
     var USAGE_POPOVER_WIDTH_KEY = 'wbs-usage-pop-width';
     function usagePopoverWidth() {
+      var max = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 24));
+      var min = Math.min(USAGE_POPOVER_MIN_WIDTH, max);
       // 调宽进行中优先用实时宽度，避免轮询把宽度读回旧值造成抽搐。
       if (conversationUsage.liveWidth) return conversationUsage.liveWidth;
       var saved = 0;
       try { saved = usageNumber(localStorage.getItem(USAGE_POPOVER_WIDTH_KEY)); } catch (_) { saved = 0; }
-      var max = Math.max(USAGE_POPOVER_MIN_WIDTH, Math.min(USAGE_POPOVER_MAX_WIDTH, window.innerWidth - 24));
-      var min = Math.min(USAGE_POPOVER_MIN_WIDTH, max);
       if (!saved) return Math.min(USAGE_POPOVER_DEFAULT_WIDTH, max);
       return Math.max(min, Math.min(saved, max));
     }
@@ -10159,6 +10178,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         // 开始调宽就说明用户要留住这块窗口：顺手钉住，松手后不会因为
         // 未钉住被悬浮收起逻辑关掉，调宽结果也就能马上看到。
         if (!conversationUsage.pinned) pinUsageDetail();
+        // 收起/展开只藏内容，不改宽度与位置。
         if (conversationUsage.resizeCleanup) {
           var stale = conversationUsage.resizeCleanup;
           conversationUsage.resizeCleanup = null;
@@ -11297,6 +11317,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (conversationUsage.launcherUnit) conversationUsage.launcherUnit.setAttribute('aria-expanded', 'true');
         // 持久化的钉住状态在每次打开时恢复。
         applyUsagePinState(conversationUsage.pinned);
+        applyUsageCollapsedState();
         // 打开就现读，不等下一拍心跳：进新会话后官方读数可能刚挂上，
         // 两秒缓存里还是上一会话的旧快照（甚至空态），先画一遍就会停在那里，
         // 非要点一下模型才更新。这里统一作废缓存、重取消息、整窗重画一次。
@@ -11313,6 +11334,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       conversationUsage.closingDetail = true;
       // 收起时一并退出设置模式，下次打开是普通视图。
       if (conversationUsage.setConfigMode) conversationUsage.setConfigMode(false);
+      // 收起后重置折叠：再次打开回到默认展开态。
+      conversationUsage.collapsed = false;
+      applyUsageCollapsedState();
       // 小窗收起时，挂在 body 上的模型菜单与样式面板一并消失。
       closeUsageModelMenu();
       hideUsageQuotaTip();
@@ -11370,6 +11394,36 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         conversationUsage.launcherUnit.classList.toggle('is-pinned', !!pinned);
         conversationUsage.launcherUnit.setAttribute('aria-expanded', pinned ? 'true' : (conversationUsage.popover && !conversationUsage.popover.hidden ? 'true' : 'false'));
       }
+    }
+    // 折叠按钮状态：展开时显示「折叠」，收起后只留标题栏一排，按钮显示「展开」。
+    function applyUsageCollapsedState() {
+      var popover = conversationUsage.popover;
+      if (!popover) return;
+      var collapsed = !!conversationUsage.collapsed;
+      if (popover.classList && popover.classList.toggle) popover.classList.toggle('is-collapsed', collapsed);
+      var button = popover.querySelector ? popover.querySelector('.wbs-session-usage-minimize') : null;
+      if (!button) return;
+      var label = collapsed ? '展开' : '折叠';
+      button.title = label;
+      button.setAttribute('aria-label', label);
+      button.setAttribute('aria-pressed', collapsed ? 'true' : 'false');
+      button.innerHTML = usageIcon(collapsed ? 'maximize-2' : 'minimize-2');
+    }
+    // 上下折叠：隐藏标题栏以外的全部模块，只留一排「daddy小窗 + 四个按钮」；
+    // 再次点击恢复展开。宽度、位置与高度上限都不动，折叠态也不落盘。
+    function setUsageCollapsed(collapsed) {
+      var popover = conversationUsage.popover;
+      if (!popover) return false;
+      collapsed = !!collapsed;
+      conversationUsage.collapsed = collapsed;
+      popover.classList.add('no-pop-anim');
+      applyUsageCollapsedState();
+      hideUsageContextGrid();
+      keepUsagePopoverInView();
+      return collapsed;
+    }
+    function toggleUsageCollapsed() {
+      return setUsageCollapsed(!conversationUsage.collapsed);
     }
     function pinUsageDetail() {
       var launcher = conversationUsage.launcher;
@@ -13930,7 +13984,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var bar = usageBoilBar();
       if (!bar) return;
       var value = Math.max(0, Math.min(1, usageNumber(level)));
-      var tankH = conversationUsage.tankH || bar.clientHeight || 116;
+      var tankH = conversationUsage.tankH || bar.clientHeight || 92;
       var waterline = tankH * value;
       var bubbleNodes = conversationUsage.tankBubbleNodes || [];
       var bubbleMeta = conversationUsage.tankBubbleMeta || [];
@@ -13978,7 +14032,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         state.boilText = boilText;
         hero.style.setProperty('--wbs-boil', boilText);
       }
-      var barH = state.tankH || 116;
+      var barH = state.tankH || 92;
       if (state.barH !== barH) {
         state.barH = barH;
         bar.style.setProperty('--wbs-bar-h', barH + 'px');
@@ -14164,11 +14218,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         popover.setAttribute('aria-label', 'daddy小窗明细');
         popover.hidden = true;
         var detailTitleRow = el('div', 'wbs-session-usage-detail-title-row');
-        // 标题栏只留「daddy小窗 + 状态点」与右侧三个操作：
+        // 标题栏只留「daddy小窗 + 状态点」与右侧四个操作（最小化 / 设置 / 图钉 / 复制）：
         // 左边那排圆点矩阵、标题后面那枚空主题名胶囊都是纯装饰，已去掉。
         var detailTitle = el('div', 'wbs-session-usage-detail-title', 'daddy小窗');
         detailTitleRow.appendChild(detailTitle);
         var titleActions = el('div', 'wbs-session-usage-title-actions');
+        // 折叠：默认展开，点一下收起成只有标题栏的一排，再点一下恢复展开。
+        var minimizeButton = el('button', 'wbs-session-usage-minimize');
+        minimizeButton.type = 'button';
+        minimizeButton.title = '折叠';
+        minimizeButton.setAttribute('aria-label', '折叠');
+        minimizeButton.setAttribute('aria-pressed', 'false');
+        minimizeButton.innerHTML = usageIcon('minimize-2');
+        titleActions.appendChild(minimizeButton);
         // 设置模式入口：图钉左边的齿轮，点开后可拖动排序、点击置灰、选胶囊样式。
         var configButton = el('button', 'wbs-session-usage-config');
         configButton.type = 'button';
@@ -14474,6 +14536,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         wireUsageConfigMode(popover, configButton, configBar, sliderConfig, controls);
         applyUsagePinState(conversationUsage.pinned);
+        applyUsageCollapsedState();
 
         conversationUsage.popover = popover;
         mountPersistentOverlay(popover);
@@ -14511,6 +14574,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           event.preventDefault();
           event.stopPropagation();
           copyConversation(copyButton);
+        });
+        listen(minimizeButton, 'click', function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+          toggleUsageCollapsed();
         });
         applyUsageSliderStyle();
         var ctxCommitTimer = null;
@@ -41573,7 +41641,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html[data-wbs-theme-id="dark"] .wbs-root,html[data-wbs-theme-id="dark"] .wbs-status-popover,html[data-wbs-theme-id="dark"] .wbs-credit-summary-popover,html[data-wbs-theme-id="dark"] #wbs-token-stats-modal,html[data-wbs-theme-id="cyber-purple"] .wbs-root,html[data-wbs-theme-id="cyber-purple"] .wbs-status-popover,html[data-wbs-theme-id="cyber-purple"] .wbs-credit-summary-popover,html[data-wbs-theme-id="cyber-purple"] #wbs-token-stats-modal,html[data-wbs-theme-id="nebula"] .wbs-root,html[data-wbs-theme-id="nebula"] .wbs-status-popover,html[data-wbs-theme-id="nebula"] .wbs-credit-summary-popover,html[data-wbs-theme-id="nebula"] #wbs-token-stats-modal,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-root,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-status-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-credit-summary-popover,:is(html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) #wbs-token-stats-modal{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-primary-ink:#7f77dd;--wbs-primary-soft:rgba(127,119,221,.12);--wbs-primary-soft-hover:rgba(127,119,221,.18);--wbs-series-2:#62a8ff;--wbs-series-3:#f0a347;--wbs-series-4:#d959e8;--wbs-series-5:#3ff3e3;--wbs-series-6:#e64c4c;--wbs-series-7:#9a63f7;--wbs-series-8:#b6de5a;--wbs-series-9:#38d4fa;--wbs-series-10:#c9805c;--wbs-series-11:#f071a8;--wbs-series-12:#9f9a93}',
     // 浮层与汇总卡不在 .wbs-root 里，必须自己带上配色变量，否则图例圆点与堆叠段会透明。
     // 视觉令牌集中在这里，宿主主题只覆盖颜色，不重复覆盖布局与动效。
-    '.wbs-session-usage-popover{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-series-1:#4c1d95;--wbs-series-2:#5b21b6;--wbs-series-3:#6d28d9;--wbs-series-4:#7c3aed;--wbs-series-5:#8b5cf6;--wbs-cat-1:#8b8277;--wbs-cat-2:#788c5d;--wbs-cat-3:#d97757;--wbs-cat-4:#5d8fc4;--wbs-cat-5:#a37a9c;--wbs-usage-surface:var(--wb-bg-popover,#fff);--wbs-usage-surface-raised:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 4%,transparent);--wbs-usage-border:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent);--wbs-usage-border-subtle:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 7%,transparent);--wbs-usage-text:#1f2329;--wbs-usage-text-secondary:rgba(31,35,41,.62);--wbs-usage-text-tertiary:var(--wb-icon-tertiary,#969aa3);--wbs-usage-success:#4fae76;--wbs-usage-warning:#d4a843;--wbs-usage-danger:#d96b62;--wbs-usage-success-ink:#2f8a5b;--wbs-usage-warning-ink:#967015;--wbs-usage-danger-ink:#b85048;--wbs-usage-track:color-mix(in srgb,var(--wbs-usage-text,#1f2329) 10%,transparent);--wbs-usage-radius-summary:12px;--wbs-usage-radius-panel:16px;--wbs-usage-radius-inner:10px;--wbs-usage-shadow-summary:0 4px 18px rgba(20,24,32,.10);--wbs-usage-shadow-panel:0 1px 3px rgba(0,0,0,.05),0 14px 36px -14px rgba(0,0,0,.38);--wbs-usage-duration-fast:120ms;--wbs-usage-duration-base:180ms;--wbs-usage-duration-exit:140ms;--wbs-usage-duration-progress:220ms;--wbs-usage-ease:cubic-bezier(.2,.8,.2,1);--wbs-usage-progress-height:4px;--wbs-usage-hero-progress-height:5px;--wbs-slider-size:24px;--wbs-usage-tank-w:64px;--wbs-usage-tank-h:116px;--wbs-usage-ease-roll:cubic-bezier(.2,1.35,.35,1);--wbs-usage-glint:#fff;--wbs-usage-spec:#eaf1ff;--wbs-usage-spec-soft:color-mix(in srgb,var(--wbs-usage-spec) 22%,transparent);--wbs-usage-spec-rim:color-mix(in srgb,var(--wbs-usage-spec) 38%,transparent);--wbs-usage-shade:#01060f;--wbs-usage-shade-edge:color-mix(in srgb,var(--wbs-usage-shade) 42%,transparent);--wbs-usage-stroke:color-mix(in srgb,var(--wb-color-text-primary) 28%,transparent);--wbs-usage-hairline:color-mix(in srgb,var(--wb-color-text-primary) 7%,transparent);--wbs-boil:0;--wbs-sway-scale:1}',
+    '.wbs-session-usage-popover{--wbs-primary:#22c55e;--wbs-primary-rgb:34,197,94;--wbs-series-1:#4c1d95;--wbs-series-2:#5b21b6;--wbs-series-3:#6d28d9;--wbs-series-4:#7c3aed;--wbs-series-5:#8b5cf6;--wbs-cat-1:#8b8277;--wbs-cat-2:#788c5d;--wbs-cat-3:#d97757;--wbs-cat-4:#5d8fc4;--wbs-cat-5:#a37a9c;--wbs-usage-surface:var(--wb-bg-popover,#fff);--wbs-usage-surface-raised:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 4%,transparent);--wbs-usage-border:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent);--wbs-usage-border-subtle:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 7%,transparent);--wbs-usage-text:#1f2329;--wbs-usage-text-secondary:rgba(31,35,41,.62);--wbs-usage-text-tertiary:var(--wb-icon-tertiary,#969aa3);--wbs-usage-success:#4fae76;--wbs-usage-warning:#d4a843;--wbs-usage-danger:#d96b62;--wbs-usage-success-ink:#2f8a5b;--wbs-usage-warning-ink:#967015;--wbs-usage-danger-ink:#b85048;--wbs-usage-track:color-mix(in srgb,var(--wbs-usage-text,#1f2329) 10%,transparent);--wbs-usage-radius-summary:12px;--wbs-usage-radius-panel:16px;--wbs-usage-radius-inner:10px;--wbs-usage-shadow-summary:0 4px 18px rgba(20,24,32,.10);--wbs-usage-shadow-panel:0 1px 3px rgba(0,0,0,.05),0 14px 36px -14px rgba(0,0,0,.38);--wbs-usage-duration-fast:120ms;--wbs-usage-duration-base:180ms;--wbs-usage-duration-exit:140ms;--wbs-usage-duration-progress:220ms;--wbs-usage-ease:cubic-bezier(.2,.8,.2,1);--wbs-usage-progress-height:4px;--wbs-usage-hero-progress-height:5px;--wbs-slider-size:24px;--wbs-usage-tank-w:50px;--wbs-usage-tank-h:92px;--wbs-usage-ease-roll:cubic-bezier(.2,1.35,.35,1);--wbs-usage-glint:#fff;--wbs-usage-spec:#eaf1ff;--wbs-usage-spec-soft:color-mix(in srgb,var(--wbs-usage-spec) 22%,transparent);--wbs-usage-spec-rim:color-mix(in srgb,var(--wbs-usage-spec) 38%,transparent);--wbs-usage-shade:#01060f;--wbs-usage-shade-edge:color-mix(in srgb,var(--wbs-usage-shade) 42%,transparent);--wbs-usage-stroke:color-mix(in srgb,var(--wb-color-text-primary) 28%,transparent);--wbs-usage-hairline:color-mix(in srgb,var(--wb-color-text-primary) 7%,transparent);--wbs-boil:0;--wbs-sway-scale:1}',
     ':is(html[data-wbs-theme-id="dark"],html[data-wbs-theme-id="cyber-purple"],html[data-wbs-theme-id="nebula"],html[data-theme="dark"],html.cb-dark,body[data-vscode-theme-name*="dark" i]) .wbs-session-usage-popover{--wbs-primary:#7f77dd;--wbs-primary-rgb:127,119,221;--wbs-series-1:#c4b5fd;--wbs-series-2:#a78bfa;--wbs-series-3:#8b5cf6;--wbs-series-4:#7c3aed;--wbs-series-5:#6d28d9;--wbs-cat-1:#b0aea5;--wbs-cat-2:#9db58a;--wbs-cat-3:#e99777;--wbs-cat-4:#7fa8d4;--wbs-cat-5:#c59bbd;--wbs-usage-surface:#202126;--wbs-usage-surface-raised:rgba(255,255,255,.065);--wbs-usage-border:rgba(255,255,255,.14);--wbs-usage-border-subtle:rgba(255,255,255,.09);--wbs-usage-text:#f2f3f5;--wbs-usage-text-secondary:rgba(235,236,240,.66);--wbs-usage-text-tertiary:#a8adb7;--wbs-usage-success-ink:#4fae76;--wbs-usage-warning-ink:#d4a843;--wbs-usage-danger-ink:#d96b62;--wbs-usage-track:#37383c;--wbs-usage-shadow-summary:0 4px 18px rgba(0,0,0,.32);--wbs-usage-shadow-panel:0 2px 4px rgba(0,0,0,.2),0 18px 40px -12px rgba(0,0,0,.5);--wbs-usage-spec:#fff;--wbs-usage-spec-soft:color-mix(in srgb,var(--wbs-usage-spec) 30%,transparent);--wbs-usage-spec-rim:color-mix(in srgb,var(--wbs-usage-spec) 52%,transparent);--wbs-usage-shade:#0b1220;--wbs-usage-shade-edge:color-mix(in srgb,var(--wbs-usage-shade) 26%,transparent);--wbs-usage-stroke:color-mix(in srgb,var(--wb-color-text-primary) 32%,transparent);--wbs-usage-hairline:color-mix(in srgb,var(--wb-color-text-primary) 9%,transparent)}',
     // 机器人入口：贴在输入工具条「上下文」左侧，28px 圆形命中区，生成中右上角脉冲。
     '.wbs-usage-launcher{position:relative;-webkit-app-region:no-drag;app-region:no-drag;z-index:1;display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;flex:0 0 30px;margin:0 2px;padding:0;border:0;border-radius:9px;background:transparent;color:var(--wb-icon-secondary,#6b7280);vertical-align:middle;visibility:visible;opacity:1;cursor:pointer;isolation:isolate;transition:background var(--wbs-usage-duration-fast) var(--wbs-usage-ease),color var(--wbs-usage-duration-fast) var(--wbs-usage-ease),transform var(--wbs-usage-duration-fast) var(--wbs-usage-ease)}',
@@ -41647,6 +41715,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-chip.is-unreported{color:var(--wbs-usage-text-tertiary);font-weight:400}',
     '.wbs-session-usage-hero{--wbs-boil:0;--wbs-sway-scale:1;--wbs-usage-liquid:var(--wbs-usage-liquid-normal);display:flex;align-items:stretch;column-gap:12px;margin-top:10px;padding:8px 10px;box-sizing:border-box}',
     '.wbs-session-usage-hero[hidden]{display:none}',
+    // 新任务：只留「上下文占用」标题与液罐，大数字读数和下方统计收起，开始任务后再显示。
+    '.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-head,.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-breakdown{display:none}',
+    '.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-side{justify-content:center}',
     '.wbs-session-usage-hero-side{display:flex;flex:1 1 auto;flex-direction:column;justify-content:flex-start;gap:2px;min-width:0}',
     '.wbs-session-usage-hero-label{align-self:flex-start;color:var(--wbs-usage-text-secondary);font-size:11px;font-weight:600;line-height:1.3}',
     '.wbs-session-usage-hero-head{display:flex;align-items:baseline;justify-content:flex-start;gap:8px;min-width:0;transform-origin:left center;transition:transform .16s cubic-bezier(.2,.8,.2,1)}',
@@ -41922,7 +41993,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-models-line{display:flex;justify-content:space-between;align-items:center;margin-top:8px;padding-top:8px;border-top:1px solid var(--wbs-usage-border-subtle);font-size:12px;color:var(--wbs-usage-text-secondary)}',
     '.wbs-session-usage-models-line[hidden]{display:none}',
     '.wbs-session-usage-detail-row{min-height:32px;font-size:12px}',
-    '.wbs-session-usage-popover .wbs-session-usage-copy{cursor:pointer}',
+    '.wbs-session-usage-popover :is(.wbs-session-usage-minimize,.wbs-session-usage-copy){cursor:pointer}',
     '.wbs-session-usage-think{display:flex;flex-direction:column;gap:8px;margin-top:11px;padding-top:11px;border-top:1px solid var(--wbs-usage-border-subtle)}',
     '.wbs-session-usage-think[hidden]{display:none}',
     // 思考强度单档锁定时仍与上下文窗口滑条一样亮：只禁用交互，不靠透明度变暗。
@@ -42378,8 +42449,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 紧凑密度：缩减留白与字号，但保留明确的信息层级和可点击区域。
     '.wbs-session-usage-detail-title-row{padding-bottom:8px;border-bottom:1px solid var(--wbs-usage-border-subtle)}',
     '.wbs-session-usage-detail-title{font-size:13px;font-weight:650;letter-spacing:-.1px}',
-    '.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy{flex-basis:26px;width:26px;height:26px;border-radius:7px}',
-    '.wbs-session-usage-config svg,.wbs-session-usage-pin svg,.wbs-session-usage-copy svg{width:13px;height:13px}',
+    '.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy{flex-basis:26px;width:26px;height:26px;border-radius:7px}',
+    '.wbs-session-usage-minimize svg,.wbs-session-usage-config svg,.wbs-session-usage-pin svg,.wbs-session-usage-copy svg{width:13px;height:13px}',
     '.wbs-usage-config-bar{flex-wrap:wrap;gap:3px 7px;margin-bottom:8px;padding:6px 8px;border-radius:8px;font-size:11px}',
     '.wbs-session-usage-hero{margin-top:8px}',
     '.wbs-session-usage-hero-label{font-size:11px;line-height:1.3}',
@@ -43886,8 +43957,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '@container wbs-usage (max-width:268px){' +
       '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:4px}' +
       '.wbs-session-usage-popover .wbs-session-usage-detail-title{font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
-      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:22px;width:22px;height:22px}' +
-      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:12px;height:12px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:22px;width:22px;height:22px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:12px;height:12px}' +
       '.wbs-session-usage-popover .wbs-session-usage-hero{padding:8px}' +
       '.wbs-session-usage-popover .wbs-session-usage-hero-head{gap:2px 6px}' +
       '.wbs-session-usage-popover[data-usage-slider-style] .wbs-session-usage-hero-pct-roll{font-size:22px}' +
@@ -43902,8 +43973,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '@container wbs-usage (max-width:196px){' +
       '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:2px}' +
       '.wbs-session-usage-popover .wbs-session-usage-detail-title{font-size:10px;letter-spacing:0}' +
-      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:20px;width:20px;height:20px}' +
-      '.wbs-session-usage-popover :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:11px;height:11px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:20px;width:20px;height:20px}' +
+      '.wbs-session-usage-popover :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:11px;height:11px}' +
       '.wbs-session-usage-popover[data-usage-slider-style] .wbs-session-usage-hero-pct-roll{font-size:18px}' +
       // 极窄窗里明细只留分类与百分比，token 数让位给名称。
       '.wbs-session-usage-popover .wbs-session-usage-grid-row{grid-template-columns:8px minmax(0,1fr) 30px}' +
@@ -43916,22 +43987,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-session-usage-quota-reset{display:none}' +
       '.wbs-session-usage-popover .wbs-session-usage-quota .wbs-model-quota-hint{font-size:12px;line-height:1.5}' +
     '}',
-    // 最窄一档（140px 附近）：标题会被三个按钮挤成省略号，先把复制按钮让出去，
-    // 标题保住全文；复制仍可从更宽的小窗或消息卡里用。
-    '@container wbs-usage (max-width:152px){' +
-      '.wbs-session-usage-popover .wbs-session-usage-copy{display:none}' +
-      '.wbs-session-usage-popover .wbs-session-usage-detail-title-row{gap:6px}' +
-    '}',
+    // 上下折叠：只留标题栏一排（daddy小窗 + 四个按钮），其余模块整体藏掉；
+    // 宽度与位置保持原样，再点展开恢复原高度。
+    '.wbs-session-usage-popover.is-collapsed{padding-top:8px;padding-bottom:8px}',
+    '.wbs-session-usage-popover.is-collapsed > :not(.wbs-session-usage-detail-title-row){display:none!important}',
+    '.wbs-session-usage-popover.is-collapsed .wbs-session-usage-detail-title-row{padding-bottom:0;border-bottom:0}',
     // ===== 宽度分档：与原型 is-narrow / is-wide 对齐 =====
     // 容器查询负责更细的档位，这里补原型按宽度切换的两档完整规则：
     // 窄窗竖排读数、图例三列并隐藏 token 数；宽窗放大读数与图例列宽。
-    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title-row{gap:6px}',
-    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title{gap:5px;font-size:11px}',
+    // 标题始终可见：窄窗里标题吃掉装饰圆点、收字号，四个按钮同步缩到 19px，
+    // 140px 最窄档再加收一档到 18px，保证「daddy小窗 + 四个按钮」在最小宽度也放得下。
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title-row{gap:2px}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title{gap:0;font-size:11px;letter-spacing:0}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title::before{display:none}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-title-actions{gap:0}',
-    '.wbs-session-usage-popover.is-narrow :is(.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:24px;width:24px;height:24px}',
-    '.wbs-session-usage-popover.is-narrow{padding-left:10px;padding-right:10px}',
-    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero{--wbs-usage-tank-w:44px;column-gap:8px;padding:6px 4px}',
-    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero-bar{min-height:96px}',
+    '.wbs-session-usage-popover.is-narrow :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:19px;width:19px;height:19px}',
+    '.wbs-session-usage-popover.is-narrow :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:11px;height:11px}',
+    '.wbs-session-usage-popover.is-narrow{padding-left:6px;padding-right:6px}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero{--wbs-usage-tank-w:36px;column-gap:8px;padding:6px 4px}',
+    '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero-bar{min-height:80px}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero-label{align-self:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:1.3}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero-head{flex-direction:column;align-items:flex-start;gap:1px;min-width:0}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-hero-pct-roll{font-size:18px;letter-spacing:.03em;min-width:0}',
@@ -43943,6 +44017,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-slider-value-roll{font-size:11px}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-model-quota-foot{display:none}',
     '.wbs-session-usage-popover.is-narrow .wbs-session-usage-quota .wbs-session-usage-quota-reset{display:none}',
+    // 最窄一档（140px 附近）：标题文字、四个操作按钮与复制按钮同排全显；
+    // 标题与按钮收字号，去掉装饰圆点，不靠隐藏标题让位。
+    // 必须排在 is-narrow 之后：选择器同为三阶，靠顺序压过窄窗规则。
+    '@container wbs-usage (max-width:152px){' +
+      '.wbs-session-usage-popover.is-narrow{padding-left:6px;padding-right:6px}' +
+      '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title-row{gap:2px}' +
+      '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title{font-size:10px;gap:0;letter-spacing:0}' +
+      '.wbs-session-usage-popover.is-narrow .wbs-session-usage-detail-title::before{display:none}' +
+      '.wbs-session-usage-popover.is-narrow .wbs-session-usage-title-actions{gap:0}' +
+      '.wbs-session-usage-popover.is-narrow :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy){flex-basis:18px;width:18px;height:18px}' +
+      '.wbs-session-usage-popover.is-narrow :is(.wbs-session-usage-minimize,.wbs-session-usage-config,.wbs-session-usage-pin,.wbs-session-usage-copy) svg{width:11px;height:11px}' +
+      '.wbs-session-usage-popover.is-narrow .wbs-session-usage-copy{display:inline-flex}' +
+    '}',
     '.wbs-session-usage-popover.is-wide .wbs-session-usage-hero{column-gap:14px;row-gap:8px}',
     '.wbs-session-usage-popover.is-wide .wbs-session-usage-hero-pct-roll{font-size:22px}',
     '.wbs-session-usage-popover.is-wide .wbs-session-usage-slider{gap:8px}',

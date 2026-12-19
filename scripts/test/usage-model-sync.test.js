@@ -340,13 +340,14 @@ test('机器人入口的默认色跟随主题而非固定紫', () => {
   assert.doesNotMatch(daddyUiCss, /\.wbs-usage-launcher\.wbs-usage-launcher \{[^}]*#6b7280/, '入口不再写死中性灰');
 });
 
-test('标题栏三个图标同尺寸对齐，图钉不靠旋转', () => {
+test('标题栏四个图标同尺寸对齐，图钉不靠旋转', () => {
   const block = daddyUiCss.slice(
-    daddyUiCss.indexOf('设置 / 图钉 / 复制共用一个 26px 方形图标盒'),
+    daddyUiCss.indexOf('最小化 / 设置 / 图钉 / 复制共用一个 26px 方形图标盒'),
     daddyUiCss.indexOf('/* Robot entry'),
   );
-  assert.ok(block.includes('flex: 0 0 26px'), '三个按钮同宽');
-  assert.ok(block.includes('height: 26px'), '三个按钮同高');
+  assert.ok(block.includes('flex: 0 0 26px'), '四个按钮同宽');
+  assert.ok(block.includes('height: 26px'), '四个按钮同高');
+  assert.ok(block.includes('wbs-session-usage-minimize'), '最小化按钮与其余三个共用同一套图标盒');
   assert.ok(block.includes('align-items: center'), '按钮内部图标垂直居中');
   assert.ok(block.includes('line-height: 0'), '去掉行高带来的基线偏移');
   assert.ok(block.includes('grid-area: 1 / 1'), '复制图标两层叠在同一格');

@@ -444,8 +444,23 @@ test('小窗能缩到很小，窄窗内容按容器宽度收口', () => {
   assert.match(injectSource, /container-type:inline-size;container-name:wbs-usage/, '浮层自己就是容器查询的容器');
   assert.match(injectSource, /@container wbs-usage \(max-width:268px\)/, '窄窗一级让位');
   assert.match(injectSource, /@container wbs-usage \(max-width:196px\)/, '极窄窗二级让位');
-  assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,160}\.wbs-session-usage-copy\{display:none\}/,
-    '最窄一档让出复制按钮，标题不被挤成省略号');
+  assert.doesNotMatch(injectSource, /\.wbs-session-usage-detail-title\{display:none\}/,
+    '任何档位都不隐藏 daddy小窗 标题');
+  assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1200}\.wbs-session-usage-copy\{display:inline-flex\}/,
+    '最窄一档复制整个会话按钮仍显示');
+  assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1200}\.wbs-session-usage-detail-title\{font-size:10px/,
+    '最窄一档标题收字号与四个按钮同排显示');
+  assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1100}flex-basis:18px;width:18px;height:18px/,
+    '最窄一档四个按钮收一档给标题让位');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed > :not\(\.wbs-session-usage-detail-title-row\)\{display:none!important\}/,
+    '折叠后只留标题栏一排');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed \.wbs-session-usage-detail-title-row\{padding-bottom:0;border-bottom:0\}/,
+    '折叠后标题栏去掉底部分隔');
+  assert.doesNotMatch(injectSource, /\.wbs-session-usage-copy\{display:none\}/,
+    '任何档位都不再隐藏复制整个会话按钮');
+  assert.match(injectSource, /--wbs-usage-tank-w:50px;--wbs-usage-tank-h:92px;/, '上下文占用圆柱体整体缩小');
+  assert.match(injectSource, /\.is-narrow \.wbs-session-usage-hero\{--wbs-usage-tank-w:36px[^']*\}[\s\S]{0,120}\.is-narrow \.wbs-session-usage-hero-bar\{min-height:80px\}/,
+    '窄窗圆柱体同步缩小');
   assert.match(injectSource, /\.wbs-usage-empty\[hidden\]\{display:none\}/, '空态也能被 hidden 收起');
   // 高度不再保底 240：小视口里把窗口撑出屏幕，就是「盖住会话」的另一种形态。
   assert.doesNotMatch(injectSource, /maxHeight: Math\.max\(240,/, '高度不再保底 240');
