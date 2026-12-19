@@ -87,8 +87,8 @@ test('新任务默认不显示上下文统计数字，开始任务后再显示',
   assert.equal(roll.textContent, '—', '读数占位仍保留在视觉隐藏节点里');
   assert.match(injectSource, /\.wbs-session-usage-hero\.is-task-idle \.wbs-session-usage-hero-head,\.wbs-session-usage-hero\.is-task-idle \.wbs-session-usage-hero-breakdown\{display:none\}/,
     '新任务隐藏大数字读数与下方统计');
-  assert.match(injectSource, /\.wbs-session-usage-hero\.is-task-idle \.wbs-session-usage-hero-side\{justify-content:center\}/,
-    '只留标题时垂直居中');
+  assert.match(injectSource, /\.wbs-session-usage-hero\.is-task-idle \.wbs-session-usage-hero-side\{justify-content:flex-start\}/,
+    '只留标题时标题文字靠上对齐');
 
   box.renderHero({ records: [], turns: [], models: [], calls: 0, tokens: 0, live: null }, emptyMetrics);
   assert.equal(hero.classes.has('is-task-idle'), true, '空状态仍视为新任务');

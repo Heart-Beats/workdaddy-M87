@@ -41717,7 +41717,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-hero[hidden]{display:none}',
     // 新任务：只留「上下文占用」标题与液罐，大数字读数和下方统计收起，开始任务后再显示。
     '.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-head,.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-breakdown{display:none}',
-    '.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-side{justify-content:center}',
+    '.wbs-session-usage-hero.is-task-idle .wbs-session-usage-hero-side{justify-content:flex-start}',
     '.wbs-session-usage-hero-side{display:flex;flex:1 1 auto;flex-direction:column;justify-content:flex-start;gap:2px;min-width:0}',
     '.wbs-session-usage-hero-label{align-self:flex-start;color:var(--wbs-usage-text-secondary);font-size:11px;font-weight:600;line-height:1.3}',
     '.wbs-session-usage-hero-head{display:flex;align-items:baseline;justify-content:flex-start;gap:8px;min-width:0;transform-origin:left center;transition:transform .16s cubic-bezier(.2,.8,.2,1)}',
