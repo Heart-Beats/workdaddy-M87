@@ -12472,7 +12472,17 @@ async function enableSharedSessionPool(options = {}) {
   let release = null;
   try {
     if (typeof assertAccountSwitchIdle === 'function') release = await assertAccountSwitchIdle();
-    const rows = await sqliteQuery('SELECT id, user_id, updated_at, deleted_at FROM sessions WHERE deleted_at IS NULL;');
+    // space_id / 标题 / 创建时间 / session_settings 供跨 lineage 的逻辑去重使用：
+    // 同一次执行被各账号各存一份时，只有这些字段能把它们认成同一条会话。
+    // 老版本 WorkBuddy 的 sessions 表没有 space_id / session_settings，无条件 SELECT
+    // 会直接报 no such column，开启共享池在备份之前就中断。缺列时按缺省处理：
+    // 没有 space_id 就无法证明「同空间」，第二层会自动跳过（见 logicalIdentityOf）；
+    // 没有 session_settings 时 automationId 一律为空。
+    const spaceColumn = (await sessionHasColumn('space_id')) ? ', space_id' : '';
+    const settingsColumn = (await sessionHasColumn('session_settings')) ? ', session_settings' : '';
+    const rows = await sqliteQuery('SELECT id, user_id, updated_at, created_at, deleted_at'
+      + spaceColumn + ', custom_title, title' + settingsColumn
+      + ' FROM sessions WHERE deleted_at IS NULL;');
     const ids = rows.map((row) => String(row.id || '')).filter(isValidSessionId);
     // 备份必须先于任何去重/迁移；备份失败则整个开启流程中止。
     const backup = backupSharedPoolState({
