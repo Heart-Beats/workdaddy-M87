@@ -820,3 +820,120 @@ test('共享池读取标题与定时任务 id：空标题回退到 title，sessi
   assert.equal(sessionAutomationIdOf({ session_settings: 'not json' }), '');
   assert.equal(sessionAutomationIdOf({}), '');
 });
+
+test('共享池跨 lineage：老库缺 space_id / session_settings 列时第二层自动跳过', () => {
+  const rows = ['copy-a', 'copy-b'].map((id) => Object.assign(logicalRow(id, { createdAt: 1000 }), {
+    space_id: undefined,
+    session_settings: undefined,
+  }));
+  const plan = logicalPlan(rows, [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(plan.keep, []);
+  // 缺列时也不能把它们当逻辑副本，否则会白读正文
+  assert.deepEqual(sharedPoolFingerprintTargets({ sessions: {} }, rows).candidateIds, []);
+});
+
+test('共享池开启按列存在性动态取列，老库不会因缺列整条查询失败', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
+  assert.ok(source.includes("(await sessionHasColumn('space_id')) ? ', space_id' : ''"));
+  assert.ok(source.includes("(await sessionHasColumn('session_settings')) ? ', session_settings' : ''"));
+  assert.equal(source.includes(' space_id, custom_title, title, session_settings FROM sessions'), false);
+});
+
+test('共享池跨 lineage：空 space_id 与 created_at 为 0 的行不进第二层', () => {
+  const emptySpace = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000, spaceId: '' }),
+    logicalRow('copy-b', { createdAt: 1000, spaceId: '' }),
+  ], [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(emptySpace.remove, []);
+
+  const zeroCreated = logicalPlan([
+    logicalRow('copy-a', { createdAt: 0 }),
+    logicalRow('copy-b', { createdAt: 0 }),
+  ], [['copy-a', 'same'], ['copy-b', 'same']]);
+  assert.deepEqual(zeroCreated.remove, []);
+});
+
+test('共享池跨 lineage：按簇首时间差切簇，50 秒一条的执行不会无限串联', () => {
+  const offsets = [0, 50, 100, 150];
+  const rows = offsets.map((seconds, index) => logicalRow('step-' + index, {
+    createdAt: 1000 + seconds * 1000,
+    updatedAt: 400 - index * 100,
+  }));
+  const plan = logicalPlan(rows, rows.map((row) => [row.id, 'same']));
+  assert.deepEqual(memberIds(plan.keep), ['step-0', 'step-2']);
+  assert.deepEqual(memberIds(plan.remove), ['step-1', 'step-3']);
+});
+
+test('共享池跨 lineage：第一层保留项不再进第二层，keep 与 remove 互斥', () => {
+  const config = {
+    sessions: {
+      lineage1: {
+        members: [
+          { id: 'session-a', uid: 'user-1' },
+          { id: 'session-b', uid: 'user-1' },
+        ],
+      },
+    },
+  };
+  const rows = [
+    logicalRow('session-a', { createdAt: 1000, updatedAt: 300 }),
+    logicalRow('session-b', { createdAt: 1000, updatedAt: 100 }),
+    // 更新的一条想把 session-a 挤掉：没有互斥保护时 keep=[a,d]、remove=[b,a]
+    logicalRow('session-d', { createdAt: 1000, updatedAt: 400 }),
+  ];
+  const plan = logicalPlan(rows, [['session-a', 'same'], ['session-b', 'same'], ['session-d', 'same']], { config });
+  assert.deepEqual(memberIds(plan.keep), ['session-a']);
+  assert.deepEqual(memberIds(plan.remove), ['session-b']);
+  const keepIds = plan.keep.map((item) => item.id);
+  const removeIds = plan.remove.map((item) => item.id);
+  assert.deepEqual(keepIds.filter((id) => removeIds.indexOf(id) >= 0), []);
+});
+
+test('共享池跨 lineage：同一会话挂在多条 lineage 上时逐一 detach', () => {
+  const members = [
+    { id: 'shared-a', uid: 'user-1' },
+    { id: 'shared-b', uid: 'user-1' },
+  ];
+  const config = { sessions: { lineage1: { members }, lineage2: { members } } };
+  const rows = [
+    logicalRow('shared-a', { createdAt: 1000, updatedAt: 300 }),
+    logicalRow('shared-b', { createdAt: 1000, updatedAt: 100 }),
+  ];
+  const plan = logicalPlan(rows, [['shared-a', 'same'], ['shared-b', 'same']], { config });
+  assert.deepEqual(memberIds(plan.remove), ['shared-b']);
+  const lineages = plan.detach.filter((item) => item.id === 'shared-b').map((item) => item.lineageId).sort();
+  assert.deepEqual(lineages, ['lineage1', 'lineage2']);
+});
+
+test('共享池分叉副本：刚分叉、还没有新消息时不会被当成冗余删除', () => {
+  const config = {
+    sessions: {
+      lineage1: {
+        members: [
+          { id: 'origin', uid: 'user-1' },
+          { id: 'fork', uid: 'user-1', branchCopy: true },
+        ],
+      },
+    },
+  };
+  const rows = [
+    logicalRow('origin', { createdAt: 1000 }),
+    // 一小时后从原会话分叉，此时正文与原文一致
+    logicalRow('fork', { createdAt: 1000 + 60 * 60 * 1000 }),
+  ];
+  const plan = logicalPlan(rows, [['origin', 'same'], ['fork', 'same']], { config });
+  assert.deepEqual(plan.remove, []);
+  assert.deepEqual(memberIds(plan.branches), ['fork']);
+  assert.deepEqual(memberIds(plan.detach), ['fork']);
+});
+
+test('共享池跨 lineage：第二层冲突只记录，不脱离 lineage', () => {
+  const plan = logicalPlan([
+    logicalRow('copy-a', { createdAt: 1000 }),
+    logicalRow('copy-b', { createdAt: 1000 }),
+  ], [['copy-a', 'fp-1'], ['copy-b', 'fp-2']]);
+  assert.equal(plan.conflicts.length, 1);
+  assert.deepEqual(plan.branches, []);
+  assert.deepEqual(plan.detach, []);
+});

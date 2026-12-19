@@ -28,6 +28,75 @@ function memberKey(uid, id) {
 // 聚成一组，又不会把两次独立执行并进来。
 const LOGICAL_CLUSTER_WINDOW_MS = 60 * 1000;
 
+// 逻辑同一性需要的创建时间：缺失、非数字、0 与负数一律视为「未知」。0 会让整库
+// 聚到同一时刻，等于把不同执行硬并成一次，所以这类行不参与第二层。
+function logicalCreatedAt(value) {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+// 一条会话参与第二层去重所需的全部证据，返回 null 表示不参与：
+// 没有空间 id 就无法证明「同空间」（老库没有该列时全为空，第二层因此自动跳过），
+// 没有标题无法区分未命名草稿，没有创建时间无法按时序切簇。
+function logicalIdentityFrom(id, spaceId, title, automationId, createdAt) {
+  if (!id || !spaceId || !title || !createdAt) return null;
+  return {
+    id,
+    spaceId,
+    title,
+    automationId,
+    createdAt,
+    key: spaceId + '\u0000' + title + '\u0000' + automationId,
+  };
+}
+
+// 原始数据库行版本（sharedPoolFingerprintTargets 直接吃 SELECT 结果）。
+// plan 侧用的是已归一化的条目，走 logicalIdentityFrom，不要混用字段命名。
+function logicalIdentityOf(row) {
+  return logicalIdentityFrom(
+    text(row && row.id),
+    text(row && row.space_id),
+    sessionTitleOf(row),
+    sessionAutomationIdOf(row),
+    logicalCreatedAt(row && row.created_at),
+  );
+}
+
+// 按「与簇首的时间差」切簇。若按相邻间隔判定，每 50 秒一条的执行会一路链下去，
+// 把整天的执行串成一簇；以簇首为锚点则窗口长度固定。单条簇不算候选。
+function clusterLogicalItems(sortedItems) {
+  const clusters = [];
+  let current = [];
+  for (const item of sortedItems) {
+    if (!current.length || item.createdAt - current[0].createdAt > LOGICAL_CLUSTER_WINDOW_MS) {
+      if (current.length > 1) clusters.push(current);
+      current = [item];
+      continue;
+    }
+    current.push(item);
+  }
+  if (current.length > 1) clusters.push(current);
+  return clusters;
+}
+
+// 第二层的分组 + 切簇。plan 与 sharedPoolFingerprintTargets 共用这一份实现：
+// 两边口径必须一致，少读一份指纹只会让组退化成冲突，多并一条却会误删会话。
+function logicalClusters(items) {
+  const groups = new Map();
+  for (const item of items) {
+    if (!item || !item.key) continue;
+    if (!groups.has(item.key)) groups.set(item.key, []);
+    groups.get(item.key).push(item);
+  }
+  const clusters = [];
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    group.sort((left, right) => (left.createdAt - right.createdAt) || left.id.localeCompare(right.id));
+    clusters.push(...clusterLogicalItems(group));
+  }
+  return clusters;
+}
+
 function sessionTitleOf(row) {
   if (!row || typeof row !== 'object') return '';
   return text(row.custom_title) || text(row.title);
@@ -162,13 +231,18 @@ function planSharedPoolDedupe(options = {}) {
     });
   }
   // 逻辑去重时仍要把删除项交回 lib 清理 lineage 记录，这里先记下每个 id 的所属。
-  const lineageByMemberId = new Map();
+  // 同一个 id 可以同时挂在多条 lineage 上，必须记全部，detach 才清得干净。
+  const lineagesByMemberId = new Map();
+  const rememberLineage = (id, lineageId) => {
+    const list = lineagesByMemberId.get(id);
+    if (!list) lineagesByMemberId.set(id, [lineageId]);
+    else if (!list.includes(lineageId)) list.push(lineageId);
+  };
 
   const keep = [];
   const remove = [];
   const branches = [];
   const conflicts = [];
-  const detach = [];
 
   for (const lineageId of Object.keys(sessions)) {
     const lineage = sessions[lineageId];
@@ -181,32 +255,37 @@ function planSharedPoolDedupe(options = {}) {
       const uid = text(member && member.uid);
       if (!id || !uid || seenIds.has(id)) continue;
       seenIds.add(id);
-      if (!lineageByMemberId.has(id)) lineageByMemberId.set(id, lineageId);
+      rememberLineage(id, lineageId);
       const row = rowById.get(id);
       if (!row) continue;
       // 以数据库实际归属为准，避免 meta 中过期的 uid 干扰选择。
-      const item = { lineageId, uid: row.uid, id, updatedAt: row.updatedAt };
+      const item = { lineageId, uid: row.uid, id, updatedAt: row.updatedAt, createdAt: row.createdAt };
       if (member.branchCopy === true) branchMembers.push(item);
       else candidates.push(item);
     }
     if (!candidates.length && !branchMembers.length) continue;
-    // 分支副本只有在内容确实与同源副本不同时才算「用户手动分叉」。内容指纹与某个
-    // 同源副本完全一致的分叉标记，多半是同一次执行被历史同步重复登记出来的冗余
-    // 副本，允许并入候选一起比较；指纹缺失（例如超过 32MB 没有读取）时无法证明
-    // 是同源副本，仍旧原样保留，属于安全方向。
-    const candidateFingerprints = new Set();
+    // 分叉副本默认豁免：branchCopy 的本意是「用户手动分叉的会话，不能合并」。
+    // 但同一次执行被各账号各存一份时也会带上 branchCopy，这类冗余副本必须能合并。
+    // 判据取「指纹与同源副本一致」且「创建时间与同源副本相差不超过一分钟」：
+    // 刚分叉、还没有新消息的会话虽然指纹也一致，创建时间却晚于原会话，保留。
+    const candidatesByFingerprint = new Map();
     for (const item of candidates) {
       const fingerprint = fingerprintFor(item.id);
-      if (fingerprint) candidateFingerprints.add(fingerprint);
+      if (!fingerprint) continue;
+      if (!candidatesByFingerprint.has(fingerprint)) candidatesByFingerprint.set(fingerprint, []);
+      candidatesByFingerprint.get(fingerprint).push(item);
     }
     for (const item of branchMembers) {
       const fingerprint = fingerprintFor(item.id);
-      if (fingerprint && candidateFingerprints.has(fingerprint)) {
+      const peers = fingerprint ? candidatesByFingerprint.get(fingerprint) : null;
+      const redundant = !!(peers && item.createdAt
+        && peers.some((peer) => peer.createdAt
+          && Math.abs(item.createdAt - peer.createdAt) <= LOGICAL_CLUSTER_WINDOW_MS));
+      if (redundant) {
         candidates.push(item);
         continue;
       }
       branches.push(item);
-      detach.push(item);
     }
     if (candidates.length < 2) continue;
     const fingerprints = candidates.map((item) => fingerprintFor(item.id));
@@ -222,7 +301,6 @@ function planSharedPoolDedupe(options = {}) {
       };
       conflicts.push(conflict);
       branches.push(...candidates);
-      detach.push(...candidates);
       continue;
     }
     const canonical = pickCanonical(candidates, context);
@@ -231,7 +309,6 @@ function planSharedPoolDedupe(options = {}) {
     for (const item of candidates) {
       if (item.id === canonical.id) continue;
       remove.push(item);
-      detach.push(item);
     }
   }
 
@@ -242,62 +319,85 @@ function planSharedPoolDedupe(options = {}) {
   // 第一层永远比不到一起，于是用户看到「开了共享池，会话反而变多」。这里按
   // 「同空间 + 同标题 + 同定时任务 + 创建时间相距不超过一分钟」聚成一组，再要求
   // 内容指纹完全一致才淘汰；指纹缺失或不同一律整组保留，只记一条 conflicts。
+  //
+  // 第一层已经裁决过的会话（keep / remove / branches）一律不再进第二层：keep 若也
+  // 进候选，就会被另一个更新的保留项挤进 remove，同一个会话同时出现在两边，上层
+  // 按 remove 删掉行之后仍把它当成保留副本。
   const claimedIds = new Set();
+  for (const item of keep) claimedIds.add(item.id);
   for (const item of remove) claimedIds.add(item.id);
   for (const item of branches) claimedIds.add(item.id);
-  const logicalGroups = new Map();
+  const logicalItems = [];
   for (const row of rowById.values()) {
     if (claimedIds.has(row.id)) continue;
-    // 空标题的会话彼此无法证明是同一条（面板里有大量未命名草稿），只交给第一层。
-    if (!row.title) continue;
-    const key = row.spaceId + '\u0000' + row.title + '\u0000' + row.automationId;
-    if (!logicalGroups.has(key)) logicalGroups.set(key, []);
-    logicalGroups.get(key).push(row);
+    const identity = logicalIdentityFrom(row.id, row.spaceId, row.title, row.automationId, row.createdAt);
+    if (identity) logicalItems.push(Object.assign({}, row, identity));
   }
-  for (const groupRows of logicalGroups.values()) {
-    if (groupRows.length < 2) continue;
-    groupRows.sort((left, right) => (left.createdAt - right.createdAt) || left.id.localeCompare(right.id));
-    let cluster = [];
-    const flushCluster = () => {
-      if (cluster.length < 2) return;
-      const items = cluster.map((row) => ({
-        lineageId: lineageByMemberId.get(row.id) || '',
-        uid: row.uid,
-        id: row.id,
-        updatedAt: row.updatedAt,
-      }));
-      const clusterFingerprints = items.map((item) => fingerprintFor(item.id));
-      const missing = clusterFingerprints.some((fingerprint) => !fingerprint);
-      const sameContent = !missing && new Set(clusterFingerprints).size === 1;
-      if (!sameContent) {
-        conflicts.push({
-          lineageId: items[0].lineageId,
-          members: items,
-          reason: missing ? 'missing-message-fingerprint' : 'different-message-content',
-        });
-        return;
-      }
-      const canonical = pickCanonical(items, context);
-      if (!canonical) return;
-      keep.push(canonical);
-      for (const item of items) {
-        if (item.id === canonical.id) continue;
-        remove.push(item);
-        detach.push(item);
-      }
-    };
-    for (const row of groupRows) {
-      const previous = cluster[cluster.length - 1];
-      if (previous && row.createdAt - previous.createdAt > LOGICAL_CLUSTER_WINDOW_MS) {
-        flushCluster();
-        cluster = [];
-      }
-      cluster.push(row);
+  for (const cluster of logicalClusters(logicalItems)) {
+    const items = cluster.map((row) => ({
+      lineageId: (lineagesByMemberId.get(row.id) || [''])[0],
+      uid: row.uid,
+      id: row.id,
+      updatedAt: row.updatedAt,
+    }));
+    const clusterFingerprints = items.map((item) => fingerprintFor(item.id));
+    const missing = clusterFingerprints.some((fingerprint) => !fingerprint);
+    const sameContent = !missing && new Set(clusterFingerprints).size === 1;
+    if (!sameContent) {
+      // 第二层冲突只记录、不脱离 lineage：这一层一条也没删，同步记录仍然准确，
+      // 主动 detach 只会白丢同步关系。第一层冲突要脱离，是因为那些成员确实在
+      // lineage 里被判成无法同源。
+      conflicts.push({
+        lineageId: items[0].lineageId,
+        members: items,
+        reason: missing ? 'missing-message-fingerprint' : 'different-message-content',
+      });
+      continue;
     }
-    flushCluster();
+    const canonical = pickCanonical(items, context);
+    if (!canonical) continue;
+    keep.push(canonical);
+    for (const item of items) {
+      if (item.id === canonical.id) continue;
+      remove.push(item);
+    }
   }
 
-  return { keep, remove, branches, conflicts, detach, lineages: keep.length };
+  // 最终裁决：keep 与 remove 必须互斥，detach 由结果统一展开。同一个会话可能挂在
+  // 多条 lineage 上（sharedPoolFingerprintTargets 取的就是并集），detach 按
+  // (lineageId, uid, id) 逐条清理，只发一条会留下失效成员。
+  const keepById = new Map();
+  for (const item of keep) if (!keepById.has(item.id)) keepById.set(item.id, item);
+  const keptIds = new Set(keepById.keys());
+  const removeById = new Map();
+  for (const item of remove) {
+    if (keptIds.has(item.id) || removeById.has(item.id)) continue;
+    removeById.set(item.id, item);
+  }
+  const branchById = new Map();
+  for (const item of branches) {
+    if (keptIds.has(item.id) || branchById.has(item.id)) continue;
+    branchById.set(item.id, item);
+  }
+  const detach = [];
+  const detachedKeys = new Set();
+  for (const item of Array.from(removeById.values()).concat(Array.from(branchById.values()))) {
+    for (const lineageId of (lineagesByMemberId.get(item.id) || [''])) {
+      const key = lineageId + '\u0000' + item.uid + '\u0000' + item.id;
+      if (detachedKeys.has(key)) continue;
+      detachedKeys.add(key);
+      detach.push({ lineageId, uid: item.uid, id: item.id, updatedAt: item.updatedAt });
+    }
+  }
+
+  return {
+    keep: Array.from(keepById.values()),
+    remove: Array.from(removeById.values()),
+    branches: Array.from(branchById.values()),
+    conflicts,
+    detach,
+    lineages: keepById.size,
+  };
 }
 
 const MAX_SESSION_ID_LENGTH = 200;
@@ -360,40 +460,22 @@ function sharedPoolFingerprintTargets(config, rows) {
       membersById.set(id, existing ? Array.from(new Set(existing.concat(memberIds))) : memberIds.slice());
     }
   }
-  // 跨 lineage 的逻辑候选：与 planSharedPoolDedupe 第二层同源实现，把
-  // 「同空间 + 同标题 + 同定时任务 + 创建时间相距不超过一分钟」的成组会话也纳入
+  // 跨 lineage 的逻辑候选：与 planSharedPoolDedupe 第二层共用 logicalClusters，
+  // 把「同空间 + 同标题 + 同定时任务 + 与簇首相差不超过一分钟」的成组会话也纳入
   // 指纹读取。少了这一层，第二层永远拿不到指纹，只能把全部组判成无法验证。
-  const logicalGroups = new Map();
+  const logicalItems = [];
   for (const row of Array.isArray(rows) ? rows : []) {
     const id = text(row && row.id);
     if (!id || !isFingerprintableSessionId(id) || !liveIds.has(id)) continue;
-    const title = sessionTitleOf(row);
-    if (!title) continue;
-    const key = text(row.space_id) + '\u0000' + title + '\u0000' + sessionAutomationIdOf(row);
-    if (!logicalGroups.has(key)) logicalGroups.set(key, []);
-    logicalGroups.get(key).push({ id, createdAt: Number(row.created_at) || 0 });
+    const identity = logicalIdentityOf(row);
+    if (identity) logicalItems.push(identity);
   }
-  for (const groupRows of logicalGroups.values()) {
-    if (groupRows.length < 2) continue;
-    groupRows.sort((left, right) => (left.createdAt - right.createdAt) || left.id.localeCompare(right.id));
-    let cluster = [];
-    const collectCluster = () => {
-      if (cluster.length < 2) return;
-      for (const item of cluster) {
-        // 跨 lineage 的副本彼此没有已知文件名别名，空数组即可；已在 lineage 里的
-        // 成员保留原有别名集合，不能被这里覆盖成空。
-        if (!membersById.has(item.id)) membersById.set(item.id, []);
-      }
-    };
-    for (const item of groupRows) {
-      const previous = cluster[cluster.length - 1];
-      if (previous && item.createdAt - previous.createdAt > LOGICAL_CLUSTER_WINDOW_MS) {
-        collectCluster();
-        cluster = [];
-      }
-      cluster.push(item);
+  for (const cluster of logicalClusters(logicalItems)) {
+    for (const item of cluster) {
+      // 跨 lineage 的副本彼此没有已知文件名别名，空数组即可；已在 lineage 里的
+      // 成员保留原有别名集合，不能被这里覆盖成空。
+      if (!membersById.has(item.id)) membersById.set(item.id, []);
     }
-    collectCluster();
   }
   return { candidateIds: Array.from(membersById.keys()), membersById };
 }
