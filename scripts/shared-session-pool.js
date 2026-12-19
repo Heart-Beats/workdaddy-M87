@@ -320,18 +320,20 @@ function planSharedPoolDedupe(options = {}) {
   // 「同空间 + 同标题 + 同定时任务 + 创建时间相距不超过一分钟」聚成一组，再要求
   // 内容指纹完全一致才淘汰；指纹缺失或不同一律整组保留，只记一条 conflicts。
   //
-  // 第一层已经裁决过的会话（keep / remove / branches）一律不再进第二层：keep 若也
-  // 进候选，就会被另一个更新的保留项挤进 remove，同一个会话同时出现在两边，上层
-  // 按 remove 删掉行之后仍把它当成保留副本。
+  // 第一层已裁决的会话分两类：remove / branches 不再参与第二层；第一层的 keep
+  // 作为锚点参与聚簇但不参与重选。这样「同一次执行有两份在一条 lineage 里只剩
+  // 一份、第三份单独在另一条 lineage」时，孤行能找到同簇的锚点被清掉，而锚点
+  // 本身始终保留，keep 与 remove 也不会互相覆盖。
+  const keepIds = new Set(keep.map((item) => item.id));
   const claimedIds = new Set();
-  for (const item of keep) claimedIds.add(item.id);
-  for (const item of remove) claimedIds.add(item.id);
-  for (const item of branches) claimedIds.add(item.id);
+  for (const item of remove) if (!keepIds.has(item.id)) claimedIds.add(item.id);
+  for (const item of branches) if (!keepIds.has(item.id)) claimedIds.add(item.id);
   const logicalItems = [];
   for (const row of rowById.values()) {
-    if (claimedIds.has(row.id)) continue;
+    const isAnchor = keepIds.has(row.id);
+    if (!isAnchor && claimedIds.has(row.id)) continue;
     const identity = logicalIdentityFrom(row.id, row.spaceId, row.title, row.automationId, row.createdAt);
-    if (identity) logicalItems.push(Object.assign({}, row, identity));
+    if (identity) logicalItems.push(Object.assign({}, row, identity, { anchor: isAnchor }));
   }
   for (const cluster of logicalClusters(logicalItems)) {
     const items = cluster.map((row) => ({
@@ -339,6 +341,7 @@ function planSharedPoolDedupe(options = {}) {
       uid: row.uid,
       id: row.id,
       updatedAt: row.updatedAt,
+      anchor: row.anchor === true,
     }));
     const clusterFingerprints = items.map((item) => fingerprintFor(item.id));
     const missing = clusterFingerprints.some((fingerprint) => !fingerprint);
@@ -352,6 +355,13 @@ function planSharedPoolDedupe(options = {}) {
         members: items,
         reason: missing ? 'missing-message-fingerprint' : 'different-message-content',
       });
+      continue;
+    }
+    if (items.some((item) => item.anchor)) {
+      // 有第一层锚点时不再重选保留项：锚点原样保留，只删同簇里没被第一层裁决过的孤行。
+      for (const item of items) {
+        if (!item.anchor) remove.push(item);
+      }
       continue;
     }
     const canonical = pickCanonical(items, context);

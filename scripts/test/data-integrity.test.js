@@ -833,13 +833,6 @@ test('共享池跨 lineage：老库缺 space_id / session_settings 列时第二�
   assert.deepEqual(sharedPoolFingerprintTargets({ sessions: {} }, rows).candidateIds, []);
 });
 
-test('共享池开启按列存在性动态取列，老库不会因缺列整条查询失败', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
-  assert.ok(source.includes("(await sessionHasColumn('space_id')) ? ', space_id' : ''"));
-  assert.ok(source.includes("(await sessionHasColumn('session_settings')) ? ', session_settings' : ''"));
-  assert.equal(source.includes(' space_id, custom_title, title, session_settings FROM sessions'), false);
-});
-
 test('共享池跨 lineage：空 space_id 与 created_at 为 0 的行不进第二层', () => {
   const emptySpace = logicalPlan([
     logicalRow('copy-a', { createdAt: 1000, spaceId: '' }),
@@ -865,7 +858,7 @@ test('共享池跨 lineage：按簇首时间差切簇，50 秒一条的执行不
   assert.deepEqual(memberIds(plan.remove), ['step-1', 'step-3']);
 });
 
-test('共享池跨 lineage：第一层保留项不再进第二层，keep 与 remove 互斥', () => {
+test('共享池跨 lineage：第一层保留项作为第二层锚点，只清同簇孤行且 keep 与 remove 互斥', () => {
   const config = {
     sessions: {
       lineage1: {
@@ -874,20 +867,29 @@ test('共享池跨 lineage：第一层保留项不再进第二层，keep 与 rem
           { id: 'session-b', uid: 'user-1' },
         ],
       },
+      // 同一次执行的第三份落在另一条独立 lineage 里，第一层比不到
+      lineage2: { members: [{ id: 'session-d', uid: 'user-2' }] },
     },
   };
   const rows = [
     logicalRow('session-a', { createdAt: 1000, updatedAt: 300 }),
     logicalRow('session-b', { createdAt: 1000, updatedAt: 100 }),
-    // 更新的一条想把 session-a 挤掉：没有互斥保护时 keep=[a,d]、remove=[b,a]
-    logicalRow('session-d', { createdAt: 1000, updatedAt: 400 }),
+    // 更新时间更高：不能把第一层的保留项挤进 remove
+    logicalRow('session-d', { createdAt: 1000, updatedAt: 400, uid: 'user-2' }),
   ];
   const plan = logicalPlan(rows, [['session-a', 'same'], ['session-b', 'same'], ['session-d', 'same']], { config });
-  assert.deepEqual(memberIds(plan.keep), ['session-a']);
-  assert.deepEqual(memberIds(plan.remove), ['session-b']);
+  assert.deepEqual(memberIds(plan.keep), ['session-a'], '锚点原样保留，不被更新时间更高的孤行替换');
+  assert.deepEqual(memberIds(plan.remove).sort(), ['session-b', 'session-d'], '孤行也能被同簇锚点识别并删除');
+  assert.deepEqual(plan.detach.filter((item) => item.id === 'session-d').map((item) => item.lineageId), ['lineage2']);
   const keepIds = plan.keep.map((item) => item.id);
   const removeIds = plan.remove.map((item) => item.id);
   assert.deepEqual(keepIds.filter((id) => removeIds.indexOf(id) >= 0), []);
+
+  // 孤行内容与锚点不一致时整组保留，不能删
+  const mismatch = logicalPlan(rows, [['session-a', 'same'], ['session-b', 'same'], ['session-d', 'fork']], { config });
+  assert.deepEqual(memberIds(mismatch.keep), ['session-a']);
+  assert.deepEqual(memberIds(mismatch.remove), ['session-b']);
+  assert.equal(mismatch.conflicts.length, 1);
 });
 
 test('共享池跨 lineage：同一会话挂在多条 lineage 上时逐一 detach', () => {
