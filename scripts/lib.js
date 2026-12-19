@@ -3071,6 +3071,7 @@ function updateMeta(dataDir, info, { preserveBinding = false } = {}) {
 
 // 「凭据不可验证时不覆盖可用备份」的日志去重：备份扫描 15 秒一轮，同一目标只记一次。
 let backupGuardLoggedAt = '';
+let backupFreshnessLoggedAt = '';
 
 /** 既有备份里还留着可直接发送的 token 吗？（解密不了就不算可用） */
 function authBackupHasUsableCredential(file) {
@@ -3081,6 +3082,32 @@ function authBackupHasUsableCredential(file) {
   } catch (_) {
     return false;
   }
+}
+
+/** 凭据新鲜度（只读时间字段，不返回令牌内容）；不可比较时返回 null。 */
+function authCredentialFreshness(info) {
+  if (!info || info.tokenUsable !== true) return null;
+  const auth = info.raw && info.raw.auth && typeof info.raw.auth === 'object' ? info.raw.auth : null;
+  if (!auth) return null;
+  const lastRefreshTime = Number(auth.lastRefreshTime) || 0;
+  const expiresAt = Number(auth.expiresAt) || 0;
+  if (!lastRefreshTime && !expiresAt) return null;
+  return {
+    lastRefreshTime,
+    expiresAt,
+    hasRefresh: !!(auth.refreshToken || auth.refresh_token),
+  };
+}
+
+/** 当前登录文件的凭据是否比既有备份更旧（含丢弃 refresh token 的降级）。 */
+function authBackupWouldRegress(existingInfo, incomingInfo) {
+  const existing = authCredentialFreshness(existingInfo);
+  const incoming = authCredentialFreshness(incomingInfo);
+  if (!existing || !incoming) return false;
+  if (existing.lastRefreshTime > incoming.lastRefreshTime) return true;
+  if (existing.lastRefreshTime === incoming.lastRefreshTime && existing.expiresAt > incoming.expiresAt) return true;
+  if (existing.hasRefresh && !incoming.hasRefresh && incoming.lastRefreshTime <= existing.lastRefreshTime) return true;
+  return false;
 }
 
 function backupAuthFile(dataDir, file, log = () => {}) {
@@ -3105,6 +3132,22 @@ function backupAuthFile(dataDir, file, log = () => {}) {
     }
     return info;
   }
+  // 保活刷新把新凭据写进备份后，原生登录文件可能仍是刷新前的旧快照（CodeDaddy 每
+  // 15 秒的 native-auth 备份就会把它回写）。旧凭据覆盖新凭据会让刚轮换的 token 当场
+  // 丢失、刷新状态签名失配并反复重刷，切换过去只剩即将作废的旧 refresh token。
+  // 两边都能解出有效凭据时，只允许用更新的那份覆盖备份（Issue #96）。
+  try {
+    if (fs.existsSync(dest)) {
+      const existing = parseAuthFile(dest, { strict: false, canonical: false });
+      if (authBackupWouldRegress(existing, info)) {
+        if (backupFreshnessLoggedAt !== dest) {
+          backupFreshnessLoggedAt = dest;
+          log(`[sync] 跳过覆盖 ${info.uid} 当前登录文件凭据较旧 保留更新的备份`);
+        }
+        return existing;
+      }
+    }
+  } catch (_) {}
   const tmp = dest + '.tmp';
   // [wd-compat] 密文信封原样落盘；需要查询/刷新时才在内存中解密。
   // 这样不会在 WorkDaddy 目录制造明文 token 副本，也能保留旧版明文 auth 文件。

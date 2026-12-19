@@ -4147,7 +4147,15 @@ function syncCodeBuddyAuth() {
       // service instead of asking the user to log in again.
       session = await recoverCodeBuddyNativeSession();
       if (!session) {
-        if (fs.existsSync(AUTH_FILE)) fs.unlinkSync(AUTH_FILE);
+        // 只有用户显式退出才清空登录文件。重启客户端、调试端口暂不可达时原生会话
+        // 会短暂读空，删掉登录文件会让后续备份全部报“未找到有效的登录信息文件”，
+        // 并把最后一份可用凭据从当前登录位弄丢，切号后新账号随之失效（Issue #96）。
+        const nativeState = readCodeBuddyNativeState();
+        if (nativeState && nativeState.explicitLogout === true) {
+          if (fs.existsSync(AUTH_FILE)) fs.unlinkSync(AUTH_FILE);
+        } else if (fs.existsSync(AUTH_FILE)) {
+          log('[sync] CodeDaddy 原生登录态暂不可读 保留现有登录文件等待恢复');
+        }
         return null;
       }
     }
