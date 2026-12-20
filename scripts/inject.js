@@ -5255,6 +5255,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '占据磁盘 {pct}%': 'Uses {pct}% of disk',
     '临时文件': 'Temp files',
     '正在统计': 'Calculating…',
+    '计算中': 'Calculating…',
     '仅清理旧轮转日志和过期更新日志': 'Cleans only rotated logs and expired update logs.',
     '仅清理旧会话同步备份 保留待恢复备份和最近一份': 'Cleans only old session sync backups. Recovery backups and the latest one are kept.',
     '客户端数据': 'Client data',
@@ -32863,62 +32864,99 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var keepSleepHint = (WBS_PLATFORM === 'win32' || WBS_PLATFORM === 'linux')
         ? '保持唤醒 锁屏由系统策略决定'
         : '保持唤醒 防黑屏锁屏';
+      var displaySleepHint = '禁止睡眠时 是否允许显示器单独黑屏 开启后仅阻止系统睡眠 显示器可黑屏省电';
+      var sleepIcons = {
+        allow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+        keep: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>',
+        display: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>',
+        until: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>'
+      };
+      var storageIcons = {
+        temp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="13" y2="17"/></svg>',
+        logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="16" y2="17"/><line x1="8" y1="9" x2="10" y2="9"/></svg>',
+        backups: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>',
+        client: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>'
+      };
       pcPane.innerHTML =
         '<div class="wbs-pcard wbs-pc-box wbs-pc-sleep-box">' +
         '<div class="wbs-pc-box-head"><span class="wbs-pc-box-title">电脑睡眠</span></div>' +
         '<div class="wbs-pc-box-body">' +
-        '<div class="wbs-sleep-modes" id="wbs-sleep-modes">' +
-        '<label class="wbs-sleep-mode" title="不干预 由系统电源设置决定"><input type="radio" name="wbs-sleep-mode" value="allow"><span class="wbs-sleep-mode-name">允许电脑睡眠</span></label>' +
-        '<label class="wbs-sleep-mode" title="' + keepSleepHint + '"><input type="radio" name="wbs-sleep-mode" value="keep"><span class="wbs-sleep-mode-name">持续禁止睡眠</span></label>' +
-        '<div class="wbs-ask-row wbs-display-sleep-row" id="wbs-display-sleep-row" style="display:none">' +
-        '<label class="wbs-display-sleep-option" for="wbs-display-switch" title="禁止睡眠时 是否允许显示器单独黑屏 开启后仅阻止系统睡眠 显示器可黑屏省电">' +
-        '<input type="checkbox" class="wbs-display-radio" id="wbs-display-switch">' +
-        '<span class="wbs-ask-label">允许显示器睡眠</span>' +
-        '</label>' +
+        '<div class="wbs-theme-seg wbs-sleep-seg" id="wbs-sleep-modes" role="radiogroup" aria-label="电脑睡眠">' +
+        '<label class="wbs-theme-opt wbs-theme-option wbs-sleep-mode" data-sleep-hint="不干预 由系统电源设置决定"><input type="radio" name="wbs-sleep-mode" value="allow"><span class="wbs-sleep-ico">' + sleepIcons.allow + '</span><span class="wbs-sleep-mode-name">允许电脑睡眠</span></label>' +
+        '<label class="wbs-theme-opt wbs-theme-option wbs-sleep-mode" data-sleep-hint="' + keepSleepHint + '"><input type="radio" name="wbs-sleep-mode" value="keep"><span class="wbs-sleep-ico">' + sleepIcons.keep + '</span><span class="wbs-sleep-mode-name">持续禁止睡眠</span></label>' +
+        '<label class="wbs-theme-opt wbs-theme-option wbs-sleep-mode" data-sleep-hint="任一会话运行中保持唤醒 全部结束后且距最后一次操作满 5 分钟 自动睡眠并熄屏"><input type="radio" name="wbs-sleep-mode" value="until-done"><span class="wbs-sleep-ico">' + sleepIcons.until + '</span><span class="wbs-sleep-mode-name">会话结束后自动睡眠</span></label>' +
         '</div>' +
-        '<label class="wbs-sleep-mode" title="任一会话运行中保持唤醒 全部结束后且距最后一次操作满 5 分钟 自动睡眠并熄屏"><input type="radio" name="wbs-sleep-mode" value="until-done"><span class="wbs-sleep-mode-name">会话结束后自动睡眠</span></label>' +
+        '<div class="wbs-display-sleep-row" id="wbs-display-sleep-row" style="display:none" data-sleep-hint="' + displaySleepHint + '">' +
+        '<label class="wbs-switch" for="wbs-display-switch"><input type="checkbox" id="wbs-display-switch"><span class="wbs-switch-slider" aria-hidden="true"></span></label>' +
+        '<label class="wbs-display-name" for="wbs-display-switch">允许显示器睡眠</label>' +
         '</div>' +
         '<div class="wbs-sleep-status" id="wbs-sleep-status" role="status" aria-live="polite" style="display:none"></div>' +
-        '<div class="wbs-sleep-note">本页睡眠均指系统睡眠 不会进入硬盘休眠</div>' +
+        '</div>' +
         '</div>' +
         '<div class="wbs-pcard wbs-storage-card wbs-pc-box wbs-pc-memory-box" id="wbs-storage-card">' +
         '<div class="wbs-pc-box-head"><span class="wbs-pc-box-title">存储占用</span></div>' +
         '<div class="wbs-pc-box-body">' +
           '<div class="wbs-storage-topline"><span class="wbs-storage-title">当前程序占用</span>' +
-            '<button type="button" class="wbs-modal-btn" id="wbs-storage-manage">管理</button></div>' +
-          '<div class="wbs-storage-total" id="wbs-storage-total" role="status" aria-live="polite">正在统计</div>' +
+            '<span class="wbs-storage-total" id="wbs-storage-total" role="status" aria-live="polite">计算中</span>' +
+            '<button type="button" class="wbs-storage-refresh" id="wbs-storage-refresh" aria-label="刷新"><svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg></button>' +
+          '</div>' +
           '<div class="wbs-storage-breakdown" id="wbs-storage-breakdown" style="display:none">' +
-            '<div class="wbs-storage-pct" id="wbs-storage-disk-pct" style="display:none"></div>' +
-            '<div class="wbs-storage-barline">' +
-              '<div class="wbs-storage-bar" id="wbs-storage-bar" aria-hidden="true">' +
-                '<span class="wbs-storage-seg wbs-seg-temp" id="wbs-storage-seg-temp"></span>' +
-                '<span class="wbs-storage-seg wbs-seg-logs" id="wbs-storage-seg-logs"></span>' +
-                '<span class="wbs-storage-seg wbs-seg-backups" id="wbs-storage-seg-backups"></span>' +
-                '<span class="wbs-storage-seg wbs-seg-client" id="wbs-storage-seg-client"></span>' +
-              '</div>' +
-              '<button type="button" class="wbs-storage-refresh" id="wbs-storage-refresh" aria-label="刷新" title="刷新"><svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M13.65 2.35A7.95 7.95 0 0 0 8 0C3.58 0 0 3.58 0 8s3.58 8 8 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 8 14c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L9 7h7V0l-2.35 2.35z"/></svg></button>' +
-            '</div>' +
-            '<div class="wbs-storage-legend" id="wbs-storage-legend">' +
-              '<span class="wbs-storage-leg wbs-leg-temp" id="wbs-storage-leg-temp"><span class="wbs-storage-dot"></span>临时文件 <span class="wbs-storage-leg-val" id="wbs-storage-leg-temp-val"></span></span>' +
-              '<span class="wbs-storage-leg wbs-leg-logs" id="wbs-storage-leg-logs"><span class="wbs-storage-dot"></span>运行日志 <span class="wbs-storage-leg-val" id="wbs-storage-leg-logs-val"></span></span>' +
-              '<span class="wbs-storage-leg wbs-leg-backups" id="wbs-storage-leg-backups"><span class="wbs-storage-dot"></span>备份 <span class="wbs-storage-leg-val" id="wbs-storage-leg-backups-val"></span></span>' +
-              '<span class="wbs-storage-leg wbs-leg-client" id="wbs-storage-leg-client"><span class="wbs-storage-dot"></span>客户端数据 <span class="wbs-storage-leg-val" id="wbs-storage-leg-client-val"></span></span>' +
+            '<div class="wbs-storage-bar" id="wbs-storage-bar" aria-hidden="true">' +
+              '<span class="wbs-storage-seg wbs-seg-temp" id="wbs-storage-seg-temp"></span>' +
+              '<span class="wbs-storage-seg wbs-seg-logs" id="wbs-storage-seg-logs"></span>' +
+              '<span class="wbs-storage-seg wbs-seg-backups" id="wbs-storage-seg-backups"></span>' +
+              '<span class="wbs-storage-seg wbs-seg-client" id="wbs-storage-seg-client"></span>' +
             '</div>' +
           '</div>' +
-          '<div class="wbs-pcard-sub" id="wbs-storage-status" role="status" aria-live="polite" style="display:none"></div>' +
-          '<div class="wbs-storage-item" id="wbs-storage-client-data">' +
-            '<div class="wbs-storage-head"><span class="wbs-storage-name">客户端数据</span>' +
-              '<span class="wbs-storage-actions"><span class="wbs-storage-tag">正式数据 仅统计</span>' +
-              '<button type="button" class="wbs-storage-retry" id="wbs-storage-client-retry" style="display:none">重试</button>' +
-              '<button type="button" class="wbs-storage-link" id="wbs-storage-goto-sessions">去会话页清理</button></span></div>' +
-            '<div class="wbs-pcard-sub" id="wbs-storage-client-status" role="status" aria-live="polite">正在统计客户端数据</div>' +
-            '<div class="wbs-pcard-sub" id="wbs-storage-client-detail"></div>' +
-          '</div>' +
+          '<ul class="wbs-storage-rows" id="wbs-storage-cleanrows">' +
+              '<li class="wbs-storage-row" id="wbs-storage-row-temp">' +
+                '<span class="wbs-storage-ico wbs-ico-temp">' + storageIcons.temp + '</span>' +
+                '<span class="wbs-storage-row-main"><span class="wbs-storage-row-name">临时文件</span>' +
+                '<span class="wbs-storage-row-sub" id="wbs-storage-row-temp-sub"></span></span>' +
+                '<span class="wbs-storage-row-size" id="wbs-storage-row-temp-val">计算中</span>' +
+                '<button type="button" class="wbs-storage-retry" id="wbs-storage-row-temp-retry" style="display:none">重试</button>' +
+                '<button type="button" class="wbs-modal-btn wbs-storage-clean" id="wbs-storage-row-temp-clean" disabled>清理</button>' +
+              '</li>' +
+              '<li class="wbs-storage-row" id="wbs-storage-row-logs">' +
+                '<span class="wbs-storage-ico wbs-ico-logs">' + storageIcons.logs + '</span>' +
+                '<span class="wbs-storage-row-main"><span class="wbs-storage-row-name">运行日志</span>' +
+                '<span class="wbs-storage-row-sub" id="wbs-storage-row-logs-sub"></span></span>' +
+                '<span class="wbs-storage-row-size" id="wbs-storage-row-logs-val">计算中</span>' +
+                '<button type="button" class="wbs-storage-retry" id="wbs-storage-row-logs-retry" style="display:none">重试</button>' +
+                '<button type="button" class="wbs-modal-btn wbs-storage-clean" id="wbs-storage-row-logs-clean" disabled>清理</button>' +
+              '</li>' +
+              '<li class="wbs-storage-row" id="wbs-storage-row-backups">' +
+                '<span class="wbs-storage-ico wbs-ico-backups">' + storageIcons.backups + '</span>' +
+                '<span class="wbs-storage-row-main"><span class="wbs-storage-row-name">备份</span>' +
+                '<span class="wbs-storage-row-sub" id="wbs-storage-row-backups-sub"></span></span>' +
+                '<span class="wbs-storage-row-size" id="wbs-storage-row-backups-val">计算中</span>' +
+                '<button type="button" class="wbs-storage-retry" id="wbs-storage-row-backups-retry" style="display:none">重试</button>' +
+                '<button type="button" class="wbs-modal-btn wbs-storage-clean" id="wbs-storage-row-backups-clean" disabled>清理</button>' +
+              '</li>' +
+              '<li class="wbs-storage-row" id="wbs-storage-client-data">' +
+                '<span class="wbs-storage-ico wbs-ico-client">' + storageIcons.client + '</span>' +
+                '<span class="wbs-storage-row-main"><span class="wbs-storage-row-name">客户端数据</span>' +
+                '<span class="wbs-storage-row-sub" id="wbs-storage-client-status" role="status" aria-live="polite"></span>' +
+                '<span class="wbs-storage-row-sub wbs-storage-client-detail" id="wbs-storage-client-detail"></span></span>' +
+                '<span class="wbs-storage-row-size" id="wbs-storage-client-val">计算中</span>' +
+                '<button type="button" class="wbs-storage-retry" id="wbs-storage-client-retry" style="display:none">重试</button>' +
+                '<button type="button" class="wbs-modal-btn wbs-storage-clean" id="wbs-storage-goto-sessions" aria-label="去会话页清理">清理</button>' +
+              '</li>' +
+          '</ul>' +
+          '<div class="wbs-pcard-sub wbs-storage-status-line" id="wbs-storage-status" role="status" aria-live="polite" style="display:none"></div>' +
         '</div>' +
         '</div>';
       wirePcPane();
     }
 
+    function syncSleepSegActive() {
+      if (!pcPane || !pcPane.querySelectorAll) return;
+      var labels = pcPane.querySelectorAll('.wbs-sleep-mode');
+      Array.prototype.forEach.call(labels, function (label) {
+        var input = label.querySelector ? label.querySelector('input[name="wbs-sleep-mode"]') : null;
+        label.classList.toggle('active', !!(input && input.checked));
+      });
+    }
     function wirePcPane() {
       var sleepModeRadios = pcPane && pcPane.querySelectorAll('input[name="wbs-sleep-mode"]');
       if (sleepModeRadios) {
@@ -32929,6 +32967,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             // 无运行中会话也允许选择 until-done：由 daemon 看门狗监控，
             // 全部会话结束后且连续 5 分钟无操作自动睡眠并熄屏，唤醒后回到允许电脑休眠
             sleepMode = mode;
+            syncSleepSegActive();
+            var drow = pcPane && pcPane.querySelector('#wbs-display-sleep-row');
+            if (drow) drow.style.display = mode === 'keep' ? '' : 'none';
             stopUntilDoneCheck();
             postSleepMode(mode, mode === 'keep' && displaySleepSwitch ? displaySleepSwitch.checked : false);
           });
@@ -32942,8 +32983,99 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           postSleepMode(cur, this.checked);
         });
       }
+      var displaySleepRow = pcPane && pcPane.querySelector('#wbs-display-sleep-row');
+      if (displaySleepRow && displaySleepSwitch) {
+        displaySleepRow.addEventListener('click', function (event) {
+          var target = event && event.target;
+          if (target && target.closest && target.closest('label,input')) return;
+          displaySleepSwitch.click();
+        });
+      }
+      wireSleepHints();
+      syncSleepSegActive();
       syncSleepState();
       wireStorageUsage();
+    }
+
+    // 电脑睡眠说明浮层：复用统一悬浮样式（.wbs-telemetry-tooltip），出现在对应按钮上方，空间不足翻到下方。
+    var sleepHintTip = null;
+    var sleepHintShowTimer = null;
+    var sleepHintHideTimer = null;
+    var sleepHintGlobalBound = false;
+    function sleepHintTipNode() {
+      if (sleepHintTip && sleepHintTip.isConnected) return sleepHintTip;
+      var stale = document.querySelector('#wbs-sleep-hint');
+      if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
+      sleepHintTip = document.createElement('div');
+      sleepHintTip.id = 'wbs-sleep-hint';
+      sleepHintTip.className = 'wbs-telemetry-tooltip wbs-sleep-hint';
+      sleepHintTip.setAttribute('role', 'tooltip');
+      // 走统一浮层挂载：补 data-wbs-appearance/profile 并在原生面板产品里托管节点，保证暗色变量生效
+      mountPersistentOverlay(sleepHintTip);
+      return sleepHintTip;
+    }
+    function positionSleepHint(tip, anchor) {
+      var rect = anchor.getBoundingClientRect();
+      var gap = 7;
+      var margin = 8;
+      var vw = Math.max(320, window.innerWidth);
+      var vh = Math.max(240, window.innerHeight);
+      tip.style.maxWidth = 'min(300px, calc(100vw - 16px))';
+      var width = tip.offsetWidth || 0;
+      var height = tip.offsetHeight || 0;
+      var left = rect.left + rect.width / 2 - width / 2;
+      left = Math.max(margin, Math.min(left, vw - width - margin));
+      var top = rect.top - gap - height;
+      var side = 'top';
+      if (top < margin) {
+        top = rect.bottom + gap;
+        side = 'bottom';
+      }
+      top = Math.max(margin, Math.min(top, vh - height - margin));
+      tip.dataset.side = side;
+      tip.style.left = Math.round(left) + 'px';
+      tip.style.top = Math.round(top) + 'px';
+    }
+    function showSleepHint(anchor) {
+      if (!anchor || !anchor.getAttribute) return;
+      var text = anchor.getAttribute('data-sleep-hint') || '';
+      if (!text) { hideSleepHint(); return; }
+      var tip = sleepHintTipNode();
+      tip.textContent = wbsTranslateString(text, WBS_LANGUAGE);
+      tip.classList.add('is-visible');
+      positionSleepHint(tip, anchor);
+    }
+    function hideSleepHint() {
+      clearTimeout(sleepHintShowTimer);
+      clearTimeout(sleepHintHideTimer);
+      if (sleepHintTip) sleepHintTip.classList.remove('is-visible');
+    }
+    function scheduleSleepHintShow(anchor) {
+      clearTimeout(sleepHintHideTimer);
+      clearTimeout(sleepHintShowTimer);
+      sleepHintShowTimer = setTimeout(function () { showSleepHint(anchor); }, 90);
+    }
+    function scheduleSleepHintHide() {
+      clearTimeout(sleepHintShowTimer);
+      clearTimeout(sleepHintHideTimer);
+      sleepHintHideTimer = setTimeout(hideSleepHint, 70);
+    }
+    function wireSleepHints() {
+      if (!pcPane || !pcPane.querySelectorAll) return;
+      var anchors = pcPane.querySelectorAll('[data-sleep-hint]');
+      Array.prototype.forEach.call(anchors, function (anchor) {
+        anchor.addEventListener('mouseenter', function () { scheduleSleepHintShow(anchor); });
+        anchor.addEventListener('mouseleave', scheduleSleepHintHide);
+        anchor.addEventListener('focusin', function () { showSleepHint(anchor); });
+        anchor.addEventListener('focusout', scheduleSleepHintHide);
+      });
+      if (sleepHintGlobalBound) return;
+      sleepHintGlobalBound = true;
+      window.addEventListener('resize', hideSleepHint);
+      document.addEventListener('scroll', hideSleepHint, true);
+      document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape') hideSleepHint();
+      });
     }
 
       // 关于 pane：项目信息卡 + 本地错误诊断开关 + 版本
@@ -33074,45 +33206,45 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!host) return;
       var card = host.querySelector('#wbs-storage-card');
       if (!card) return;
-      var manageBtn = card.querySelector('#wbs-storage-manage');
       var refreshBtn = card.querySelector('#wbs-storage-refresh');
       var totalEl = card.querySelector('#wbs-storage-total');
       var breakdownEl = card.querySelector('#wbs-storage-breakdown');
-      var pctEl = card.querySelector('#wbs-storage-disk-pct');
       var segTemp = card.querySelector('#wbs-storage-seg-temp');
       var segLogs = card.querySelector('#wbs-storage-seg-logs');
       var segBackups = card.querySelector('#wbs-storage-seg-backups');
       var segClient = card.querySelector('#wbs-storage-seg-client');
-      var legTemp = card.querySelector('#wbs-storage-leg-temp');
-      var legLogs = card.querySelector('#wbs-storage-leg-logs');
-      var legBackups = card.querySelector('#wbs-storage-leg-backups');
-      var legClient = card.querySelector('#wbs-storage-leg-client');
-      var legTempVal = card.querySelector('#wbs-storage-leg-temp-val');
-      var legLogsVal = card.querySelector('#wbs-storage-leg-logs-val');
-      var legBackupsVal = card.querySelector('#wbs-storage-leg-backups-val');
-      var legClientVal = card.querySelector('#wbs-storage-leg-client-val');
       var statusEl = card.querySelector('#wbs-storage-status');
       var clientStatus = card.querySelector('#wbs-storage-client-status');
       var clientDetail = card.querySelector('#wbs-storage-client-detail');
+      var clientVal = card.querySelector('#wbs-storage-client-val');
       var clientRetry = card.querySelector('#wbs-storage-client-retry');
       var gotoBtn = card.querySelector('#wbs-storage-goto-sessions');
       var pollTimer = null;
       var autoTimer = null;
       var refreshBusy = false;
+      var calculating = false;
       var disposed = false;
-      var mask = null;
-      var refs = null;
       var lastData = null;
       var lastError = '';
       // 客户端数据行状态：scanning/ok/error，用显式状态判断重试入口 不再依赖文案正则
       var clientState = 'scanning';
-      var returnFocus = null;
       var AUTO_REFRESH_MS = 30000;
-      var MANAGE_ROWS = [
-        { kind: 'temp', category: 'clientTemp', name: '用户的临时文件', desc: '仅清理 7 天未修改的临时项目 保留近期文件和更新缓存' },
-        { kind: 'logs', category: 'logs', name: '日志', desc: '仅清理旧轮转日志和过期更新日志' },
-        { kind: 'backups', category: 'backups', name: '备份', desc: '仅清理旧会话同步备份 保留待恢复备份和最近一份' },
+      // 三类可清理项直接以主行呈现在存储卡内 清理按钮就地打开确认框
+      var CLEAN_ROWS = [
+        { kind: 'temp', category: 'clientTemp' },
+        { kind: 'logs', category: 'logs' },
+        { kind: 'backups', category: 'backups' },
       ];
+      var rowRefs = {};
+      CLEAN_ROWS.forEach(function (row) {
+        rowRefs[row.kind] = {
+          row: card.querySelector('#wbs-storage-row-' + row.kind),
+          sub: card.querySelector('#wbs-storage-row-' + row.kind + '-sub'),
+          val: card.querySelector('#wbs-storage-row-' + row.kind + '-val'),
+          clean: card.querySelector('#wbs-storage-row-' + row.kind + '-clean'),
+          retry: card.querySelector('#wbs-storage-row-' + row.kind + '-retry'),
+        };
+      });
       function size(bytes) {
         var n = Math.max(0, Number(bytes) || 0);
         if (n >= 1073741824) return (n / 1073741824).toFixed(1) + ' GB';
@@ -33170,10 +33302,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       function renderClientData(data) {
         if (!clientStatus) return;
+        if (calculating) {
+          clientState = 'scanning';
+          clientStatus.textContent = '';
+          setText(clientDetail, '');
+          setText(clientVal, wbsCleanupTr('计算中'));
+          showRetry(clientRetry, false);
+          return;
+        }
         if (!data || (data.scanning && !data.updatedAt)) {
           clientState = 'scanning';
-          clientStatus.textContent = wbsCleanupTr('正在统计客户端数据');
+          clientStatus.textContent = '';
           setText(clientDetail, '');
+          setText(clientVal, wbsCleanupTr('计算中'));
           showRetry(clientRetry, false);
           return;
         }
@@ -33181,12 +33322,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           clientState = 'error';
           clientStatus.textContent = wbsCleanupTr('统计失败 请重新刷新');
           setText(clientDetail, '');
+          setText(clientVal, wbsCleanupTr('统计失败'));
           showRetry(clientRetry, true);
           return;
         }
         clientState = 'ok';
-        clientStatus.textContent = wbsCleanupTr('占用 ' + size(data.bytes) + ' 共 ' + (Number(data.files) || 0) + ' 个文件') +
-          (data.incomplete ? wbsCleanupTr(' 统计不完整') : '');
+        clientStatus.textContent = '';
+        setText(clientVal, size(data.bytes));
         var transcripts = data.transcripts || {};
         var ancillary = data.ancillary || {};
         setText(clientDetail, wbsCleanupTr('会话转录 ' + size(transcripts.bytes) + ' 附属数据 ' + size(ancillary.bytes)));
@@ -33194,74 +33336,59 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       function hideBreakdown() {
         if (breakdownEl) breakdownEl.style.display = 'none';
-        if (pctEl) { pctEl.style.display = 'none'; pctEl.textContent = ''; }
       }
       function setBreakdownSeg(el, bytes, sum) {
         if (!el) return;
         var pct = sum > 0 ? Math.max(0, Math.min(100, bytes / sum * 100)) : 0;
         el.style.width = pct.toFixed(2) + '%';
       }
-      function setBreakdownLeg(legEl, valEl, bytes) {
-        if (valEl) valEl.textContent = size(bytes);
-        if (legEl) legEl.style.opacity = bytes > 0 ? '' : '0.5';
-      }
-      // 四类构成堆叠条以当前程序占用合计为分母；左上角文字显示合计占整块磁盘的百分比
-      function renderBreakdown(values, disk) {
+      // 四类构成堆叠条以当前程序占用合计为分母
+      function renderBreakdown(values) {
         if (!breakdownEl) return;
         if (!(values.total > 0)) { hideBreakdown(); return; }
         breakdownEl.style.display = '';
-        var diskTotal = Number(disk && disk.totalBytes) || 0;
-        if (pctEl) {
-          if (diskTotal > 0) {
-            var pct = values.total / diskTotal * 100;
-            if (!isFinite(pct) || pct < 0) pct = 0;
-            pctEl.style.display = '';
-            pctEl.textContent = wbsCleanupTr('占据磁盘 ' + pct.toFixed(1) + '%');
-          } else {
-            pctEl.style.display = 'none';
-            pctEl.textContent = '';
-          }
-        }
         setBreakdownSeg(segTemp, values.temp, values.total);
         setBreakdownSeg(segLogs, values.logs, values.total);
         setBreakdownSeg(segBackups, values.backups, values.total);
         setBreakdownSeg(segClient, values.client, values.total);
-        if (legTemp) legTemp.style.display = values.tempSupported ? '' : 'none';
-        setBreakdownLeg(legTemp, legTempVal, values.temp);
-        setBreakdownLeg(legLogs, legLogsVal, values.logs);
-        setBreakdownLeg(legBackups, legBackupsVal, values.backups);
-        setBreakdownLeg(legClient, legClientVal, values.client);
+      }
+      function renderCalculating() {
+        setText(totalEl, wbsCleanupTr('计算中'));
+        hideBreakdown();
+        setStatus('');
+        renderClientData(lastData && lastData.categories && lastData.categories.clientData);
+        renderRows();
       }
       function renderOverview(data, silent) {
         lastData = data;
         lastError = '';
         var categories = data && data.categories || {};
+        if (data && data.refreshing) {
+          // 刷新期间合计与四个项目统一显示计算中 完成后一次性恢复数值
+          calculating = true;
+          renderCalculating();
+          schedulePoll(silent);
+          return;
+        }
+        calculating = false;
         var values = categoryBytes(categories);
         renderClientData(categories.clientData);
-        if (data && data.refreshing && !data.updatedAt) {
-          setText(totalEl, wbsCleanupTr('正在统计'));
-          hideBreakdown();
-        } else {
-          setText(totalEl, size(values.total));
-          renderBreakdown(values, data && data.disk);
-        }
-        if (data && data.refreshing) {
-          if (!silent) setStatus(wbsCleanupTr('正在统计'));
-          schedulePoll(silent);
-        } else {
-          setStatus('');
-          if (refreshBusy) setRefreshBusy(false);
-        }
-        if (mask) renderManage();
+        setText(totalEl, size(values.total));
+        renderBreakdown(values);
+        setStatus('');
+        if (refreshBusy) setRefreshBusy(false);
+        renderRows();
       }
       function failClientScan() {
         if (clientState !== 'scanning') return;
         clientState = 'error';
         if (clientStatus) clientStatus.textContent = wbsCleanupTr('统计失败 请重新刷新');
         setText(clientDetail, '');
+        setText(clientVal, wbsCleanupTr('统计失败'));
         showRetry(clientRetry, true);
       }
       function renderFailure(message, category) {
+        calculating = false;
         lastError = message || wbsCleanupTr('统计失败 请重新刷新');
         if (refreshBusy) setRefreshBusy(false);
         // 客户端数据单项重试或整体刷新失败时都要恢复错误文案与重试入口
@@ -33269,20 +33396,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (lastData) {
           // 已有上次结果时保留数字 只提示本次刷新失败
           setStatus(lastError);
-          if (mask) renderManage();
+          renderRows();
           return;
         }
         setText(totalEl, wbsCleanupTr('统计失败'));
         hideBreakdown();
         setStatus(lastError);
-        if (mask) renderManage();
+        renderRowsFailure();
       }
       function schedulePoll(silent) {
         if (disposed || pollTimer || typeof setTimeout !== 'function') return;
         pollTimer = setTimeout(function () {
           pollTimer = null;
           load(false, undefined, silent);
-        }, 1200);
+        }, 400);
       }
       function load(refresh, category, silent) {
         if (disposed) return;
@@ -33297,40 +33424,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           renderFailure((error && error.message) || '', category);
         });
       }
-      function buildManageHtml() {
-        var rows = MANAGE_ROWS.map(function (row) {
-          return '<div class="wbs-storage-manage-row" id="wbs-storage-m-' + row.kind + '">' +
-            '<div class="wbs-storage-manage-rowhead"><span class="wbs-storage-manage-name">' + row.name + '</span>' +
-              '<span class="wbs-storage-manage-actions">' +
-                '<button type="button" class="wbs-storage-retry" id="wbs-storage-m-' + row.kind + '-retry" data-storage-action="retry" data-storage-kind="' + row.kind + '" style="display:none">重试</button>' +
-                '<button type="button" class="wbs-modal-btn wbs-modal-ok" id="wbs-storage-m-' + row.kind + '-clean" data-storage-action="clean" data-storage-kind="' + row.kind + '" disabled>一键清理</button>' +
-              '</span></div>' +
-            '<div class="wbs-storage-manage-size" id="wbs-storage-m-' + row.kind + '-size" role="status" aria-live="polite">正在统计</div>' +
-            '<div class="wbs-pcard-sub" id="wbs-storage-m-' + row.kind + '-status"></div>' +
-            '<div class="wbs-pcard-sub">' + row.desc + '</div>' +
-          '</div>';
-        }).join('');
-        return '<div class="wbs-modal wbs-storage-manage-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-storage-manage-title">' +
-          '<div class="wbs-storage-manage-head"><div class="wbs-modal-title wbs-storage-manage-title" id="wbs-storage-manage-title">存储空间</div>' +
-            '<button type="button" class="wbs-storage-manage-close" data-storage-action="close" aria-label="关闭" title="关闭">&#215;</button></div>' +
-          '<div class="wbs-storage-manage-body">' + rows + '</div>' +
-        '</div>';
-      }
-      function bindManageRefs() {
-        refs = {};
-        if (!mask) return;
-        MANAGE_ROWS.forEach(function (row) {
-          refs[row.kind] = {
-            row: mask.querySelector('#wbs-storage-m-' + row.kind),
-            size: mask.querySelector('#wbs-storage-m-' + row.kind + '-size'),
-            status: mask.querySelector('#wbs-storage-m-' + row.kind + '-status'),
-            retry: mask.querySelector('#wbs-storage-m-' + row.kind + '-retry'),
-            clean: mask.querySelector('#wbs-storage-m-' + row.kind + '-clean'),
-          };
-        });
-      }
-      function renderManageRow(row, data, unsupported) {
-        var r = refs && refs[row.kind];
+      // 三类可清理项以主行常驻存储卡：名称、摘要、占用与就地清理按钮
+      function renderCategoryRow(row, data, unsupported) {
+        var r = rowRefs[row.kind];
         if (!r) return;
         if (unsupported) {
           if (r.row) r.row.style.display = 'none';
@@ -33339,21 +33435,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return;
         }
         if (r.row) r.row.style.display = '';
-        if (!data || (data.scanning && !data.updatedAt)) {
-          setText(r.size, wbsCleanupTr('正在统计'));
-          setText(r.status, '');
+        if (calculating || !data || (data.scanning && !data.updatedAt)) {
+          setText(r.val, wbsCleanupTr('计算中'));
+          setText(r.sub, '');
           if (r.clean) r.clean.disabled = true;
           showRetry(r.retry, false);
           return;
         }
         if (data.error && !data.updatedAt) {
-          setText(r.size, wbsCleanupTr('统计失败'));
-          setText(r.status, '');
+          setText(r.val, wbsCleanupTr('统计失败'));
+          setText(r.sub, '');
           if (r.clean) r.clean.disabled = true;
           showRetry(r.retry, true);
           return;
         }
-        setText(r.size, size(data.bytes));
+        setText(r.val, size(data.bytes));
         var line = wbsCleanupTr('可清理 ' + size(data.cleanableBytes) + ' 共 ' + (Number(data.cleanableCount) || 0) + ' 项');
         if (row.kind === 'temp') {
           if (data.incomplete) line += wbsCleanupTr(' 统计不完整 无法读取的项目将保留');
@@ -33366,83 +33462,45 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         } else {
           line += lastResultText(data.lastResult);
         }
-        setText(r.status, line);
+        setText(r.sub, line);
         if (r.clean) r.clean.disabled = false;
         showRetry(r.retry, false);
       }
-      function renderManage() {
-        if (!mask || !refs) return;
+      function renderRows() {
         var categories = lastData && lastData.categories || null;
-        MANAGE_ROWS.forEach(function (row) {
-          var r = refs[row.kind];
+        CLEAN_ROWS.forEach(function (row) {
+          var r = rowRefs[row.kind];
           if (!r) return;
           if (!categories) {
-            var failed = !!lastError;
-            if (r.row) r.row.style.display = '';
-            setText(r.size, wbsCleanupTr(failed ? '统计失败' : '正在统计'));
-            setText(r.status, '');
+            setText(r.val, wbsCleanupTr('计算中'));
+            setText(r.sub, '');
             if (r.clean) r.clean.disabled = true;
-            showRetry(r.retry, failed);
+            showRetry(r.retry, false);
             return;
           }
           var data = categories[row.category];
-          renderManageRow(row, data, row.kind === 'temp' && !!data && data.supported === false);
+          renderCategoryRow(row, data, row.kind === 'temp' && !!data && data.supported === false);
         });
       }
-      function closeManage() {
-        if (!mask) return;
-        var node = mask;
-        mask = null;
-        refs = null;
-        if (node.remove) node.remove();
-        if (returnFocus && typeof returnFocus.focus === 'function') {
-          try { returnFocus.focus(); } catch (_) {}
-        }
-      }
-      function openManage() {
-        if (disposed || mask) return;
-        returnFocus = manageBtn;
-        mask = document.createElement('div');
-        mask.className = 'wbs-modal-mask wbs-modal-mask-panel wbs-storage-manage-mask';
-        mask.innerHTML = buildManageHtml();
-        ['pointerdown', 'mousedown', 'mouseup', 'pointerup', 'wheel'].forEach(function (name) {
-          mask.addEventListener(name, function (event) { event.stopPropagation(); });
-        });
-        mask.addEventListener('click', function (event) {
-          event.stopPropagation();
-          var target = event.target;
-          var action = target && target.getAttribute ? target.getAttribute('data-storage-action') : '';
-          if (target === mask || action === 'close') { closeManage(); return; }
-          if (!action) return;
-          var kind = target.getAttribute('data-storage-kind') || '';
-          if (action === 'retry') {
-            var row = null;
-            for (var i = 0; i < MANAGE_ROWS.length; i++) { if (MANAGE_ROWS[i].kind === kind) row = MANAGE_ROWS[i]; }
-            if (!row) return;
-            if (refs && refs[kind]) showRetry(refs[kind].retry, false);
-            load(true, row.category);
-            return;
+      function renderRowsFailure() {
+        CLEAN_ROWS.forEach(function (row) {
+          var r = rowRefs[row.kind];
+          if (!r) return;
+          if (row.kind === 'temp') {
+            var tempData = lastData && lastData.categories && lastData.categories.clientTemp;
+            if (tempData && tempData.supported === false) {
+              if (r.row) r.row.style.display = 'none';
+              return;
+            }
           }
-          if (action === 'clean' && refs && refs[kind]) {
-            openStorageConfirm(kind, refs[kind].clean);
-          }
+          if (r.row) r.row.style.display = '';
+          setText(r.val, wbsCleanupTr('统计失败'));
+          setText(r.sub, '');
+          if (r.clean) r.clean.disabled = true;
+          showRetry(r.retry, true);
         });
-        mask.addEventListener('keydown', function (event) {
-          event.stopPropagation();
-          if (event.key === 'Escape') { event.preventDefault(); closeManage(); }
-        });
-        var hostPanel = root && typeof root.querySelector === 'function' ? root.querySelector('.wbs-panel') : null;
-        var mount = hostPanel || (typeof root !== 'undefined' ? root : null) || document.body;
-        mount.appendChild(mask);
-        applyI18n(mask);
-        bindManageRefs();
-        lastError = '';
-        renderManage();
-        var firstButton = mask.querySelector('button');
-        if (firstButton && typeof firstButton.focus === 'function') firstButton.focus();
-        // 进入管理即重新统计一次 拿到最新占用与可清理清单
-        load(true);
       }
+      // 三行清理与重试按钮在卡内直接绑定 openStorageConfirm 不再弹出管理弹窗
       function openStorageConfirm(kind, button) {
         if (!button || button.disabled) return;
         var endpoint = kind === 'logs' ? '/api/storage/logs/cleanup'
@@ -33455,7 +33513,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var itemPrefix = kind === 'logs' ? '旧日志 ' : kind === 'backups' ? '旧备份 ' : '临时项目 ';
         var failText = kind === 'logs' ? '清理旧日志失败 请重试'
           : kind === 'backups' ? '清理旧备份失败 请重试' : '清理临时文件失败 请重试';
-        var original = wbsCleanupTr('一键清理');
+        // 行内按钮常态文案为「清理」 结束后沿用点击前文案 避免覆盖英文环境译文
+        var original = (button.textContent || '').trim() || wbsCleanupTr('清理');
         function payload(confirm) {
           var body = confirm ? { confirm: true } : { preview: true };
           if (kind === 'backups') { body.keepCount = 1; body.maxAgeDays = 30; }
@@ -33528,17 +33587,29 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           toast('读取清理清单失败 ' + ((error && error.message) || error), true, root);
         });
       }
-      if (manageBtn) manageBtn.addEventListener('click', openManage);
+      CLEAN_ROWS.forEach(function (row) {
+        var r = rowRefs[row.kind];
+        if (r && r.clean) r.clean.addEventListener('click', function () {
+          openStorageConfirm(row.kind, r.clean);
+        });
+        if (r && r.retry) r.retry.addEventListener('click', function () {
+          showRetry(r.retry, false);
+          load(true, row.category);
+        });
+      });
       if (refreshBtn) refreshBtn.addEventListener('click', function () {
         if (disposed || refreshBusy) return;
         setRefreshBusy(true);
+        calculating = true;
+        renderCalculating();
         load(true);
       });
       if (clientRetry) clientRetry.addEventListener('click', function () {
         showRetry(clientRetry, false);
         clientState = 'scanning';
-        if (clientStatus) clientStatus.textContent = wbsCleanupTr('正在统计客户端数据');
+        if (clientStatus) clientStatus.textContent = '';
         setText(clientDetail, '');
+        setText(clientVal, wbsCleanupTr('计算中'));
         load(true, 'clientData');
       });
       if (gotoBtn) gotoBtn.addEventListener('click', function () {
@@ -33548,11 +33619,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         disposed = true;
         if (pollTimer && typeof clearTimeout === 'function') { clearTimeout(pollTimer); pollTimer = null; }
         if (autoTimer && typeof clearInterval === 'function') { clearInterval(autoTimer); autoTimer = null; }
-        if (mask) {
-          if (mask.remove) mask.remove();
-          mask = null;
-          refs = null;
-        }
       });
       load(false);
       // 默认自动刷新：电脑页可见时静默重新统计，切走页签或面板收起时跳过
@@ -33560,7 +33626,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         autoTimer = setInterval(function () {
           if (disposed || !pageActive()) return;
           if (pollTimer || refreshBusy) return;
-          load(true, undefined, true);
+          // 自动刷新只读取缓存概览 过期由服务端后台静默重扫 避免每 30 秒强制全盘扫描
+          load(false, undefined, true);
         }, AUTO_REFRESH_MS);
       }
     }
@@ -39742,6 +39809,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (pcPane) {
             var r = pcPane.querySelector('input[name="wbs-sleep-mode"][value="' + d.mode + '"]');
             if (r) r.checked = true;
+            syncSleepSegActive();
             if (displaySleepSwitch) displaySleepSwitch.checked = !!d.displaySleep;
             // 允许显示器休眠仅在「持续禁止休眠」下展示，其余模式（含 until-done）不展示
             var drow = pcPane.querySelector('#wbs-display-sleep-row');
@@ -43978,28 +44046,65 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     /* 电脑页签：电脑休眠与内存资源两大独立主题框 */
     '.wbs-pc-box{padding:0;overflow:hidden;border-radius:14px;margin-bottom:8px;border:1px solid var(--wb-border-default,#e5e5e5);background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 32%,transparent);box-shadow:0 1px 3px color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 5%,transparent)}',
     '.wbs-pc-box-head{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid var(--wb-border-subtle,#f0f0f0);background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 55%,transparent)}',
-    '.wbs-pc-box-head::before{content:"";width:3px;height:15px;border-radius:2px;background:var(--wb-button-primary-bg,#1f1f1f);flex:0 0 3px}',
-    '.wbs-pc-box-title{font-size:14px;font-weight:700;letter-spacing:.2px;line-height:1.3;color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-pc-box-body{padding:8px 12px}',
-    /* 电脑休眠三模式选择 */
-    '.wbs-sleep-modes{display:flex;flex-direction:column;gap:4.4px;margin-bottom:5px}',
-    /* 允许显示器睡眠：仅「持续禁止睡眠」选中时在其下方展开，整体再缩进两格，圆形选择器在文字左侧 */
-    '.wbs-display-sleep-row{margin:-2px 0 0;padding:3px 10px 3px 39px}',
-    '.wbs-display-sleep-option{display:flex;align-items:flex-start;gap:8px;min-width:0;cursor:pointer;color:var(--wb-color-text-secondary,#444)}',
-    '.wbs-display-radio{-webkit-appearance:none;appearance:none;width:13px;height:13px;margin:1px 0 0;flex:0 0 auto;border:1px solid var(--wb-border-strong,#8a8a8a);border-radius:50%;background:transparent;cursor:pointer;position:relative;box-sizing:border-box}',
-    '.wbs-display-radio:checked{border-color:var(--wb-button-primary-bg,#1f1f1f)}',
-    '.wbs-display-radio:checked::after{content:"";position:absolute;inset:2px;border-radius:50%;background:var(--wb-button-primary-bg,#1f1f1f)}',
-    '.wbs-display-radio:hover{border-color:var(--wb-button-primary-bg,#1f1f1f)}',
-    '.wbs-display-radio:focus-visible{outline:2px solid var(--wb-button-primary-bg,#1f1f1f);outline-offset:2px}',
-    '.wbs-sleep-mode{display:flex;align-items:center;gap:8px;padding:5px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:10px;cursor:pointer;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 30%,transparent);transition:all .15s}',
-    '.wbs-sleep-mode:hover{border-color:var(--wb-border-strong,#bbb)}',
-    '.wbs-sleep-mode:has(input:checked){border-color:var(--wb-button-primary-bg,#1f1f1f);background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 8%,transparent)}',
-    '.wbs-sleep-mode input{accent-color:var(--wb-button-primary-bg,#1f1f1f);margin:0;flex-shrink:0}',
-    '.wbs-sleep-mode-name{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);white-space:nowrap}',
+    '.wbs-pc-box-head::before{content:"";width:3px;height:13px;border-radius:2px;background:var(--wb-button-primary-bg,#1f1f1f);flex:0 0 3px}',
+    '.wbs-pc-box-title{font-size:12px;font-weight:700;letter-spacing:.2px;line-height:1.3;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-pc-box-body{padding:8px 12px 10px}',
+    /* 电脑睡眠三模式：复用主题分段切换样式（.wbs-theme-seg/.wbs-theme-opt），保留图标 */
+    '.wbs-sleep-seg{flex-wrap:nowrap;margin-bottom:0}',
+    '.wbs-sleep-seg .wbs-sleep-mode{flex:1 1 0;min-width:0;display:inline-flex;align-items:center;justify-content:center;gap:6px;padding:6px 8px}',
+    '.wbs-sleep-ico{width:16px;height:16px;flex:0 0 16px;display:inline-flex;align-items:center;justify-content:center;color:currentColor}',
+    '.wbs-sleep-ico svg{width:14px;height:14px;display:block}',
+    '.wbs-sleep-mode-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    /* 允许显示器睡眠：仅「持续禁止睡眠」选中时在分段切换下方展开，开关在文字左侧 */
+    '.wbs-display-sleep-row{display:flex;align-items:center;gap:8px;margin:8px 0 0;padding:6px 10px;border:1px solid var(--wb-border-subtle,#f0f0f0);border-radius:10px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 45%,transparent);cursor:pointer;transition:background-color .15s,border-color .15s}',
+    '.wbs-display-sleep-row:hover{background:var(--wb-bg-hover,#f5f5f5);border-color:var(--wb-border-default,#e5e5e5)}',
+    '.wbs-display-sleep-row .wbs-switch{width:34px;height:19px}',
+    '.wbs-display-sleep-row .wbs-switch-slider:before{width:15px;height:15px}',
+    '.wbs-display-sleep-row .wbs-switch input:checked + .wbs-switch-slider:before{transform:translateX(15px)}',
+    '.wbs-display-name{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);white-space:nowrap;cursor:pointer}',
+    /* 睡眠说明浮层：复用统一悬浮样式 .wbs-telemetry-tooltip，固定定位在对应按钮上方 */
+    '.wbs-telemetry-tooltip.wbs-sleep-hint{position:fixed;z-index:2147483647;box-sizing:border-box;width:max-content;max-width:min(255px,calc(100vw - 16px));font-size:12px;line-height:1.5;transform:none;overflow-wrap:anywhere;white-space:normal}',
+    '.wbs-telemetry-tooltip.wbs-sleep-hint.is-visible{opacity:1;visibility:visible;transform:none}',
     /* 休眠监控状态行：仅在持续禁止休眠异常或会话结束后自动睡眠时显示文字 */
     '.wbs-sleep-status{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666);margin:0 0 6px;padding:0 2px;overflow-wrap:anywhere}',
     '.wbs-sleep-status.is-warn{color:var(--wb-color-error,#d93026)}',
-    '.wbs-sleep-note{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#7a7a7a);padding:0 2px}',
+    /* 存储占用 v4：更紧凑的卡片、单行清理项、统一的细图标与自身中心旋转刷新 */
+    '.wbs-storage-card .wbs-pc-box-head{padding:6px 12px}',
+    '.wbs-storage-card .wbs-pc-box-body{padding:6px 10px 8px}',
+    '.wbs-storage-topline{display:flex;align-items:center;gap:8px;margin-bottom:6px}',
+    '.wbs-storage-title{font-size:12px;line-height:1.4;font-weight:500;color:var(--wb-color-text-secondary,#666);margin-right:auto}',
+    '.wbs-storage-card .wbs-storage-total{font-size:18px;line-height:1.15;letter-spacing:-.2px;margin:0;font-variant-numeric:tabular-nums}',
+    '.wbs-storage-breakdown{margin-top:0}',
+    '.wbs-storage-card .wbs-storage-bar{width:100%;max-width:none;flex:none;height:4px}',
+    '.wbs-storage-refresh{width:20px;height:20px;color:var(--wb-color-text-secondary,#666)}',
+    '.wbs-storage-refresh svg{display:block;width:18px;height:18px;transform-origin:50% 50%}',
+    '.wbs-storage-refresh.is-busy svg{animation:wbs-storage-spin .8s linear infinite}',
+    '.wbs-storage-rows{list-style:none;margin:6px 0 0;padding:0;display:flex;flex-direction:column;gap:0}',
+    '.wbs-storage-row{display:flex;align-items:center;gap:8px;padding:4px 6px;border:1px solid transparent;border-radius:8px;transition:background-color .15s,border-color .15s}',
+    '.wbs-storage-row:hover{background:var(--wb-bg-hover,#f5f5f5);border-color:var(--wb-border-subtle,#f0f0f0)}',
+    '.wbs-storage-ico{width:24px;height:24px;flex:0 0 24px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center}',
+    '.wbs-storage-ico svg{width:13px;height:13px;display:block}',
+    '.wbs-ico-temp{background:#e7f0fe;color:#3a72c2}',
+    '.wbs-ico-logs{background:#faf0db;color:#96691c}',
+    '.wbs-ico-backups{background:#e4f5eb;color:#2c7a50}',
+    '.wbs-ico-client{background:#f0eafb;color:#674ba0}',
+    'html.cb-dark .wbs-ico-temp,html[data-theme="dark"] .wbs-ico-temp,body[data-vscode-theme-name*="dark" i] .wbs-ico-temp{background:rgba(156,195,242,.15);color:#9cc3f2}',
+    'html.cb-dark .wbs-ico-logs,html[data-theme="dark"] .wbs-ico-logs,body[data-vscode-theme-name*="dark" i] .wbs-ico-logs{background:rgba(243,204,143,.15);color:#f3cc8f}',
+    'html.cb-dark .wbs-ico-backups,html[data-theme="dark"] .wbs-ico-backups,body[data-vscode-theme-name*="dark" i] .wbs-ico-backups{background:rgba(159,217,184,.15);color:#9fd9b8}',
+    'html.cb-dark .wbs-ico-client,html[data-theme="dark"] .wbs-ico-client,body[data-vscode-theme-name*="dark" i] .wbs-ico-client{background:rgba(201,184,232,.15);color:#c9b8e8}',
+    '.wbs-storage-row-main{display:flex;flex-direction:row;align-items:baseline;gap:6px;min-width:0;flex:1 1 auto;overflow:hidden}',
+    '.wbs-storage-row-name{font-size:12px;font-weight:600;line-height:1.35;color:var(--wb-color-text-primary,#1f1f1f);flex:0 0 auto;white-space:nowrap}',
+    '.wbs-storage-row-sub{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666);font-variant-numeric:tabular-nums;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-storage-row-size{font-size:12px;line-height:1.3;font-weight:600;letter-spacing:-.01em;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;white-space:nowrap;flex:0 0 auto;min-width:56px;text-align:right}',
+    '.wbs-storage-row .wbs-storage-clean{min-width:34px;padding:2px 6px;font-size:12px;line-height:1.4;flex:0 0 auto;text-align:center;border-color:transparent;background:transparent;color:var(--wb-color-text-secondary,#666);box-shadow:none}',
+    '.wbs-storage-row .wbs-storage-clean:hover:not(:disabled){background:var(--wb-bg-hover,#f5f5f5);border-color:var(--wb-border-subtle,#f0f0f0);color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-storage-row .wbs-storage-clean:disabled{opacity:.45}',
+    '.wbs-storage-row .wbs-storage-retry{font-size:12px;line-height:1.3;padding:2px 6px;flex:0 0 auto;text-decoration:none}',
+    '.wbs-storage-row .wbs-storage-retry:hover{text-decoration:underline}',
+    '.wbs-storage-client-detail{color:var(--wb-color-text-secondary,#666)}',
+    '.wbs-storage-row-sub:empty{display:none}',
+    '.wbs-storage-status-line{margin:5px 2px 0}',
+    '@media (max-width:560px){.wbs-storage-row{flex-wrap:wrap;gap:6px}.wbs-storage-row-main{flex-wrap:wrap;gap:2px 6px}.wbs-storage-row-sub{white-space:normal}.wbs-storage-row-size{margin-left:30px}.wbs-storage-row .wbs-storage-clean{margin-left:auto}}',
     /* 关于页：项目信息卡（名字/标语/原理徽章/介绍 + 支持项目入口 + 版本） */
     '.wbs-about-hero{display:flex;flex-direction:column;align-items:center;gap:8px;padding:20px 16px 16px}',
     '.wbs-about-brand{display:inline-flex;align-items:center;gap:8px;min-width:0}.wbs-about-logo{display:block;width:32px;height:32px;flex:0 0 32px;border-radius:9px;object-fit:cover;box-shadow:0 0 0 1px var(--wb-border-subtle,rgba(0,0,0,.08))}',
@@ -44030,6 +44135,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-fork-tooltip{position:fixed;z-index:2147483647;box-sizing:border-box;width:max-content;max-width:min(255px,calc(100vw - 16px));transform:none;overflow-wrap:anywhere;white-space:normal}.wbs-fork-tooltip.is-visible{opacity:1;visibility:visible;transform:none}',
     '.wbs-fork-tooltip-title{display:block;font-size:13px;font-weight:600;line-height:1.35}.wbs-fork-tooltip-description{display:block;margin-top:3px;font-size:12px;line-height:1.5}',
     'html.cb-dark .wbs-fork-tooltip,html[data-theme="dark"] .wbs-fork-tooltip,body[data-vscode-theme-name*="dark" i] .wbs-fork-tooltip{background:var(--wb-bg-popover,#202126);color:var(--wb-color-text-primary,#f2f3f5);border-color:var(--wb-border-default,rgba(255,255,255,.16));box-shadow:0 6px 18px rgba(0,0,0,.4)}',
+    'html.cb-dark .wbs-sleep-hint,html[data-theme="dark"] .wbs-sleep-hint,body[data-vscode-theme-name*="dark" i] .wbs-sleep-hint{background:var(--wb-bg-popover,#202126);color:var(--wb-color-text-primary,#f2f3f5);border-color:var(--wb-border-default,rgba(255,255,255,.16));box-shadow:0 6px 18px rgba(0,0,0,.4)}',
     '.wbs-telemetry-switch{flex:0 0 36px}',
     '.wbs-telemetry-status{margin-top:5px;font-size:10px;color:var(--wb-button-primary-bg,#1f1f1f);font-weight:600}',
     '.wbs-telemetry-status.is-off{color:var(--wb-icon-tertiary,#999);font-weight:500}',
@@ -44497,6 +44603,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-session-usage-popover.is-context-collapsed .wbs-session-usage-hero-side{flex-direction:row;align-items:center;justify-content:flex-start;gap:8px;padding-right:22px}',
     '.wbs-session-usage-popover.is-context-collapsed .wbs-session-usage-hero-head{transition:none;transform:none}',
     '.wbs-session-usage-popover.is-context-collapsed .wbs-session-usage-hero-pct-roll{font-size:14px;line-height:1.2;letter-spacing:.02em}',
+    // 折叠成单行后标题与数字同排：标题基础样式带 align-self:flex-start（窄窗档是 start）会贴顶，
+    // 数字却按父级 align-items:center 居中，两者不在一条水平线。四层选择器压过窄窗的 start，
+    // 让标题与数字一起垂直居中；line-height 收到与数字一致，视觉重心再对齐一层。
+    '.wbs-session-usage-popover.is-context-collapsed .wbs-session-usage-hero .wbs-session-usage-hero-label{align-self:center;line-height:1.2}',
     // ===== 宽度分档：与原型 is-narrow / is-wide 对齐 =====
     // 容器查询负责更细的档位，这里补原型按宽度切换的两档完整规则：
     // 窄窗竖排读数、图例三列并隐藏 token 数；宽窗放大读数与图例列宽。

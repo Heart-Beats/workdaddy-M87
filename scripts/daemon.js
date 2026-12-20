@@ -427,6 +427,13 @@ const storageUsage = createStorageUsageService({
   platform: process.platform,
   sharedDataDir: () => sharedDataDir(),
 });
+// 启动后后台预热存储统计缓存，用户打开电脑页与点击清理核对时直接命中缓存毫秒返回。
+try {
+  const storageWarmTimer = setTimeout(() => {
+    try { if (typeof storageUsage.warm === 'function') storageUsage.warm(); } catch (_) {}
+  }, 1200);
+  if (storageWarmTimer.unref) storageWarmTimer.unref();
+} catch (_) {}
 // 自定义头像 → 程序图标：产物落 DATA_DIR/avatar-icon，只改 ico/icns、快捷方式与 .desktop
 const AVATAR_ICON = createAvatarIcon({
   dataDir: DATA_DIR,

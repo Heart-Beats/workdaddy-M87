@@ -86,6 +86,21 @@ test('面板随视口自适应：宽度取 min(720px, 100vw - 24px)，按容器�
     '矮视口压缩头部与标签栏留白');
 });
 
+test('悬浮提示与电脑页正文使用面板统一的 12px 标准字号', () => {
+  assert.match(injectSource, /\.wbs-telemetry-tooltip\.wbs-sleep-hint\{[^']*max-width:min\(255px,calc\(100vw - 16px\)\);font-size:12px;line-height:1\.5/,
+    '电脑页悬浮提示字号 12px 与面板正文一致');
+  assert.match(injectSource, /\.wbs-fork-tooltip-description\{[^']*font-size:12px;line-height:1\.5/,
+    '复用既有悬浮说明 12px 标准');
+  for (const [selector, label] of [
+    ['.wbs-pc-box-title', '电脑页卡片标题'],
+    ['.wbs-display-name', '允许显示器睡眠文字'],
+    ['.wbs-storage-row-name', '存储清理项名称'],
+    ['.wbs-storage-row-size', '存储清理项体积'],
+  ]) {
+    assert.match(injectSource, new RegExp(selector.replace('.', '\\.') + '\\{[^\']*font-size:12px'), `${label}与面板正文一致为 12px`);
+  }
+});
+
 test('面板与卡片共用同一套间距和圆角节奏', () => {
   assert.match(injectSource, /\.wbs-head\{[^']*padding:12px 16px 10px/, '头部留白 12/16/10');
   assert.match(injectSource, /\.wbs-tabs\{[^']*gap:4px;padding:8px 12px 0/, '标签栏间距 4px、内边距 8/12');

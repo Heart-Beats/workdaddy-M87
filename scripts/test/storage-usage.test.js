@@ -619,6 +619,51 @@ test('存储统计服务后台扫描并缓存，清理接口同步刷新对应�
   assert.equal(after.categories.backups.pool.bytes, 60);
 });
 
+test('存储统计缓存落盘后重启毫秒级返回 清理核对命中缓存不再重扫', async (t) => {
+  const dataDir = makeTempDir(t, 'workdaddy-usage-cache-');
+  const systemTemp = makeTempDir(t, 'workdaddy-usage-cache-sys-');
+  const now = Date.now();
+  const old = new Date(now - 40 * DAY);
+  fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
+  touch(path.join(dataDir, 'daemon.log'), 3, old);
+  touch(path.join(dataDir, 'daemon.log.1'), 9, old);
+  const profile = { id: 'workbuddy-cn', kind: 'workbuddy', capabilities: { clientTempCleanup: true } };
+  const options = {
+    dataDir, profile, platform: 'win32', systemTempDir: systemTemp,
+    sharedDataDir: () => dataDir, now: () => now,
+  };
+  const service = storageUsage.createStorageUsageService(options);
+  await service.refresh();
+  const cacheFile = path.join(dataDir, 'storage-usage-cache.json');
+  assert.ok(fs.existsSync(cacheFile), '统计结果与核对清单必须落盘缓存');
+
+  const restarted = storageUsage.createStorageUsageService(options);
+  const overviewStart = process.hrtime.bigint();
+  const overview = plain(restarted.getOverview({}));
+  const overviewMs = Number(process.hrtime.bigint() - overviewStart) / 1e6;
+  assert.equal(overview.refreshing, false, '缓存命中时不应等待后台扫描');
+  assert.equal(overview.categories.logs.cleanableCount, 1);
+  assert.equal(overview.categories.logs.cleanableBytes, 9);
+  assert.equal(overview.categories.logs.bytes, 12);
+  assert.ok(overviewMs < 50, `重启后概览应毫秒级返回，实际 ${overviewMs.toFixed(2)}ms`);
+
+  touch(path.join(dataDir, 'daemon.log.2'), 500, old);
+  const previewStart = process.hrtime.bigint();
+  const preview = plain(restarted.previewLogCleanup());
+  const previewMs = Number(process.hrtime.bigint() - previewStart) / 1e6;
+  assert.equal(preview.cleanableCount, 1, '核对直接复用缓存清单');
+  assert.equal(preview.cleanableBytes, 9);
+  assert.ok(previewMs < 50, `清理核对应毫秒级返回，实际 ${previewMs.toFixed(2)}ms`);
+
+  fs.writeFileSync(cacheFile, '{bad');
+  const warmService = storageUsage.createStorageUsageService(options);
+  warmService.warm();
+  assert.equal(warmService.getOverview({}).categories.logs.scanning, true, '预热会触发后台扫描');
+  const fresh = storageUsage.createStorageUsageService(options);
+  assert.equal(fresh.getOverview({}).refreshing, true, '损坏缓存不影响重新统计');
+  await warmService.refresh();
+});
+
 test('存储统计服务对不支持的临时文件平台与损坏设置给出明确状态', async (t) => {
   assert.throws(() => storageUsage.createStorageUsageService({ dataDir: '' }), /数据目录必须是绝对路径/);
   const dataDir = makeTempDir(t, 'workdaddy-service-unsupported-');
@@ -808,6 +853,80 @@ test('存储统计服务提供临时文件即时清理接口 清理后刷新对�
   assert.equal(after.categories.clientTemp.lastResult.removedBytes, 64);
 });
 
+test('临时文件统计缓存复用未变化旧项 重扫新增与近期项并落盘', async (t) => {
+  const dataDir = makeTempDir(t, 'workdaddy-temp-cache-');
+  const systemTemp = makeTempDir(t, 'workdaddy-temp-cache-sys-');
+  const root = path.join(dataDir, 'client-tmp', 'workbuddy-cn');
+  const old = new Date(Date.now() - 10 * DAY);
+  touch(path.join(root, 'old.tmp'), 50, old);
+  touch(path.join(root, 'fresh.tmp'), 7);
+  const service = storageUsage.createStorageUsageService({
+    dataDir, profile: WB_PROFILE, platform: 'win32', sharedDataDir: dataDir, systemTempDir: systemTemp,
+  });
+  await service.refresh('clientTemp');
+  const first = plain(service.getOverview());
+  assert.equal(first.categories.clientTemp.bytes, 57);
+  assert.equal(first.categories.clientTemp.cleanableCount, 1);
+  const cacheFile = path.join(dataDir, 'client-temp-scan-cache-workbuddy-cn.json');
+  assert.ok(fs.existsSync(cacheFile), '临时文件统计缓存必须落盘');
+
+  touch(path.join(root, 'fresh.tmp'), 20);
+  touch(path.join(root, 'second.tmp'), 30, old);
+  await service.refresh('clientTemp');
+  const second = plain(service.getOverview());
+  assert.equal(second.categories.clientTemp.bytes, 100, '新增旧项与变化的近期项都应更新');
+  assert.equal(second.categories.clientTemp.cleanableCount, 2);
+  assert.equal(second.categories.clientTemp.cleanableBytes, 80);
+
+  fs.unlinkSync(path.join(root, 'old.tmp'));
+  await service.refresh('clientTemp');
+  const third = plain(service.getOverview());
+  assert.equal(third.categories.clientTemp.bytes, 50, '已删除旧项从缓存中移除');
+  assert.equal(third.categories.clientTemp.cleanableCount, 1);
+  assert.equal(third.categories.clientTemp.cleanableBytes, 30);
+});
+
+test('CodeDaddy 多根目录与临时前缀分别统计并独立缓存', async (t) => {
+  const dataDir = makeTempDir(t, 'workdaddy-code-cache-');
+  const systemTemp = makeTempDir(t, 'workdaddy-code-cache-sys-');
+  const dataRoot = makeTempDir(t, 'workdaddy-code-data-');
+  const userDataRoot = makeTempDir(t, 'workdaddy-code-user-');
+  const historyRoot = makeTempDir(t, 'workdaddy-code-history-');
+  const old = new Date(Date.now() - 10 * DAY);
+  touch(path.join(dataRoot, 'projects', 'a.jsonl'), 100);
+  touch(path.join(dataRoot, 'codebuddy.db'), 5);
+  touch(path.join(userDataRoot, 'User', 'settings.json'), 40);
+  touch(path.join(historyRoot, 'h.json'), 10);
+  touch(path.join(dataDir, 'client-tmp', 'codebuddy-cn', 'old.tmp'), 60, old);
+  touch(path.join(systemTemp, 'codebuddy-old.tmp'), 70, old);
+  touch(path.join(systemTemp, 'workbuddy-old.tmp'), 90, old);
+  const profile = {
+    id: 'codebuddy-cn', kind: 'codebuddy',
+    dataRoot, userDataRoot, historyRoot,
+    capabilities: { clientTempCleanup: true },
+  };
+  const service = storageUsage.createStorageUsageService({
+    dataDir, profile, platform: 'win32', sharedDataDir: dataDir, systemTempDir: systemTemp,
+  });
+  await service.refresh();
+  const first = plain(service.getOverview());
+  assert.equal(first.categories.clientData.bytes, 155, 'CodeDaddy 三个根目录都应统计');
+  assert.deepEqual(first.categories.clientData.transcripts, { bytes: 105, files: 2 });
+  assert.deepEqual(first.categories.clientData.ancillary, { bytes: 50, files: 2 });
+  assert.deepEqual(first.categories.clientData.roots.map((r) => r.key), ['dataRoot', 'userDataRoot', 'historyRoot']);
+  assert.equal(first.categories.clientTemp.cleanableBytes, 130, '只统计 CodeDaddy 前缀的临时项');
+  assert.ok(fs.existsSync(path.join(dataDir, 'storage-usage-clientdata-codebuddy-cn.json')));
+  assert.ok(fs.existsSync(path.join(dataDir, 'client-temp-scan-cache-codebuddy-cn.json')));
+  assert.equal(fs.existsSync(path.join(dataDir, 'storage-usage-clientdata-workbuddy-cn.json')), false);
+
+  touch(path.join(userDataRoot, 'User', 'extra.json'), 25);
+  await service.refresh('clientData');
+  const second = plain(service.getOverview());
+  assert.equal(second.categories.clientData.bytes, 180, '未变化根目录复用缓存 变化目录重新统计');
+  assert.deepEqual(second.categories.clientData.ancillary, { bytes: 75, files: 3 });
+  assert.deepEqual(second.categories.clientData.transcripts, { bytes: 105, files: 2 });
+});
+
 function makeUiElement() {
   return {
     textContent: '',
@@ -867,53 +986,52 @@ function overviewFixture(overrides = {}) {
   };
 }
 
-function makeManageMask(calls) {
-  const mask = makeUiElement();
+function makeStorageRowSet() {
   const rows = {};
   for (const kind of ['temp', 'logs', 'backups']) {
-    rows[kind] = {
+    const r = {
       row: makeUiElement(),
-      size: makeUiElement(),
-      status: makeUiElement(),
+      sub: makeUiElement(),
+      val: makeUiElement(),
       retry: makeUiElement(),
       clean: makeUiElement(),
     };
-    rows[kind].retry.style.display = 'none';
-    rows[kind].clean.disabled = true;
-    rows[kind].clean.textContent = '一键清理';
-    rows[kind].size.textContent = '正在统计';
+    r.retry.style.display = 'none';
+    r.clean.disabled = true;
+    r.clean.textContent = '清理';
+    r.val.textContent = '计算中';
+    rows[kind] = r;
   }
-  mask._rows = rows;
-  mask._firstButton = makeUiElement();
-  mask.querySelector = (selector) => {
-    if (selector === 'button') return mask._firstButton;
-    const match = /^#wbs-storage-m-(temp|logs|backups)(?:-(size|status|retry|clean))?$/.exec(selector);
-    if (!match) return null;
-    return rows[match[1]][match[2] || 'row'];
-  };
-  calls.masks.push(mask);
-  return mask;
+  return rows;
 }
 
 function storageUiHarness(options = {}) {
   const ids = [
-    'wbs-storage-card', 'wbs-storage-manage', 'wbs-storage-refresh', 'wbs-storage-total', 'wbs-storage-breakdown',
-    'wbs-storage-disk-pct', 'wbs-storage-bar',
+    'wbs-storage-card', 'wbs-storage-refresh', 'wbs-storage-total', 'wbs-storage-breakdown',
+    'wbs-storage-bar',
     'wbs-storage-seg-temp', 'wbs-storage-seg-logs', 'wbs-storage-seg-backups', 'wbs-storage-seg-client',
-    'wbs-storage-leg-temp', 'wbs-storage-leg-logs', 'wbs-storage-leg-backups', 'wbs-storage-leg-client',
-    'wbs-storage-leg-temp-val', 'wbs-storage-leg-logs-val', 'wbs-storage-leg-backups-val', 'wbs-storage-leg-client-val',
     'wbs-storage-status', 'wbs-storage-client-data', 'wbs-storage-client-status', 'wbs-storage-client-detail',
-    'wbs-storage-client-retry', 'wbs-storage-goto-sessions',
+    'wbs-storage-client-val', 'wbs-storage-client-retry', 'wbs-storage-goto-sessions',
   ];
   const elements = {};
   for (const id of ids) elements[id] = makeUiElement();
-  elements['wbs-storage-total'].textContent = '正在统计';
+  // 三类可清理项以主行常驻存储卡：每行含图标、摘要、体积、重试与就地清理按钮
+  const rows = makeStorageRowSet();
+  for (const kind of ['temp', 'logs', 'backups']) {
+    const r = rows[kind];
+    elements['wbs-storage-row-' + kind] = r.row;
+    elements['wbs-storage-row-' + kind + '-sub'] = r.sub;
+    elements['wbs-storage-row-' + kind + '-val'] = r.val;
+    elements['wbs-storage-row-' + kind + '-clean'] = r.clean;
+    elements['wbs-storage-row-' + kind + '-retry'] = r.retry;
+  }
+  elements['wbs-storage-total'].textContent = '计算中';
   elements['wbs-storage-refresh'].className = 'wbs-storage-refresh';
   elements['wbs-storage-breakdown'].style.display = 'none';
-  elements['wbs-storage-disk-pct'].style.display = 'none';
   elements['wbs-storage-status'].style.display = 'none';
   elements['wbs-storage-client-retry'].style.display = 'none';
-  elements['wbs-storage-client-status'].textContent = '正在统计客户端数据';
+  elements['wbs-storage-client-status'].textContent = '';
+  elements['wbs-storage-client-val'].textContent = '计算中';
   const card = {
     querySelector(selector) { return elements[selector.replace(/^#/, '')] || null; },
   };
@@ -922,20 +1040,14 @@ function storageUiHarness(options = {}) {
   };
   const calls = {
     api: [], toasts: [], confirms: [], disposers: [], timers: [], cleared: [], tabs: [],
-    intervals: [], clearedIntervals: [], masks: [], i18n: [],
-  };
-  const panel = {
-    children: [],
-    appendChild(node) { this.children.push(node); return node; },
+    intervals: [], clearedIntervals: [], i18n: [],
   };
   const sandbox = {
     pcPane,
-    root: { querySelector: (selector) => (selector === '.wbs-panel' ? panel : null) },
+    root: {},
     document: {
-      createElement: (tag) => {
-        assert.equal(tag, 'div', '管理弹窗使用 div 遮罩');
-        return makeManageMask(calls);
-      },
+      hidden: false,
+      createElement: () => makeUiElement(),
       body: { appendChild() {} },
     },
     applyI18n: (value) => calls.i18n.push(value),
@@ -985,42 +1097,15 @@ function storageUiHarness(options = {}) {
   assert.ok(start > 0 && end > start, 'wireStorageUsage 源码必须可定位');
   vm.runInContext(injectSource.slice(start, end), sandbox, { filename: 'inject-storage-usage.js' });
   return {
-    sandbox, calls, elements, card, panel,
-    mask: () => calls.masks[calls.masks.length - 1] || null,
+    sandbox, calls, elements, card, rows,
   };
-}
-
-function openManageDialog(h) {
-  h.elements['wbs-storage-manage'].click();
-  return h.mask();
-}
-
-function manageRow(h, kind) {
-  return h.mask()._rows[kind];
-}
-
-function manageClick(h, action, kind) {
-  const mask = h.mask();
-  assert.ok(mask, '管理弹窗必须处于打开状态');
-  const handler = (mask.handlers.click || [])[0];
-  assert.ok(handler, '管理弹窗必须绑定点击事件');
-  handler({
-    stopPropagation() {},
-    target: {
-      getAttribute(name) {
-        if (name === 'data-storage-action') return action;
-        if (name === 'data-storage-kind') return kind || null;
-        return null;
-      },
-    },
-  });
 }
 
 function apiCallsTo(h, url) {
   return h.calls.api.filter((item) => item.url === url);
 }
 
-test('存储占用卡展示当前程序占用合计 四类分段条与占磁盘百分比', async () => {
+test('存储占用卡展示当前程序占用合计 四类分段条与统一清理行', async () => {
   const h = storageUiHarness({ onApi: () => overviewFixture({ clientData: { incomplete: true } }) });
   h.sandbox.wireStorageUsage();
   await flush();
@@ -1028,24 +1113,27 @@ test('存储占用卡展示当前程序占用合计 四类分段条与占磁盘�
   assert.equal(h.calls.api[0].method, 'GET');
   assert.equal(h.elements['wbs-storage-total'].textContent, '25.0 MB', '顶部合计为四类占用之和');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, '');
-  assert.equal(h.elements['wbs-storage-disk-pct'].style.display, '');
-  assert.equal(h.elements['wbs-storage-disk-pct'].textContent, '占据磁盘 25.0%');
   assert.equal(h.elements['wbs-storage-seg-temp'].style.width, '16.00%');
   assert.equal(h.elements['wbs-storage-seg-logs'].style.width, '20.00%');
   assert.equal(h.elements['wbs-storage-seg-backups'].style.width, '28.00%');
   assert.equal(h.elements['wbs-storage-seg-client'].style.width, '36.00%');
-  assert.equal(h.elements['wbs-storage-leg-temp-val'].textContent, '4.0 MB');
-  assert.equal(h.elements['wbs-storage-leg-logs-val'].textContent, '5.0 MB');
-  assert.equal(h.elements['wbs-storage-leg-backups-val'].textContent, '7.0 MB');
-  assert.equal(h.elements['wbs-storage-leg-client-val'].textContent, '9.0 MB');
-  for (const leg of ['temp', 'logs', 'backups', 'client']) {
-    assert.equal(h.elements['wbs-storage-leg-' + leg].style.opacity, '');
+  assert.equal(h.rows.temp.val.textContent, '4.0 MB');
+  assert.equal(h.rows.temp.sub.textContent, '可清理 1.0 MB 共 1 项');
+  assert.equal(h.rows.logs.val.textContent, '5.0 MB');
+  assert.equal(h.rows.logs.sub.textContent, '可清理 2.0 MB 共 2 项');
+  assert.equal(h.rows.backups.val.textContent, '7.0 MB');
+  assert.equal(h.rows.backups.sub.textContent, '可清理 3.0 MB 共 3 项');
+  for (const kind of ['temp', 'logs', 'backups']) {
+    assert.equal(h.rows[kind].clean.disabled, false);
+    assert.equal(h.rows[kind].clean.textContent, '清理');
+    assert.equal(h.rows[kind].retry.style.display, 'none');
+    assert.equal(h.rows[kind].row.style.display, '');
   }
-  assert.equal(h.elements['wbs-storage-leg-temp'].style.display, '');
   assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
   assert.equal(h.elements['wbs-storage-status'].textContent, '');
-  assert.equal(h.elements['wbs-storage-client-status'].textContent, '占用 9.0 MB 共 30 个文件 统计不完整');
+  assert.equal(h.elements['wbs-storage-client-status'].textContent, '', '客户端数据只保留会话转录与附属数据一行');
   assert.equal(h.elements['wbs-storage-client-detail'].textContent, '会话转录 6.0 MB 附属数据 3.0 MB');
+  assert.equal(h.elements['wbs-storage-client-val'].textContent, '9.0 MB', '客户端数据体积与其他清理行同列展示');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none');
   assert.equal(h.calls.disposers.length, 1);
 
@@ -1065,13 +1153,19 @@ test('存储占用卡在后台刷新时轮询并在销毁时清理定时器', as
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  assert.equal(h.elements['wbs-storage-total'].textContent, '正在统计');
+  assert.equal(h.elements['wbs-storage-total'].textContent, '计算中');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, 'none');
-  assert.equal(h.elements['wbs-storage-status'].textContent, '正在统计');
-  assert.equal(h.elements['wbs-storage-status'].style.display, '');
-  assert.equal(h.elements['wbs-storage-client-status'].textContent, '正在统计客户端数据');
+  assert.equal(h.elements['wbs-storage-status'].textContent, '');
+  assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
+  assert.equal(h.elements['wbs-storage-client-status'].textContent, '');
+  assert.equal(h.elements['wbs-storage-client-val'].textContent, '计算中');
+  for (const kind of ['temp', 'logs', 'backups']) {
+    assert.equal(h.rows[kind].val.textContent, '计算中', kind + ' 刷新时显示计算中');
+    assert.equal(h.rows[kind].sub.textContent, '');
+    assert.equal(h.rows[kind].clean.disabled, true);
+  }
   assert.equal(h.calls.timers.length, 1, '后台扫描中安排一次轮询');
-  assert.equal(h.calls.timers[0].ms, 1200);
+  assert.equal(h.calls.timers[0].ms, 400);
   h.calls.disposers[0]();
   assert.deepEqual(h.calls.cleared, [1], '销毁时清理轮询定时器');
   const apiCount = h.calls.api.length;
@@ -1099,10 +1193,18 @@ test('可视化右侧刷新图标立即重新统计 统计中禁用并旋转 完
   assert.match(h.elements['wbs-storage-refresh'].className, /is-busy/, '刷新期间图标旋转');
   assert.equal(h.calls.api[1].url, '/api/storage/overview?refresh=1', '点击刷新强制重新统计');
   await flush();
-  assert.equal(h.elements['wbs-storage-status'].textContent, '正在统计');
+  assert.equal(h.elements['wbs-storage-status'].textContent, '');
+  assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
+  assert.equal(h.elements['wbs-storage-total'].textContent, '计算中', '刷新时合计显示计算中');
+  assert.equal(h.elements['wbs-storage-client-val'].textContent, '计算中', '刷新时客户端数据也显示计算中');
+  for (const kind of ['temp', 'logs', 'backups']) {
+    assert.equal(h.rows[kind].val.textContent, '计算中', '刷新时所有项目都显示计算中');
+    assert.equal(h.rows[kind].sub.textContent, '');
+    assert.equal(h.rows[kind].clean.disabled, true);
+  }
   assert.equal(h.elements['wbs-storage-refresh'].disabled, true, '后台仍在扫描时保持刷新中');
   const poll = h.calls.timers[h.calls.timers.length - 1];
-  assert.equal(poll.ms, 1200);
+  assert.equal(poll.ms, 400);
   poll.fn();
   await flush();
   assert.equal(h.elements['wbs-storage-refresh'].disabled, false, '统计完成后恢复刷新图标');
@@ -1120,7 +1222,7 @@ test('电脑页默认每 30 秒自动刷新 切走页签或隐藏时暂停 销�
   auto.fn();
   await flush();
   assert.equal(h.calls.api.length, before + 1);
-  assert.equal(h.calls.api[before].url, '/api/storage/overview?refresh=1', '自动刷新强制重新统计');
+  assert.equal(h.calls.api[before].url, '/api/storage/overview', '自动刷新读取缓存概览 不强制全盘重扫');
 
   const after = h.calls.api.length;
   h.sandbox.document.hidden = true;
@@ -1143,8 +1245,6 @@ test('磁盘信息缺失或占用为零时隐藏百分比与构成 临时文件�
   await flush();
   assert.equal(noDisk.elements['wbs-storage-total'].textContent, '25.0 MB');
   assert.equal(noDisk.elements['wbs-storage-breakdown'].style.display, '');
-  assert.equal(noDisk.elements['wbs-storage-disk-pct'].style.display, 'none', '磁盘容量不可用时隐藏占磁盘百分比');
-  assert.equal(noDisk.elements['wbs-storage-disk-pct'].textContent, '');
   assert.equal(noDisk.elements['wbs-storage-seg-temp'].style.width, '16.00%');
 
   const zero = storageUiHarness({
@@ -1160,8 +1260,8 @@ test('磁盘信息缺失或占用为零时隐藏百分比与构成 临时文件�
   await flush();
   assert.equal(zero.elements['wbs-storage-total'].textContent, '0.0 MB');
   assert.equal(zero.elements['wbs-storage-breakdown'].style.display, 'none', '占用为零时隐藏构成条');
-  assert.equal(zero.elements['wbs-storage-disk-pct'].style.display, 'none');
-  assert.equal(zero.elements['wbs-storage-client-status'].textContent, '占用 0.0 MB 共 0 个文件');
+  assert.equal(zero.elements['wbs-storage-client-status'].textContent, '');
+  assert.equal(zero.elements['wbs-storage-client-detail'].textContent, '会话转录 0.0 MB 附属数据 0.0 MB');
 
   const noTemp = storageUiHarness({
     onApi: () => overviewFixture({ clientTemp: { supported: false, bytes: 0, cleanableBytes: 0, cleanableCount: 0 } }),
@@ -1169,83 +1269,55 @@ test('磁盘信息缺失或占用为零时隐藏百分比与构成 临时文件�
   noTemp.sandbox.wireStorageUsage();
   await flush();
   assert.equal(noTemp.elements['wbs-storage-total'].textContent, '21.0 MB', '不支持的临时文件不计入合计');
-  assert.equal(noTemp.elements['wbs-storage-leg-temp'].style.display, 'none', '不支持的来源不在图例展示');
+  assert.equal(noTemp.rows.temp.row.style.display, 'none', '不支持的来源直接隐藏临时文件主行');
   assert.equal(noTemp.elements['wbs-storage-seg-temp'].style.width, '0.00%');
   assert.equal(noTemp.elements['wbs-storage-seg-logs'].style.width, '23.81%');
   assert.equal(noTemp.elements['wbs-storage-seg-backups'].style.width, '33.33%');
   assert.equal(noTemp.elements['wbs-storage-seg-client'].style.width, '42.86%');
-  assert.equal(noTemp.elements['wbs-storage-leg-logs-val'].textContent, '5.0 MB');
-  assert.equal(noTemp.elements['wbs-storage-leg-client-val'].textContent, '9.0 MB');
+  assert.equal(noTemp.rows.logs.val.textContent, '5.0 MB');
+  assert.equal(noTemp.rows.backups.val.textContent, '7.0 MB');
+  assert.equal(noTemp.elements['wbs-storage-client-status'].textContent, '');
+  assert.equal(noTemp.elements['wbs-storage-client-detail'].textContent, '会话转录 6.0 MB 附属数据 3.0 MB');
 
-  openManageDialog(noTemp);
-  await flush();
-  assert.equal(manageRow(noTemp, 'temp').row.style.display, 'none', '不支持的平台在弹窗中隐藏临时文件行');
-  assert.equal(manageRow(noTemp, 'temp').clean.disabled, true);
-  assert.equal(manageRow(noTemp, 'logs').clean.disabled, false);
-  assert.equal(manageRow(noTemp, 'backups').clean.disabled, false);
+  assert.equal(noTemp.rows.temp.clean.disabled, true);
+  assert.equal(noTemp.rows.logs.clean.disabled, false);
+  assert.equal(noTemp.rows.backups.clean.disabled, false);
 });
 
-test('点击管理弹出存储空间弹窗并自动重新刷新 三类一键清理行展示体积与可清理项', async () => {
+test('三类清理主行随统计直接渲染 无管理弹窗与图例 清理按钮就地打开确认框', async () => {
   const h = storageUiHarness();
   h.sandbox.wireStorageUsage();
   await flush();
   assert.equal(h.calls.api.length, 1);
+  assert.equal(h.calls.api[0].url, '/api/storage/overview');
+  assert.equal(h.elements['wbs-storage-manage'], undefined, '管理入口已删除');
+  assert.equal(h.elements['wbs-storage-legend'], undefined, '图例节点已删除');
+  assert.equal(h.elements['wbs-storage-leg-temp'], undefined);
 
-  const mask = openManageDialog(h);
-  assert.ok(mask, '点击管理后创建弹窗遮罩');
-  assert.match(mask.className, /wbs-modal-mask/);
-  assert.match(mask.className, /wbs-storage-manage-mask/);
-  assert.equal(h.panel.children.length, 1, '弹窗挂载到面板容器内');
-  assert.equal(h.panel.children[0], mask);
-  assert.match(mask.innerHTML, /存储空间/);
-  assert.match(mask.innerHTML, /用户的临时文件/);
-  assert.match(mask.innerHTML, /日志/);
-  assert.match(mask.innerHTML, /备份/);
-  assert.equal((mask.innerHTML.match(/data-storage-action="clean"/g) || []).length, 3);
-  assert.match(mask.innerHTML, /data-storage-action="close"/);
-  assert.equal(h.calls.i18n.length, 1, '弹窗内容进入统一英文翻译');
-  assert.equal(h.calls.i18n[0], mask);
-  assert.equal(mask._firstButton.focused, true, '打开弹窗时焦点落到第一个按钮');
-  assert.equal(h.calls.api.length, 2, '进入管理立即重新请求一次统计');
-  assert.equal(h.calls.api[1].url, '/api/storage/overview?refresh=1');
-  assert.equal(h.calls.api[1].method, 'GET');
-  await flush();
-
-  assert.equal(manageRow(h, 'temp').size.textContent, '4.0 MB');
-  assert.equal(manageRow(h, 'temp').status.textContent, '可清理 1.0 MB 共 1 项');
-  assert.equal(manageRow(h, 'logs').size.textContent, '5.0 MB');
-  assert.equal(manageRow(h, 'logs').status.textContent, '可清理 2.0 MB 共 2 项');
-  assert.equal(manageRow(h, 'backups').size.textContent, '7.0 MB');
-  assert.equal(manageRow(h, 'backups').status.textContent, '可清理 3.0 MB 共 3 项');
+  assert.equal(h.rows.temp.val.textContent, '4.0 MB');
+  assert.equal(h.rows.temp.sub.textContent, '可清理 1.0 MB 共 1 项');
+  assert.equal(h.rows.logs.val.textContent, '5.0 MB');
+  assert.equal(h.rows.logs.sub.textContent, '可清理 2.0 MB 共 2 项');
+  assert.equal(h.rows.backups.val.textContent, '7.0 MB');
+  assert.equal(h.rows.backups.sub.textContent, '可清理 3.0 MB 共 3 项');
   for (const kind of ['temp', 'logs', 'backups']) {
-    assert.equal(manageRow(h, kind).clean.disabled, false);
-    assert.equal(manageRow(h, kind).clean.textContent, '一键清理');
-    assert.equal(manageRow(h, kind).retry.style.display, 'none');
-    assert.equal(manageRow(h, kind).row.style.display, '');
+    assert.equal(h.rows[kind].clean.disabled, false);
+    assert.equal(h.rows[kind].clean.textContent, '清理');
+    assert.equal(h.rows[kind].retry.style.display, 'none');
+    assert.equal(h.rows[kind].row.style.display, '');
   }
+  assert.equal(h.calls.confirms.length, 0, '未点击清理前不弹确认框');
 
-  h.elements['wbs-storage-manage'].click();
-  assert.equal(h.calls.masks.length, 1, '弹窗打开期间重复点击管理不重复创建');
-  assert.equal(h.calls.api.length, 2);
-
-  manageClick(h, 'close');
-  assert.equal(mask.removed, true, '关闭按钮移除弹窗遮罩');
-  assert.equal(h.elements['wbs-storage-manage'].focused, true, '关闭后焦点回到管理按钮');
-
-  const second = openManageDialog(h);
-  assert.equal(h.calls.masks.length, 2);
-  assert.equal(h.calls.api[2].url, '/api/storage/overview?refresh=1', '每次进入管理都重新刷新');
+  h.rows.logs.clean.click();
   await flush();
-  second.handlers.keydown[0]({ key: 'Escape', stopPropagation() {}, preventDefault() {} });
-  assert.equal(second.removed, true, 'Escape 关闭弹窗');
-
-  const third = openManageDialog(h);
-  await flush();
-  third.handlers.click[0]({ stopPropagation() {}, target: third });
-  assert.equal(third.removed, true, '点击遮罩关闭弹窗');
+  assert.equal(h.calls.confirms.length, 1, '行内清理按钮就地打开同一个确认框');
+  assert.equal(h.calls.confirms[0].title, '清理旧日志');
+  h.calls.confirms[0].onCancel();
+  assert.equal(h.rows.logs.clean.disabled, false);
+  assert.equal(h.rows.logs.clean.textContent, '清理');
 });
 
-test('管理弹窗日志清理先预览再确认 取消不提交清理', async () => {
+test('日志清理先预览再确认 取消不提交清理', async () => {
   const h = storageUiHarness({
     onApi: (request) => {
       if (request.url.startsWith('/api/storage/overview')) return overviewFixture();
@@ -1265,12 +1337,10 @@ test('管理弹窗日志清理先预览再确认 取消不提交清理', async (
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(h);
-  await flush();
-  const button = manageRow(h, 'logs').clean;
+  const button = h.rows.logs.clean;
   assert.equal(button.disabled, false);
 
-  manageClick(h, 'clean', 'logs');
+  button.click();
   assert.equal(button.disabled, true, '核对期间防重入');
   assert.equal(button.textContent, '核对中');
   await flush();
@@ -1278,7 +1348,7 @@ test('管理弹窗日志清理先预览再确认 取消不提交清理', async (
   assert.equal(previews.length, 1);
   assert.equal(previews[0].method, 'POST');
   assert.deepEqual(previews[0].body, { preview: true });
-  assert.equal(button.textContent, '一键清理');
+  assert.equal(button.textContent, '清理');
   assert.equal(button.disabled, true, '确认框打开期间按钮保持禁用');
   assert.equal(h.calls.confirms.length, 1);
   const confirm = h.calls.confirms[0];
@@ -1298,10 +1368,10 @@ test('管理弹窗日志清理先预览再确认 取消不提交清理', async (
 
   confirm.onCancel();
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, '一键清理');
+  assert.equal(button.textContent, '清理');
   assert.equal(apiCallsTo(h, '/api/storage/logs/cleanup').length, 1);
 
-  manageClick(h, 'clean', 'logs');
+  button.click();
   await flush();
   assert.equal(h.calls.confirms.length, 2);
   const second = h.calls.confirms[1];
@@ -1315,10 +1385,10 @@ test('管理弹窗日志清理先预览再确认 取消不提交清理', async (
   assert.deepEqual(h.calls.toasts[0], { msg: '已清理 2 个旧日志 释放 2.0 MB', isError: false });
   assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview?refresh=1', '清理完成后刷新统计');
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, '一键清理');
+  assert.equal(button.textContent, '清理');
 });
 
-test('管理弹窗备份清理固定保留最近一份与 30 天 确认后才提交清理', async () => {
+test('备份清理固定保留最近一份与 30 天 确认后才提交清理', async () => {
   const h = storageUiHarness({
     onApi: (request) => {
       if (request.url.startsWith('/api/storage/overview')) return overviewFixture();
@@ -1335,10 +1405,8 @@ test('管理弹窗备份清理固定保留最近一份与 30 天 确认后才提
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(h);
-  await flush();
-  const button = manageRow(h, 'backups').clean;
-  manageClick(h, 'clean', 'backups');
+  const button = h.rows.backups.clean;
+  button.click();
   await flush();
   const previews = apiCallsTo(h, '/api/storage/backups/cleanup');
   assert.equal(previews.length, 1);
@@ -1357,10 +1425,10 @@ test('管理弹窗备份清理固定保留最近一份与 30 天 确认后才提
   assert.deepEqual(runs[0].body, { confirm: true, keepCount: 1, maxAgeDays: 30 });
   assert.deepEqual(h.calls.toasts[0], { msg: '已清理 1 个旧备份 释放 1.0 MB', isError: false });
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, '一键清理');
+  assert.equal(button.textContent, '清理');
 });
 
-test('管理弹窗临时文件清理提示只清 7 天未修改项目 二次确认后立即清理', async () => {
+test('临时文件清理提示只清 7 天未修改项目 二次确认后立即清理', async () => {
   const h = storageUiHarness({
     onApi: (request) => {
       if (request.url.startsWith('/api/storage/overview')) return overviewFixture();
@@ -1380,11 +1448,9 @@ test('管理弹窗临时文件清理提示只清 7 天未修改项目 二次确�
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(h);
-  await flush();
-  const button = manageRow(h, 'temp').clean;
+  const button = h.rows.temp.clean;
   assert.equal(button.disabled, false, '统计完成后按钮可点');
-  manageClick(h, 'clean', 'temp');
+  button.click();
   assert.equal(button.textContent, '核对中');
   await flush();
   const previews = apiCallsTo(h, '/api/storage/client-temp/cleanup');
@@ -1420,7 +1486,7 @@ test('管理弹窗临时文件清理提示只清 7 天未修改项目 二次确�
   assert.deepEqual(h.calls.toasts[0], { msg: '已清理 2 个临时项目 释放 2.0 MB 跳过 1 个', isError: false });
   assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview?refresh=1', '清理完成后刷新统计');
   assert.equal(button.disabled, false);
-  assert.equal(button.textContent, '一键清理');
+  assert.equal(button.textContent, '清理');
 });
 
 test('三类清理没有可清理项时只提示不弹确认 预览与执行失败不降级清理', async () => {
@@ -1438,17 +1504,15 @@ test('三类清理没有可清理项时只提示不弹确认 预览与执行失�
     });
     empty.sandbox.wireStorageUsage();
     await flush();
-    openManageDialog(empty);
-    await flush();
-    const button = manageRow(empty, item.kind).clean;
+    const button = empty.rows[item.kind].clean;
     assert.equal(button.disabled, false, item.kind + ' 统计完成后即使没有可清理项也不能置灰');
-    manageClick(empty, 'clean', item.kind);
+    button.click();
     await flush();
     assert.equal(empty.calls.confirms.length, 0, item.kind + ' 空清单不弹确认框');
     assert.equal(apiCallsTo(empty, item.endpoint).length, 1, item.kind + ' 空清单只能停留在预览');
     assert.deepEqual(empty.calls.toasts[0], { msg: item.empty, isError: false });
     assert.equal(button.disabled, false, item.kind + ' 空清单提示后按钮恢复可点');
-    assert.equal(button.textContent, '一键清理');
+    assert.equal(button.textContent, '清理');
 
     const previewFailed = storageUiHarness({
       onApi: (request) => {
@@ -1458,16 +1522,14 @@ test('三类清理没有可清理项时只提示不弹确认 预览与执行失�
     });
     previewFailed.sandbox.wireStorageUsage();
     await flush();
-    openManageDialog(previewFailed);
-    await flush();
-    const failedButton = manageRow(previewFailed, item.kind).clean;
-    manageClick(previewFailed, 'clean', item.kind);
+    const failedButton = previewFailed.rows[item.kind].clean;
+    failedButton.click();
     await flush();
     assert.equal(previewFailed.calls.confirms.length, 0, item.kind + ' 预览失败不弹确认');
     assert.equal(apiCallsTo(previewFailed, item.endpoint).length, 1, item.kind + ' 预览失败不能降级确认清理');
     assert.deepEqual(previewFailed.calls.toasts[0], { msg: '读取清理清单失败 网络断开', isError: true });
     assert.equal(failedButton.disabled, false);
-    assert.equal(failedButton.textContent, '一键清理');
+    assert.equal(failedButton.textContent, '清理');
 
     const confirmFailed = storageUiHarness({
       onApi: (request) => {
@@ -1480,20 +1542,18 @@ test('三类清理没有可清理项时只提示不弹确认 预览与执行失�
     });
     confirmFailed.sandbox.wireStorageUsage();
     await flush();
-    openManageDialog(confirmFailed);
-    await flush();
-    const confirmButton = manageRow(confirmFailed, item.kind).clean;
-    manageClick(confirmFailed, 'clean', item.kind);
+    const confirmButton = confirmFailed.rows[item.kind].clean;
+    confirmButton.click();
     await flush();
     confirmFailed.calls.confirms[0].onConfirm();
     await flush();
     assert.deepEqual(confirmFailed.calls.toasts[0], { msg: item.fail, isError: true });
     assert.equal(confirmButton.disabled, false);
-    assert.equal(confirmButton.textContent, '一键清理');
+    assert.equal(confirmButton.textContent, '清理');
   }
 });
 
-test('管理弹窗展示临时文件统计状态与上次清理摘要', async () => {
+test('存储卡主行展示临时文件统计状态与上次清理摘要', async () => {
   const h = storageUiHarness({
     onApi: () => overviewFixture({
       clientTemp: {
@@ -1509,13 +1569,11 @@ test('管理弹窗展示临时文件统计状态与上次清理摘要', async ()
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(h);
-  await flush();
-  assert.equal(manageRow(h, 'temp').status.textContent,
+  assert.equal(h.rows.temp.sub.textContent,
     '可清理 1.0 MB 共 1 项 统计不完整 无法读取的项目将保留 已安排下次启动清理 上次清理 释放 2.0 MB 跳过 1 个');
-  assert.equal(manageRow(h, 'logs').status.textContent,
+  assert.equal(h.rows.logs.sub.textContent,
     '可清理 2.0 MB 共 2 项 上次清理 2026/12/01 10:00 释放 2.0 MB 跳过 1 个');
-  assert.equal(manageRow(h, 'backups').status.textContent,
+  assert.equal(h.rows.backups.sub.textContent,
     '可清理 3.0 MB 共 3 项 上次清理 2026/12/01 10:00 释放 1.0 MB 保留 1 份待恢复备份');
 
   const scanning = storageUiHarness({
@@ -1525,15 +1583,13 @@ test('管理弹窗展示临时文件统计状态与上次清理摘要', async ()
   });
   scanning.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(scanning);
-  await flush();
-  assert.equal(manageRow(scanning, 'temp').size.textContent, '正在统计');
-  assert.equal(manageRow(scanning, 'temp').status.textContent, '');
-  assert.equal(manageRow(scanning, 'temp').clean.disabled, true, '临时文件扫描中禁用一键清理');
-  assert.equal(manageRow(scanning, 'logs').clean.disabled, false, '其它分类不受影响');
+  assert.equal(scanning.rows.temp.val.textContent, '计算中');
+  assert.equal(scanning.rows.temp.sub.textContent, '');
+  assert.equal(scanning.rows.temp.clean.disabled, true, '临时文件扫描中禁用清理按钮');
+  assert.equal(scanning.rows.logs.clean.disabled, false, '其它分类不受影响');
 });
 
-test('管理弹窗分类失败显示单项重试 重试只刷新该分类并在完成后恢复', async () => {
+test('分类失败在主行显示单项重试 重试只刷新该分类并在完成后恢复', async () => {
   let phase = 0;
   const h = storageUiHarness({
     onApi: (request) => {
@@ -1570,31 +1626,30 @@ test('管理弹窗分类失败显示单项重试 重试只刷新该分类并在�
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, '');
   assert.equal(h.calls.timers.length, 0, '非刷新状态不轮询');
 
-  openManageDialog(h);
-  await flush();
   for (const kind of ['logs', 'backups']) {
-    assert.equal(manageRow(h, kind).size.textContent, '统计失败');
-    assert.equal(manageRow(h, kind).status.textContent, '');
-    assert.equal(manageRow(h, kind).clean.disabled, true);
-    assert.equal(manageRow(h, kind).retry.style.display, '', kind + ' 失败时出现单项重试');
+    assert.equal(h.rows[kind].val.textContent, '统计失败');
+    assert.equal(h.rows[kind].sub.textContent, '');
+    assert.equal(h.rows[kind].clean.disabled, true);
+    assert.equal(h.rows[kind].retry.style.display, '', kind + ' 失败时出现单项重试');
   }
-  assert.equal(manageRow(h, 'temp').size.textContent, '4.0 MB');
-  assert.equal(manageRow(h, 'temp').status.textContent, '可清理 1.0 MB 共 1 项');
-  assert.equal(manageRow(h, 'temp').clean.disabled, false);
+  assert.equal(h.rows.temp.val.textContent, '4.0 MB');
+  assert.equal(h.rows.temp.sub.textContent, '可清理 1.0 MB 共 1 项');
+  assert.equal(h.rows.temp.clean.disabled, false);
 
-  manageClick(h, 'retry', 'logs');
-  assert.equal(manageRow(h, 'logs').retry.style.display, 'none', '点击后立即隐藏避免重复提交');
+  h.rows.logs.retry.click();
+  assert.equal(h.rows.logs.retry.style.display, 'none', '点击后立即隐藏避免重复提交');
   assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview?refresh=1&category=logs');
   await flush();
-  assert.equal(h.elements['wbs-storage-total'].textContent, '正在统计');
+  assert.equal(h.elements['wbs-storage-total'].textContent, '计算中');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, 'none');
-  assert.equal(h.elements['wbs-storage-status'].textContent, '正在统计');
-  assert.equal(h.elements['wbs-storage-status'].style.display, '');
+  assert.equal(h.elements['wbs-storage-status'].textContent, '');
+  assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
+  assert.equal(h.elements['wbs-storage-client-val'].textContent, '计算中');
   assert.equal(h.calls.timers.length, 1, '单项刷新期间继续轮询');
-  assert.equal(h.calls.timers[0].ms, 1200);
+  assert.equal(h.calls.timers[0].ms, 400);
   for (const kind of ['temp', 'logs', 'backups']) {
-    assert.equal(manageRow(h, kind).size.textContent, '正在统计');
-    assert.equal(manageRow(h, kind).clean.disabled, true);
+    assert.equal(h.rows[kind].val.textContent, '计算中');
+    assert.equal(h.rows[kind].clean.disabled, true);
   }
 
   h.calls.timers[0].fn();
@@ -1602,17 +1657,16 @@ test('管理弹窗分类失败显示单项重试 重试只刷新该分类并在�
   assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview');
   assert.equal(h.elements['wbs-storage-total'].textContent, '25.0 MB');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, '', '恢复后重新展示构成条');
-  assert.equal(h.elements['wbs-storage-disk-pct'].textContent, '占据磁盘 25.0%');
   assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
-  assert.equal(h.elements['wbs-storage-client-status'].textContent, '占用 9.0 MB 共 30 个文件');
+  assert.equal(h.elements['wbs-storage-client-status'].textContent, '');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none');
-  assert.equal(manageRow(h, 'logs').size.textContent, '5.0 MB');
-  assert.equal(manageRow(h, 'logs').status.textContent, '可清理 2.0 MB 共 2 项');
-  assert.equal(manageRow(h, 'logs').clean.disabled, false);
-  assert.equal(manageRow(h, 'logs').retry.style.display, 'none');
+  assert.equal(h.rows.logs.val.textContent, '5.0 MB');
+  assert.equal(h.rows.logs.sub.textContent, '可清理 2.0 MB 共 2 项');
+  assert.equal(h.rows.logs.clean.disabled, false);
+  assert.equal(h.rows.logs.retry.style.display, 'none');
 });
 
-test('存储概览请求失败时给出错误提示 打开管理后单项重试可恢复', async () => {
+test('存储概览请求失败时给出错误提示 三类主行直接显示单项重试并可恢复', async () => {
   let broken = true;
   const h = storageUiHarness({
     onApi: () => {
@@ -1624,38 +1678,30 @@ test('存储概览请求失败时给出错误提示 打开管理后单项重试�
   await flush();
   assert.equal(h.elements['wbs-storage-total'].textContent, '统计失败');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, 'none');
-  assert.equal(h.elements['wbs-storage-disk-pct'].style.display, 'none');
   assert.equal(h.elements['wbs-storage-status'].textContent, '网络断开');
   assert.equal(h.elements['wbs-storage-status'].style.display, '');
   assert.equal(h.elements['wbs-storage-client-status'].textContent, '统计失败 请重新刷新');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, '');
 
-  openManageDialog(h);
-  assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview?refresh=1');
+  assert.equal(h.calls.api.length, 1, '首次失败不额外发起请求');
   for (const kind of ['temp', 'logs', 'backups']) {
-    assert.equal(manageRow(h, kind).size.textContent, '正在统计', '进入管理即进入刷新中');
-    assert.equal(manageRow(h, kind).clean.disabled, true);
-    assert.equal(manageRow(h, kind).retry.style.display, 'none');
-  }
-  await flush();
-  for (const kind of ['temp', 'logs', 'backups']) {
-    assert.equal(manageRow(h, kind).size.textContent, '统计失败');
-    assert.equal(manageRow(h, kind).status.textContent, '');
-    assert.equal(manageRow(h, kind).clean.disabled, true);
-    assert.equal(manageRow(h, kind).retry.style.display, '', kind + ' 失败时给出单项重试');
+    assert.equal(h.rows[kind].val.textContent, '统计失败');
+    assert.equal(h.rows[kind].sub.textContent, '');
+    assert.equal(h.rows[kind].clean.disabled, true);
+    assert.equal(h.rows[kind].retry.style.display, '', kind + ' 失败时直接在主行给出重试');
   }
 
   broken = false;
-  manageClick(h, 'retry', 'logs');
+  h.rows.logs.retry.click();
   assert.equal(h.calls.api[h.calls.api.length - 1].url, '/api/storage/overview?refresh=1&category=logs');
   await flush();
   assert.equal(h.elements['wbs-storage-total'].textContent, '25.0 MB');
   assert.equal(h.elements['wbs-storage-breakdown'].style.display, '');
   assert.equal(h.elements['wbs-storage-status'].style.display, 'none');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none');
-  assert.equal(manageRow(h, 'logs').size.textContent, '5.0 MB');
-  assert.equal(manageRow(h, 'logs').status.textContent, '可清理 2.0 MB 共 2 项');
-  assert.equal(manageRow(h, 'logs').retry.style.display, 'none');
+  assert.equal(h.rows.logs.val.textContent, '5.0 MB');
+  assert.equal(h.rows.logs.sub.textContent, '可清理 2.0 MB 共 2 项');
+  assert.equal(h.rows.logs.retry.style.display, 'none');
 });
 
 test('客户端数据统计失败时重试只刷新该分类', async () => {
@@ -1690,11 +1736,11 @@ test('客户端数据统计失败时重试只刷新该分类', async () => {
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none', '点击后立即隐藏避免重复提交');
   await flush();
   assert.equal(h.calls.api[1].url, '/api/storage/overview?refresh=1&category=clientData');
-  assert.equal(h.elements['wbs-storage-total'].textContent, '正在统计');
+  assert.equal(h.elements['wbs-storage-total'].textContent, '计算中');
   assert.equal(h.calls.timers.length, 1);
   h.calls.timers[0].fn();
   await flush();
-  assert.equal(h.elements['wbs-storage-client-status'].textContent, '占用 9.0 MB 共 30 个文件');
+  assert.equal(h.elements['wbs-storage-client-status'].textContent, '');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none');
   assert.equal(h.elements['wbs-storage-total'].textContent, '25.0 MB');
 });
@@ -1743,14 +1789,13 @@ test('客户端数据单项重试失败后仍保留重试入口 可再次重试�
   assert.equal(h.calls.timers.length, 1);
   h.calls.timers[0].fn();
   await flush();
-  assert.equal(h.elements['wbs-storage-client-status'].textContent, '占用 9.0 MB 共 30 个文件');
+  assert.equal(h.elements['wbs-storage-client-status'].textContent, '');
   assert.equal(h.elements['wbs-storage-client-retry'].style.display, 'none');
 });
 
 test('英文界面预览失败或取消清理后按钮文字不回退中文', async () => {
-  const translate = (value) => (value === '一键清理' ? 'Clean now' : value);
+  // 英文环境下静态按钮已被整体翻译为 Clean now 清理流程必须沿用点击前文案
   const h = storageUiHarness({
-    wbsCleanupTr: translate,
     onApi: (request) => {
       if (request.url.startsWith('/api/storage/overview')) return overviewFixture();
       if (request.url.startsWith('/api/storage/')) {
@@ -1761,17 +1806,15 @@ test('英文界面预览失败或取消清理后按钮文字不回退中文', as
   });
   h.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(h);
+  h.rows.logs.clean.textContent = 'Clean now';
+  h.rows.logs.clean.click();
   await flush();
-  manageClick(h, 'clean', 'logs');
-  await flush();
-  assert.equal(manageRow(h, 'logs').clean.textContent, 'Clean now');
+  assert.equal(h.rows.logs.clean.textContent, 'Clean now');
   assert.equal(h.calls.confirms.length, 1);
   h.calls.confirms[0].onCancel();
-  assert.equal(manageRow(h, 'logs').clean.textContent, 'Clean now', '取消后不能回退为中文按钮');
+  assert.equal(h.rows.logs.clean.textContent, 'Clean now', '取消后不能回退为中文按钮');
 
   const failed = storageUiHarness({
-    wbsCleanupTr: translate,
     onApi: (request) => {
       if (request.url.startsWith('/api/storage/overview')) return overviewFixture();
       throw new Error('网络断开');
@@ -1779,11 +1822,10 @@ test('英文界面预览失败或取消清理后按钮文字不回退中文', as
   });
   failed.sandbox.wireStorageUsage();
   await flush();
-  openManageDialog(failed);
+  failed.rows.backups.clean.textContent = 'Clean now';
+  failed.rows.backups.clean.click();
   await flush();
-  manageClick(failed, 'clean', 'backups');
-  await flush();
-  assert.equal(manageRow(failed, 'backups').clean.textContent, 'Clean now', '预览失败后不能回退为中文按钮');
+  assert.equal(failed.rows.backups.clean.textContent, 'Clean now', '预览失败后不能回退为中文按钮');
 });
 
 function routeBlock() {

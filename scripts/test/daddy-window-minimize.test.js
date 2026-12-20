@@ -151,6 +151,8 @@ test('取消右上角全局折叠按钮，上下文占用模块自带折叠入�
     '折叠后只留标题 + 百分比一行');
   assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-pct-roll\{font-size:14px/,
     '折叠行内读数收小到单行高度');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero \.wbs-session-usage-hero-label\{align-self:center;line-height:1\.2\}/,
+    '折叠行内标题与百分比一起垂直居中，不再标题贴顶、数字居中而错位');
   assert.doesNotMatch(injectSource, /\.wbs-session-usage-popover\.is-collapsed > :not\(/,
     '不再整窗隐藏标题栏以外的所有模块');
   assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1200}\.wbs-session-usage-copy\{display:inline-flex\}/,
