@@ -280,7 +280,7 @@ const {
 const { writeSessionTransfer, writeLegacySessionTransfer, readSessionTransfer, receiveSessionUpload, createSessionExportJobs, isSessionRecordArchivePath } = require('./session-transfer.js');
 const { forkedTitle, planForkAtMessage } = require('./session-fork.js');
 const { pipeline: transferPipeline } = require('node:stream/promises');
-const { replaceFileWithRetry } = require('./atomic-file-write.js');
+const { replaceFileWithRetry, WINDOWS_TRANSIENT_CODES } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
 const {
   CAPABILITIES: AUTOMATION_CAPABILITIES,
@@ -10593,6 +10593,14 @@ async function importSessionArchives(payload, targetUid, staged = false) {
 // evict each other and the cache never warms up.
 const SESSION_SYNC_CACHE_LIMIT = 100000;
 const SESSION_SYNC_CACHE_VERSION = 2;
+// Background flushes are throttled: one sync can touch hundreds of sessions,
+// and rewriting the whole (tens of MB) JSON file after every copy blocks the
+// daemon event loop. Idle queue flushes below still write immediately.
+const SESSION_SYNC_CACHE_SAVE_INTERVAL_MS = 15000;
+// Windows antivirus/indexers briefly hold the destination; keep async rename
+// retries bounded so a stuck rename cannot stall the daemon forever.
+const SESSION_SYNC_CACHE_RENAME_ATTEMPTS = 40;
+const SESSION_SYNC_CACHE_RENAME_RETRY_DELAY_MS = 10;
 let sessionSyncCacheState = null;
 function getSessionSyncCache() {
   if (sessionSyncCacheState) return sessionSyncCacheState.map;
@@ -10610,25 +10618,112 @@ function getSessionSyncCache() {
     }
   } catch (_) {}
   while (map.size > SESSION_SYNC_CACHE_LIMIT) map.delete(map.keys().next().value);
-  sessionSyncCacheState = { file, map, timer: null, dirty: false };
+  sessionSyncCacheState = { file, map, timer: null, dirty: false, saving: null, lastWriteAt: Date.now() };
   const set = map.set.bind(map);
   map.set = (key, value) => { sessionSyncCacheState.dirty = true; return set(key, value); };
   return map;
 }
+async function renameSessionSyncCacheAsync(from, to) {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await fs.promises.rename(from, to);
+      return;
+    } catch (error) {
+      const retryable = process.platform === 'win32' &&
+        WINDOWS_TRANSIENT_CODES.has(error && error.code);
+      if (!retryable || attempt >= SESSION_SYNC_CACHE_RENAME_ATTEMPTS) throw error;
+      await new Promise((resolve) => setTimeout(resolve, SESSION_SYNC_CACHE_RENAME_RETRY_DELAY_MS));
+    }
+  }
+}
+// Async atomic replace: temp file -> fsync -> rename. Never synchronously
+// writes/fsyncs the whole cache on the daemon event loop.
+async function writeSessionSyncCacheFileAsync(file, content, mode = 0o600) {
+  const tmp = `${file}.wbs-tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  let handle = null;
+  try {
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    handle = await fs.promises.open(tmp, 'w', mode);
+    await handle.writeFile(content, 'utf8');
+    if (typeof handle.chmod === 'function') { try { await handle.chmod(mode); } catch (_) {} }
+    await handle.sync();
+    await handle.close();
+    handle = null;
+    await renameSessionSyncCacheAsync(tmp, file);
+  } catch (error) {
+    if (handle) { try { await handle.close(); } catch (_) {} }
+    try { await fs.promises.unlink(tmp); } catch (_) {}
+    throw error;
+  }
+}
+function runSessionSyncCacheSave() {
+  const state = sessionSyncCacheState;
+  if (!state || !state.dirty) return Promise.resolve(false);
+  if (state.saving) return state.saving;
+  if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  state.dirty = false;
+  state.lastWriteAt = Date.now();
+  state.saving = (async () => {
+    let ok = false;
+    try {
+      while (state.map.size > SESSION_SYNC_CACHE_LIMIT) state.map.delete(state.map.keys().next().value);
+      const payload = JSON.stringify({ version: SESSION_SYNC_CACHE_VERSION, entries: Object.fromEntries(state.map) });
+      await writeSessionSyncCacheFileAsync(state.file, payload, 0o600);
+      ok = true;
+    } catch (_) {
+      state.dirty = true;
+    } finally {
+      state.saving = null;
+      // Changes made while the write was in flight (or a failed write) keep
+      // dirty set; retry at the next throttled slot.
+      if (state.dirty) scheduleSessionSyncCacheSave();
+    }
+    return ok;
+  })();
+  return state.saving;
+}
 function scheduleSessionSyncCacheSave() {
   const state = sessionSyncCacheState;
-  if (!state || !state.dirty || state.timer) return;
+  if (!state || !state.dirty || state.timer || state.saving) return;
+  const elapsed = Date.now() - state.lastWriteAt;
+  const delay = Math.max(0, SESSION_SYNC_CACHE_SAVE_INTERVAL_MS - elapsed);
   state.timer = setTimeout(() => {
     state.timer = null;
     if (!state.dirty) return;
-    state.dirty = false;
-    try {
-      while (state.map.size > SESSION_SYNC_CACHE_LIMIT) state.map.delete(state.map.keys().next().value);
-      fs.mkdirSync(path.dirname(state.file), { recursive: true });
-      replaceFileWithRetry(state.file, JSON.stringify({ version: SESSION_SYNC_CACHE_VERSION, entries: Object.fromEntries(state.map) }), 0o600);
-    } catch (_) { state.dirty = true; }
-  }, 1000);
+    runSessionSyncCacheSave().catch(() => {});
+  }, delay);
   if (typeof state.timer.unref === 'function') state.timer.unref();
+}
+// Idle flush: called when the auto-copy queue drains and before daemon exit.
+// Bypasses the background throttle and waits for any in-flight write first so
+// acknowledged fingerprints are not left unwritten after a task finishes.
+async function flushSessionSyncCacheSave() {
+  const state = sessionSyncCacheState;
+  if (!state) return false;
+  if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  while (state.saving) {
+    try { await state.saving; } catch (_) {}
+    if (state.timer) { clearTimeout(state.timer); state.timer = null; }
+  }
+  if (!state.dirty) return false;
+  return runSessionSyncCacheSave();
+}
+// Normal shutdown keeps the existing signal hooks but waits (bounded) for the
+// async cache write instead of abandoning it on process.exit.
+function exitAfterSessionSyncCacheFlush() {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    process.exit(0);
+  };
+  const timer = setTimeout(finish, 2000);
+  try {
+    Promise.resolve(flushSessionSyncCacheSave()).catch(() => {}).then(finish, finish);
+  } catch (_) {
+    finish();
+  }
 }
 
 function sessionCopyRowRevision(row) {
@@ -12016,6 +12111,39 @@ async function reconcileOfficialSessionDeletions() {
   if (!Object.keys(lineages).length) return { deleted: 0, cleared: 0 };
   // 定位物理会话所属 lineage。只查 sessionIndex 会漏掉旧数据里只登记在别的账号、
   // 或者仅存在于成员表 / 旧 copies 映射的同源关系，导致官方删除无法级联。
+  // 每次核对只遍历一遍同步元数据构建反向索引（物理会话 id -> lineageId 集合），
+  // 避免「已删会话数 × 同步规模」的重复扫描；插入顺序保持「各账号 sessionIndex →
+  // lineage 成员 → 历史 copies」，查找时仍先补直接 sessionIndex 命中，保证命中
+  // 顺序与去重结果和逐条遍历一致。
+  const lineageIndex = new Map();
+  const indexLineageId = (sessionId, lineageId) => {
+    const physical = String(sessionId || '');
+    if (!physical || physical !== physical.trim()) return;
+    const lineageKey = lineageId && lineages[lineageId] ? String(lineageId) : '';
+    if (!lineageKey) return;
+    let set = lineageIndex.get(physical);
+    if (!set) { set = new Set(); lineageIndex.set(physical, set); }
+    set.add(lineageKey);
+  };
+  for (const index of Object.values(config.sessionIndex || {})) {
+    if (!index || typeof index !== 'object') continue;
+    for (const [sessionId, lineageId] of Object.entries(index)) indexLineageId(sessionId, lineageId);
+  }
+  for (const [lineageId, lineage] of Object.entries(lineages)) {
+    if (!lineage || !Array.isArray(lineage.members)) continue;
+    for (const member of lineage.members) indexLineageId(String(member && member.id || '').trim(), lineageId);
+  }
+  // 历史复制映射：key 是 [lineageId, targetUid]，value.targetId 是物理副本。
+  for (const [mapKey, mapping] of Object.entries(config.copies || {})) {
+    if (!mapping) continue;
+    const targetId = String(mapping.targetId || '').trim();
+    if (!targetId) continue;
+    try {
+      const parts = JSON.parse(mapKey);
+      const lineageId = Array.isArray(parts) ? String(parts[0] || '') : '';
+      if (lineages[lineageId]) indexLineageId(targetId, lineageId);
+    } catch (_) { /* 损坏的旧映射无法证明同源关系。 */ }
+  }
   const lineageIdsForSession = (uid, id) => {
     const key = String(uid || '').trim();
     const physical = String(id || '').trim();
@@ -12023,27 +12151,8 @@ async function reconcileOfficialSessionDeletions() {
     const found = new Set();
     const direct = key && config.sessionIndex && config.sessionIndex[key] && config.sessionIndex[key][physical];
     if (direct && lineages[direct]) found.add(String(direct));
-    // 反向索引：任何账号的 sessionIndex 指向同一物理会话。
-    for (const index of Object.values(config.sessionIndex || {})) {
-      const lineageId = index && index[physical];
-      if (lineageId && lineages[lineageId]) found.add(String(lineageId));
-    }
-    // 成员表。
-    for (const [lineageId, lineage] of Object.entries(lineages)) {
-      if (!lineage || !Array.isArray(lineage.members)) continue;
-      if (lineage.members.some((member) => String(member && member.id || '').trim() === physical)) {
-        found.add(String(lineageId));
-      }
-    }
-    // 历史复制映射：key 是 [lineageId, targetUid]，value.targetId 是物理副本。
-    for (const [mapKey, mapping] of Object.entries(config.copies || {})) {
-      if (!mapping || String(mapping.targetId || '').trim() !== physical) continue;
-      try {
-        const parts = JSON.parse(mapKey);
-        const lineageId = Array.isArray(parts) ? String(parts[0] || '') : '';
-        if (lineages[lineageId]) found.add(lineageId);
-      } catch (_) { /* 损坏的旧映射无法证明同源关系。 */ }
-    }
+    const indexed = lineageIndex.get(physical);
+    if (indexed) for (const lineageId of indexed) found.add(lineageId);
     return Array.from(found);
   };
   const lineagesOf = (uid, id) => lineageIdsForSession(uid, id)
@@ -12267,6 +12376,9 @@ function runAutoCopyQueue() {
       autoCopyWorkerRunning = false;
       if (item.complete) item.complete(item.job);
       runAutoCopyQueue();
+      // Queue drained (or stays busy with the next item): once idle, persist
+      // fingerprints right away instead of waiting for the background throttle.
+      if (!autoCopyWorkerRunning) flushSessionSyncCacheSave().catch(() => {});
     });
 }
 
@@ -27321,7 +27433,7 @@ process.on('SIGTERM', () => {
   try {
     if (AUTH_FILE) fs.unwatchFile(AUTH_FILE);
   } catch (_) {}
-  process.exit(0);
+  exitAfterSessionSyncCacheFlush();
 });
 process.on('SIGINT', () => {
   try { daemonExitIntent.writeIntent(DATA_DIR, 'stop', { signal: 'SIGINT' }); } catch (_) {}
@@ -27329,7 +27441,7 @@ process.on('SIGINT', () => {
   try { SESSION_SEARCH.close(); } catch (_) {}
   releaseDaemonLock();
   try { stopCaffeinate(); } catch (_) {}
-  process.exit(0);
+  exitAfterSessionSyncCacheFlush();
 });
 process.on('exit', releaseDaemonLock);
 // 退出兜底：客户端升级或安装器覆盖图标后，退出时把自定义头像图标再应用一次。

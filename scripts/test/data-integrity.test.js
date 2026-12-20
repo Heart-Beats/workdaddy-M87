@@ -85,6 +85,42 @@ test('损坏 meta.json 会抛出带路径和恢复提示的错误，且不会被
   assert.deepEqual(fs.readdirSync(root), ['meta.json']);
 });
 
+test('损坏 meta.json 时自动同步直接写入与同步读改写都拒绝覆盖', t => {
+  const root = temporaryRoot(t);
+  const metaPath = path.join(root, 'meta.json');
+  const damaged = '{"accounts":';
+  fs.writeFileSync(metaPath, damaged);
+
+  const checkError = (error) => {
+    assert.equal(error.code, 'EINVALIDMETA');
+    assert.equal(error.path, metaPath);
+    assert.match(error.message, /修复或恢复/);
+    assert.match(error.message, /未覆盖原文件/);
+    return true;
+  };
+  assert.throws(() => lib.setAutoCopyTargets(root, { scope: 'default', uids: ['uid-a'] }), checkError);
+  assert.throws(() => lib.setAutoCopySessionMemberAndMapping(
+    root, 'lineage-1', 'uid-b', 'copy-x', { targetId: 'copy-x', status: 'copied' }
+  ), checkError);
+  assert.throws(() => lib.normalizeAutoCopyLineages(root), checkError);
+  assert.equal(fs.readFileSync(metaPath, 'utf8'), damaged);
+  assert.deepEqual(fs.readdirSync(root), ['meta.json']);
+});
+
+test('不可读 meta.json 时自动同步直接写入仍抛错且不覆盖原路径', t => {
+  const root = temporaryRoot(t);
+  const metaPath = path.join(root, 'meta.json');
+  fs.mkdirSync(metaPath);
+  assert.throws(() => lib.setAutoCopyTargets(root, { scope: 'default', uids: ['uid-a'] }), (error) => {
+    assert.notEqual(error.code, 'ENOENT');
+    assert.equal(error.path, metaPath);
+    assert.match(error.message, /修复或恢复/);
+    return true;
+  });
+  assert.equal(fs.statSync(metaPath).isDirectory(), true);
+  assert.deepEqual(fs.readdirSync(root), ['meta.json']);
+});
+
 test('meta.json 的非 ENOENT 读取错误不会被当作首次运行', t => {
   const root = temporaryRoot(t);
   const metaPath = path.join(root, 'meta.json');
