@@ -309,4 +309,93 @@ async function runPendingClientTempCleanup(dataDir, profile, { platform = proces
   } finally { fs.unlinkSync(locations.lock); }
 }
 
-module.exports = { inspectClientTemp, readClientTempSettings, requestClientTempCleanup, runPendingClientTempCleanup, isClientTempSupported };
+// 只读预览：与立即清理使用同一套 7 天截止时间与安全规则，返回匿名条目（仅字节数与修改时间）。
+async function previewClientTempCleanup(dataDir, profile, { platform = process.platform, systemTempDir, clock } = {}) {
+  if (!supported(profile, platform)) throw new Error('当前客户端不支持清理客户端临时文件');
+  const { locations, roots } = tempRoots(dataDir, profile, { systemTempDir });
+  const now = typeof clock === 'function' ? clock : () => Date.now();
+  const planned = await scan(locations, roots, now() - RETENTION_DAYS * 86400000);
+  const items = planned.entries.slice(0, 100).map((entry) => ({ bytes: entry.bytes, modifiedAt: entry.modifiedAt || 0 }));
+  return {
+    supported: true,
+    retentionDays: RETENTION_DAYS,
+    cleanableCount: planned.entries.length,
+    cleanableBytes: planned.cleanableBytes,
+    cleanableFiles: planned.cleanableFiles,
+    totalBytes: planned.bytes,
+    totalFiles: planned.files,
+    incomplete: planned.incomplete,
+    listTruncated: planned.entries.length > items.length,
+    items,
+  };
+}
+
+// 立即清理 7 天未修改且安全的临时项目。正在使用或复核不通过的项目跳过并计数，
+// 清理摘要写回临时文件状态文件（已安排的旧版下次启动清理请求保持原样）。
+async function runClientTempCleanup(dataDir, profile, {
+  platform = process.platform, systemTempDir, clock, deleteBudgetMs,
+} = {}) {
+  if (!supported(profile, platform)) throw new Error('当前客户端不支持清理客户端临时文件');
+  const { locations, roots } = tempRoots(dataDir, profile, { systemTempDir });
+  const now = typeof clock === 'function' ? clock : () => Date.now();
+  const budgetMs = Number.isFinite(deleteBudgetMs) && deleteBudgetMs >= 0 ? deleteBudgetMs : 30000;
+  const old = readState(locations.state);
+  checkCleanupLock(locations.lock);
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  try { fs.writeFileSync(locations.lock, String(process.pid), { flag: 'wx', mode: 0o600 }); }
+  catch (error) {
+    if (error.code === 'EEXIST') throw new Error('临时文件清理已在进行 请稍后重试');
+    throw error;
+  }
+  const result = { removed: 0, removedBytes: 0, skipped: 0, incomplete: false, remaining: 0 };
+  try {
+    const cutoff = now() - RETENTION_DAYS * 86400000;
+    const planned = await scan(locations, roots, cutoff);
+    result.incomplete = planned.incomplete;
+    // 大目录优先清理，让一次点击尽量释放更多空间。
+    const ordered = planned.entries.slice().sort((a, b) =>
+      b.bytes - a.bytes || a.name.localeCompare(b.name) || a.root.localeCompare(b.root));
+    const deadline = now() + budgetMs;
+    let failed = 0;
+    let processed = 0;
+    for (const entry of ordered) {
+      if (now() > deadline) { result.incomplete = true; break; }
+      processed++;
+      try {
+        const isolated = entry.kind === 'isolated';
+        if (isolated) {
+          if (!await assertRoot(locations)) { failed++; continue; }
+        } else {
+          if (!entry.filter || !entry.filter.test(entry.name)) { failed++; continue; }
+          if (await assertSystemRoot(entry.root) !== true) { failed++; continue; }
+        }
+        const target = path.join(entry.root, entry.name);
+        const fresh = await scanEntry(target, cutoff);
+        if (!fresh.safe || !fresh.old || fresh.signature !== entry.signature) { failed++; continue; }
+        if (isolated ? !await assertRoot(locations) : await assertSystemRoot(entry.root) !== true) { failed++; continue; }
+        await fs.promises.rm(target, { recursive: true, force: false, maxRetries: 0 });
+        result.removed++;
+        result.removedBytes += entry.bytes;
+      } catch (_) { failed++; }
+    }
+    result.skipped = failed + (ordered.length - processed);
+    result.remaining = result.skipped;
+    const lastResult = {
+      removedEntries: result.removed,
+      removedBytes: result.removedBytes,
+      skippedEntries: result.skipped,
+      incomplete: result.incomplete || result.skipped > 0,
+      remaining: result.remaining,
+      finishedAt: now(),
+    };
+    saveState(locations.state, old.pending
+      ? { pending: true, id: old.id, requestedAt: old.requestedAt, lastResult }
+      : { pending: false, lastResult });
+    return result;
+  } finally { try { fs.unlinkSync(locations.lock); } catch (_) {} }
+}
+
+module.exports = {
+  inspectClientTemp, readClientTempSettings, requestClientTempCleanup, runPendingClientTempCleanup,
+  previewClientTempCleanup, runClientTempCleanup, isClientTempSupported,
+};

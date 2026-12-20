@@ -233,6 +233,7 @@ test('新增写接口与恢复接口都走统一本地鉴权，不能进入公�
     ['POST', '/api/automations/session-retention'],
     ['POST', '/api/official-automations/run-now'],
     ['POST', '/api/client-temp'],
+    ['POST', '/api/storage/client-temp/cleanup'],
     ['POST', '/api/storage/logs/cleanup'],
     ['POST', '/api/storage/backups/cleanup'],
   ]) {
@@ -253,6 +254,7 @@ test('新增写接口与恢复接口都走统一本地鉴权，不能进入公�
     "req.method === 'POST' && p === '/api/automations/session-retention'",
     "req.method === 'POST' && p === '/api/official-automations/run-now'",
     "req.method === 'POST' && p === '/api/client-temp'",
+    "req.method === 'POST' && p === '/api/storage/client-temp/cleanup'",
     "req.method === 'POST' && p === '/api/storage/logs/cleanup'",
     "req.method === 'POST' && p === '/api/storage/backups/cleanup'",
   ]) {
