@@ -129,7 +129,7 @@ test('没有会话的官方空间也要下发给面板（空分组也列出）',
   // 空间表被改写（合并重复工作区 / 账号归属迁移）后必须立刻作废索引，否则
   // 15 秒内下发的 spaces 仍带旧 user_id / 旧排序，当前账号的空组会被滤掉。
   assert.match(daemon, /function invalidateSpaceIndexCache\(\)/);
-  assert.equal((daemon.match(/invalidateSpaceIndexCache\(\);/g) || []).length, 3, '归属迁移、空间去重、去重中断补回三条写路径都要作废空间索引');
+  assert.equal((daemon.match(/invalidateSpaceIndexCache\(\);/g) || []).length, 4, '归属迁移、空间去重、去重中断补回、工作区置顶状态写入四条写路径都要作废空间索引');
   // 数据库被临时占用时保留最近一次可用索引（最多 5 分钟），不要立刻退化成 cwd。
   assert.match(daemon, /const SPACE_INDEX_STALE_MAX_MS = 5 \* 60 \* 1000;/);
   assert.match(daemon, /const keepPrevious = previous && previous\.supported/);

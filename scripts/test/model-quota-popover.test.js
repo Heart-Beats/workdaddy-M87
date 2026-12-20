@@ -352,7 +352,9 @@ test('额度块样式自带隐藏、单行降级与窄窗收口', () => {
   assert.match(injectSource, /\.wbs-session-usage-popover\.is-narrow \.wbs-session-usage-quota \.wbs-session-usage-quota-reset\{display:none\}/, '窄窗隐藏右上角重置时间');
 });
 
-test('小窗额度的重置时间固定在卡片右上角，与「模型额度」同一行', () => {
+test('小窗额度不再显示「模型额度」字样，重置时间固定在卡片右上角', () => {
+  assert.doesNotMatch(injectSource, /wbs-session-usage-quota-label/, '标题行不再渲染模型额度标签节点与样式');
+  assert.doesNotMatch(injectSource, /'模型额度'\)\)/, '额度区不插入模型额度标签');
   const headResetRule = (injectSource.match(/'\.wbs-session-usage-quota-reset\{[^']*'/) || [''])[0];
   assert.ok(headResetRule, '右上角重置时间样式必须存在');
   assert.match(headResetRule, /margin-left:auto/, '靠右对齐到标题行右上角');

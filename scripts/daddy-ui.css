@@ -152,7 +152,7 @@
   height: 26px;
   flex: 0 0 auto;
 }
-.wbs-session-usage-popover :is(.wbs-session-usage-minimize, .wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy) {
+.wbs-session-usage-popover :is(.wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -172,17 +172,17 @@
   cursor: pointer;
   transition: background-color .14s ease, color .14s ease;
 }
-.wbs-session-usage-popover :is(.wbs-session-usage-minimize, .wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy):hover,
-.wbs-session-usage-popover :is(.wbs-session-usage-minimize, .wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy):focus-visible {
+.wbs-session-usage-popover :is(.wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy):hover,
+.wbs-session-usage-popover :is(.wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy):focus-visible {
   background: var(--wbs-ui-bg-hover);
   color: var(--wbs-ui-fg);
 }
-.wbs-session-usage-popover :is(.wbs-session-usage-minimize, .wbs-session-usage-config, .wbs-session-usage-pin)[aria-pressed="true"] {
+.wbs-session-usage-popover :is(.wbs-session-usage-config, .wbs-session-usage-pin)[aria-pressed="true"] {
   background: var(--wbs-ui-accent-soft);
   color: var(--wbs-ui-accent-ink);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--wbs-ui-accent) 26%, transparent);
 }
-.wbs-session-usage-popover :is(.wbs-session-usage-minimize, .wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy) svg {
+.wbs-session-usage-popover :is(.wbs-session-usage-config, .wbs-session-usage-pin, .wbs-session-usage-copy) svg {
   display: block;
   flex: none;
   width: 14px;

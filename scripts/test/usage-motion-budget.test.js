@@ -257,8 +257,8 @@ test('液面由 Canvas 逐帧绘制，静止也有三层视差波浪', () => {
   assert.match(injectSource, /var USAGE_TANK_LAYERS = \[/, '三层视差波浪参数常驻');
   assert.match(injectSource, /function usageTankDraw\(bar, hero\)/, '液面层逐帧绘制');
   assert.match(injectSource, /liquid\.className = 'wbs-session-usage-hero-bar-liquid'/, '液面层是一张 canvas');
-  assert.match(injectSource, /var ampK = 1 \+ 0\.85 \* boil \+ 1\.5 \* \(st\.slosh \|\| 0\) \+ 0\.9 \* burst/,
-    '静止振幅不归零，沸腾与冲刷再抬起来');
+  assert.match(injectSource, /var ampK = 1\.15 \+ 0\.85 \* boil \+ 1\.5 \* \(st\.slosh \|\| 0\) \+ 0\.9 \* burst/,
+    '空闲常流保留 1.15 的波幅基线，沸腾与冲刷再按比例抬高');
   assert.doesNotMatch(injectSource, /USAGE_TANK_WAVE_SVG|hero-bar-surface/, 'SVG 波浪层已整体移除');
   assert.doesNotMatch(injectSource, /ctx\.lineWidth = 1;\s*ctx\.strokeStyle = 'rgba\(255,255,255,'/,
     '液面不画整条白线，只留贴壁的弯月面边缘光');
@@ -387,47 +387,101 @@ test('上下文数字滚字方向恒向上，回落时不反向', () => {
   assert.match(injectSource, /usageStatRollText\(node, prev, text\);/, '数值变化交给逐位滚字');
 });
 
-test('停止生成后液面在几秒内平息为静帧，只有运行或拖动时才继续动', () => {
-  const src = injectSource.slice(
-    injectSource.indexOf('function usageTankAnimating() {'),
+test('液体在模型空闲时也保持常流，运行时再加速并放开沸腾装饰', () => {
+  assert.match(injectSource, /var USAGE_TANK_IDLE_SPEED = 0\.55;/, '空闲常流速度常量存在');
+  assert.match(injectSource, /var USAGE_TANK_FLOW = \[[\s\S]{0,260}depth: 0\.30/, '液内暗涌参数常驻');
+  assert.match(injectSource, /hero-bar-fill::after\{[^']*animation:wbs-usage-liquid-flow 6\.8s/, '内流光斑维持可感知的常流周期');
+  assert.match(injectSource, /@keyframes wbs-usage-liquid-flow\{0%,100%\{transform:translate3d\(-4%,2%,0\) scale\(1\.04\)\}50%\{transform:translate3d\(4%,-3%,0\) scale\(1\.12\)\}\}/, '内流光斑摆幅加大');
+  assert.match(injectSource, /hero-bar-fill::before\{[^']*animation:wbs-usage-liquid-undertow 8s/, '新增反向深层光幕');
+  assert.match(injectSource, /@keyframes wbs-usage-liquid-undertow\{0%,100%\{transform:translate3d\(5%,3%,0\) scale\(1\.05\)\}50%\{transform:translate3d\(-5%,-2%,0\) scale\(1\.12\)\}\}/, '深层光幕反向缓移');
+
+  const energySrc = injectSource.slice(
+    injectSource.indexOf('function usageTankEnergetic() {'),
     injectSource.indexOf('function usageTankFrame(ts) {')
   );
-  assert.ok(src.length > 0, 'usageTankAnimating 必须存在');
+  assert.ok(energySrc.length > 0, '活力档与常流速度函数必须存在');
+  assert.match(energySrc, /function usageTankSpeed\(\) \{[\s\S]{0,260}USAGE_TANK_IDLE_SPEED \+ \(1 - USAGE_TANK_IDLE_SPEED\) \* \(awake \? 1 : 0\) \+[\s\S]{0,120}0\.9 \* \(st\.boil \|\| 0\) \+ 0\.55 \* \(st\.slosh \|\| 0\);/,
+    '常流速度 = 空闲基线 + 运行提速 + 沸腾/冲刷增益');
   const sandbox = {
+    USAGE_TANK_IDLE_SPEED: 0.55,
     conversationUsage: {},
     usageDragLevel() { return sandbox.drag == null ? null : sandbox.drag; },
     usageBoilRunning() { return !!(sandbox.conversationUsage.state && sandbox.conversationUsage.state.live); },
     drag: null,
   };
   vm.createContext(sandbox);
-  vm.runInContext(src + '\nthis.__anim = usageTankAnimating;', sandbox);
-  assert.equal(sandbox.__anim(), false, '空闲且液位稳定时液面静止');
+  vm.runInContext(energySrc + '\nthis.__energetic = usageTankEnergetic; this.__speed = usageTankSpeed;', sandbox);
+  assert.equal(sandbox.__energetic(), false, '空闲时不属于活力档');
+  assert.ok(Math.abs(sandbox.__speed() - 0.55) < 1e-9, '空闲按常流速度推进液面');
   sandbox.conversationUsage.state = { live: true };
-  assert.equal(sandbox.__anim(), true, '会话运行中即使沸点尚未爬升也继续绘制');
+  assert.equal(sandbox.__energetic(), true, '会话运行中属于活力档');
+  assert.ok(Math.abs(sandbox.__speed() - 1) < 1e-9, '运行时回到正常流速');
+  sandbox.conversationUsage.boil = 0.5;
+  assert.ok(Math.abs(sandbox.__speed() - 1.45) < 1e-9, '沸腾在正常流速上再抬');
   sandbox.conversationUsage.state = { live: false };
-  sandbox.conversationUsage.boil = 0.1;
-  assert.equal(sandbox.__anim(), true, '沸腾未归零继续动');
   sandbox.conversationUsage.boil = 0;
-  sandbox.conversationUsage.slosh = 0.05;
-  assert.equal(sandbox.__anim(), true, '注水冲刷继续动');
+  assert.equal(sandbox.__energetic(), false, '停止后不属于活力档');
+  assert.ok(Math.abs(sandbox.__speed() - 0.55) < 1e-9, '停止后回落到常流速度');
+  sandbox.conversationUsage.slosh = 0.4;
+  assert.equal(sandbox.__energetic(), true, '液面冲刷仍是活力档');
+  assert.ok(Math.abs(sandbox.__speed() - (0.55 + 0.55 * 0.4)) < 1e-9, '冲刷在常流上加速');
   sandbox.conversationUsage.slosh = 0;
   sandbox.conversationUsage.tankBurstAt = 0;
-  assert.equal(sandbox.__anim(), true, '满档涌浪未结束继续动');
+  assert.equal(sandbox.__energetic(), true, '满档涌浪未结束仍是活力档');
   sandbox.conversationUsage.tankBurstAt = -1;
   sandbox.conversationUsage.heroLevel = 0.4;
   sandbox.conversationUsage.levelShown = 0.2;
-  assert.equal(sandbox.__anim(), true, '液位过渡继续动');
+  assert.equal(sandbox.__energetic(), true, '液位过渡仍是活力档');
   sandbox.conversationUsage.levelShown = 0.4;
-  assert.equal(sandbox.__anim(), false, '液位到位后停下');
+  assert.equal(sandbox.__energetic(), false, '液位到位后回到空闲档');
   sandbox.drag = 0.3;
-  assert.equal(sandbox.__anim(), true, '拖动滑条时跟手');
+  assert.equal(sandbox.__energetic(), true, '拖动滑条仍是活力档');
 
   const frame = injectSource.slice(injectSource.indexOf('function usageTankFrame(ts) {'), injectSource.indexOf('function usageKickTank() {'));
-  assert.match(frame, /var animating = usageTankAnimating\(\);\s*if \(animating\) st\.tankTime = \(st\.tankTime \|\| 0\) \+/, '静帧时不再推进波浪时间相位');
-  assert.match(frame, /usageTankDraw\(bar, hero\);\s*if \(!usageTankAnimating\(\)\) \{[\s\S]{0,180}?st\.tankCalm = true;[\s\S]{0,80}?bar\.classList\.add\('is-calm'\);[\s\S]{0,120}?st\.tankRaf = 0;[\s\S]{0,100}?return;\s*\}/, '画完最后一帧后挂静帧类并停止 rAF 循环');
-  assert.match(injectSource, /var calm = !usageTankAnimating\(\);[\s\S]{0,160}bar\.classList\.toggle\('is-calm', calm\);/, '沸腾归零后给罐体挂静帧类');
-  assert.match(injectSource, /\.wbs-session-usage-hero-bar\.is-calm[\s\S]{0,520}animation-play-state:paused/, '静帧时暂停气泡、热光、光斑、内流与光束循环动画');
+  assert.match(frame, /st\.tankTime = \(st\.tankTime \|\| 0\) \+ \(dt \/ 1000\) \* usageTankSpeed\(\);/, '常流：每帧都按速度推进相位');
+  assert.match(frame, /usageTankDraw\(bar, hero\);\s*st\.tankRaf = requestAnimationFrame\(usageTankFrame\);\s*\}/, '画完继续排下一帧，不再因空闲停表');
+  assert.doesNotMatch(frame, /is-calm/, '液面循环不再给罐体挂静帧类');
+  assert.match(frame, /if \(!\(bar\.clientWidth > 2\) \|\| !\(bar\.clientHeight > 2\)\) \{/, '折叠/不可见导致罐体量不到尺寸时停表，展开再拉起');
+  assert.match(frame, /if \(WBS_USAGE_GENERATION !== window\.__wbsUsageGeneration\) \{\s*st\.tankRaf = 0;\s*st\.tankTs = 0;\s*st\.tankBeat = 0;\s*return;\s*\}/, '重新注入后旧代液面循环自退，不污染新面板');
+  assert.match(injectSource, /function usageKickTank\(\) \{\s*var st = conversationUsage;\s*if \(WBS_USAGE_GENERATION !== window\.__wbsUsageGeneration\) return;/, '旧代不再拉起液面循环');
+  const boilFn = injectSource.slice(injectSource.indexOf('function usageTickBoil(ts) {'), injectSource.indexOf('function usageKickBoil() {'));
+  assert.match(boilFn, /if \(WBS_USAGE_GENERATION !== window\.__wbsUsageGeneration\) \{\s*state\.boilRaf = 0;\s*state\.boilTs = 0;\s*state\.boilBeat = 0;\s*return;\s*\}/, '旧代沸腾循环自退');
+  assert.match(injectSource, /function usageKickBoil\(\) \{\s*var state = conversationUsage;\s*if \(WBS_USAGE_GENERATION !== window\.__wbsUsageGeneration\) return;/, '旧代不再拉起沸腾循环');
+
+  const calmSync = injectSource.slice(injectSource.indexOf('var calm = !usageTankEnergetic();'), injectSource.indexOf('var glints = state.tankGlintNodes || [];'));
+  assert.match(calmSync, /state\.tankCalm !== calm \|\| bar\.classList\.contains\('is-calm'\) !== calm/, 'class 缓存之外还核对真实 DOM，外部写入的 is-calm 会被当拍纠正');
+  assert.match(calmSync, /bar\.classList\.toggle\('is-calm', calm\)/, '按本拍活力档同步 is-calm');
+  assert.match(calmSync, /if \(!state\.tankRaf\) usageKickTank\(\);/, '常流循环不归 is-calm 管，被打断后由沸腾同步补拉');
+  const calmRule = sliceCssRule(injectSource, '.wbs-session-usage-hero-bar.is-calm .wbs-session-usage-hero-bar-heat', 'calm 规则');
+  assert.match(calmRule, /animation-play-state:paused/, 'is-calm 仍暂停沸腾装饰');
+  assert.match(calmRule, /hero-bar-heat/, '空闲暂停热光');
+  assert.match(calmRule, /hero-bar-bubble/, '空闲暂停气泡');
+  assert.match(calmRule, /hero-bar-beam/, '空闲暂停光束');
+  assert.match(calmRule, /hero-bar-ripple/, '空闲暂停涟漪');
+  assert.doesNotMatch(calmRule, /hero-bar-fill/, '空闲不暂停液体内流');
+  assert.doesNotMatch(calmRule, /hero-bar-glint/, '空闲保留高光点闪烁');
+  assert.ok(injectSource.indexOf('@media (prefers-reduced-motion: reduce){.wbs-session-usage-hero-bar-fill::before,.wbs-session-usage-hero-bar-fill::after{animation:none}}') >= 0,
+    '减弱动效停掉两层内流');
+  assert.match(injectSource, /:is\(html\[data-wbs-usage-motion="off"\],html\[data-wbs-lite="1"\]\) \.wbs-session-usage-hero-bar-fill::before[^']*\{animation:none\}/,
+    '关闭动效/低负载停掉内流伪元素');
   assert.match(injectSource, /USAGE_BOIL_COOL_MS = 1500[\s\S]{0,120}USAGE_BOIL_TAU_DOWN = 360/, '冷却时长保证停止后几秒内归零');
+});
+
+test('液内暗涌与液面流光只在液体裁剪区内绘制', () => {
+  const flow = sliceFunction(injectSource, 'function usageTankFlow(ctx, t, waterY, w, h, col, boil) {', 'function usageTankSheen(ctx, t, waterY, w, h, boil) {', 'usageTankFlow');
+  assert.match(flow, /if \(depth < 16\) return;/, '液柱太浅时不画暗涌，避免贴底露边');
+  assert.match(flow, /F\.alpha \* \(0\.9 \+ 0\.5 \* boil\)/, '暗涌亮度随沸腾略增');
+  assert.match(flow, /Math\.sin\(USAGE_TANK_TAU \* \(\(x - F\.spd \* t\) \/ F\.lam\) \+ F\.ph\)/, '暗涌按各自相位与方向随 t 推进');
+  const sheen = sliceFunction(injectSource, 'function usageTankSheen(ctx, t, waterY, w, h, boil) {', 'function usageTankDraw(bar, hero) {', 'usageTankSheen');
+  assert.match(sheen, /var p = \(t \* 0\.26\) % 2;\s*if \(p > 1\) p = 2 - p;/, '流光用折返而不是循环跳变');
+  assert.match(sheen, /if \(depth < 14\) return;/, '液柱太浅时不画流光');
+  const draw = sliceFunction(injectSource, 'function usageTankDraw(bar, hero) {', 'function usageTankBar() {', 'usageTankDraw');
+  const clipAt = draw.indexOf('ctx.clip()');
+  const flowAt = draw.indexOf('usageTankFlow(ctx, t, waterY, w, h, col, boil);');
+  const sheenAt = draw.indexOf('usageTankSheen(ctx, t, waterY, w, h, boil);');
+  const restoreAt = draw.indexOf('ctx.restore()', clipAt);
+  assert.ok(clipAt > 0 && flowAt > clipAt && sheenAt > flowAt && sheenAt < restoreAt,
+    '两层流动都裁在液体路径内、按暗涌到流光的顺序绘制');
 });
 
 test('上下文明细网格与模型选择列表取消延时，移出模块或弹层立即消失', () => {

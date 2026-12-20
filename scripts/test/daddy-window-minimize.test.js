@@ -3,9 +3,10 @@
 // daddy 小窗新任务态与上下折叠：
 //   1. 新建任务没有任何对话与用量时，上下文模块只留标题与液罐，读数与下方统计默认隐藏；
 //      发出第一条消息（live）或已有历史用量后立刻显示；
-//   2. 顶部提供折叠按钮：默认展开，点击后界面只剩标题栏一排「daddy小窗 + 四个按钮」，
-//      再次点击恢复展开；折叠不动宽度与位置，收起小窗回到默认展开态；
-//   3. 任何宽度（含 140px 最窄档）标题与四个按钮（含复制整个会话）都同排显示。
+//   2. 右上角不再有全局折叠按钮；上下文占用模块右上角自带折叠按钮：默认展开，
+//      点击后只收起该模块为一行（标题 + 百分比），再次点击恢复；不动宽度与位置，
+//      收起小窗回到默认展开态；
+//   3. 任何宽度（含 140px 最窄档）标题与操作按钮（设置 / 图钉 / 复制）都同排显示。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -130,36 +131,52 @@ test('新任务悬浮上下文模块不弹出空占用网格', () => {
   assert.equal(box.opened, 1, '开始任务后悬浮照常弹网格');
 });
 
-test('顶部折叠按钮存在且默认展开，最窄宽度标题与复制按钮同排显示', () => {
-  assert.match(injectSource, /var minimizeButton = el\('button', 'wbs-session-usage-minimize'\)/, '标题栏有折叠按钮');
-  assert.match(injectSource, /minimizeButton\.title = '折叠'[\s\S]{0,220}minimizeButton\.innerHTML = usageIcon\('minimize-2'\)/,
+test('取消右上角全局折叠按钮，上下文占用模块自带折叠入口', () => {
+  assert.doesNotMatch(injectSource, /wbs-session-usage-minimize/, '标题栏不再有全局折叠按钮');
+  assert.doesNotMatch(daddyUiCss, /wbs-session-usage-minimize/, '公共按钮样式里也去掉全局折叠按钮');
+  assert.match(injectSource, /var configButton = el\('button', 'wbs-session-usage-config'\)/, '标题栏保留设置按钮');
+  assert.match(injectSource, /var pinButton = el\('button', 'wbs-session-usage-pin'\)/, '标题栏保留图钉按钮');
+  assert.match(injectSource, /var copyButton = el\('button', 'wbs-session-usage-copy'\)/, '标题栏保留复制按钮');
+  assert.match(injectSource, /var heroCollapseButton = el\('button', 'wbs-session-usage-hero-collapse'\)/, '折叠按钮放进上下文占用模块');
+  assert.match(injectSource, /heroCollapseButton\.title = '折叠上下文占用'[\s\S]{0,260}heroCollapseButton\.innerHTML = usageIcon\('chevron-up'\)/,
     '默认展开态显示折叠图标与文案');
-  assert.match(injectSource, /titleActions\.appendChild\(minimizeButton\);[\s\S]{0,1800}titleActions\.appendChild\(copyButton\)/,
-    '折叠按钮排在标题操作区，复制按钮保留');
-  assert.match(injectSource, /listen\(minimizeButton, 'click'[\s\S]{0,160}toggleUsageCollapsed\(\)/, '点击切换折叠与展开');
-  assert.match(injectSource, /is-collapsed'/, '折叠态用 is-collapsed 标记');
-  assert.match(injectSource, /conversationUsage\.collapsed = false;\s*applyUsageCollapsedState\(\);/, '收起小窗后重置折叠，下次打开回到展开态');
-  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed > :not\(\.wbs-session-usage-detail-title-row\)\{display:none!important\}/,
-    '折叠后只留标题栏一排');
-  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed \.wbs-session-usage-detail-title-row\{padding-bottom:0;border-bottom:0\}/,
-    '折叠后标题栏去掉底部分隔');
+  assert.match(injectSource, /hero\.appendChild\(heroCollapseButton\);/, '折叠按钮挂在上下文占用 hero 内');
+  assert.match(injectSource, /titleActions\.appendChild\(configButton\);/, '设置按钮仍在标题操作区首位');
+  assert.match(injectSource, /listen\(heroCollapseButton, 'click'[\s\S]{0,180}toggleUsageContextCollapsed\(\)/, '点击切换该模块折叠与展开');
+  assert.match(injectSource, /is-context-collapsed'/, '折叠态用 is-context-collapsed 标记');
+  assert.match(injectSource, /conversationUsage\.contextCollapsed = false;\s*applyUsageContextCollapsedState\(\);/, '收起小窗后重置折叠，下次打开回到展开态');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-bar,\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-breakdown\{display:none\}/,
+    '折叠后藏起液罐与下方明细');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-side\{flex-direction:row;align-items:center/,
+    '折叠后只留标题 + 百分比一行');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-pct-roll\{font-size:14px/,
+    '折叠行内读数收小到单行高度');
+  assert.doesNotMatch(injectSource, /\.wbs-session-usage-popover\.is-collapsed > :not\(/,
+    '不再整窗隐藏标题栏以外的所有模块');
   assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1200}\.wbs-session-usage-copy\{display:inline-flex\}/,
     '最窄一档复制按钮仍显示');
   assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1200}\.wbs-session-usage-detail-title\{font-size:10px/,
     '最窄一档标题仍显示并收字号');
   assert.doesNotMatch(injectSource, /\.wbs-session-usage-detail-title\{display:none\}/, '任何档位都不隐藏 daddy小窗 标题');
   assert.doesNotMatch(injectSource, /conversationUsage\.minimized/, '折叠不再改宽度或记录最小化宽度');
-  assert.match(daddyUiCss, /:is\(\.wbs-session-usage-minimize, \.wbs-session-usage-config, \.wbs-session-usage-pin, \.wbs-session-usage-copy\)/,
-    '折叠按钮与其余三个共用同一套图标盒样式');
+  assert.match(daddyUiCss, /:is\(\.wbs-session-usage-config, \.wbs-session-usage-pin, \.wbs-session-usage-copy\)/,
+    '标题栏三个按钮共用同一套图标盒样式');
 });
 
-test('折叠/展开真实切换类名与按钮状态，不改宽度和位置', () => {
+test('上下文折叠真实切换类名与按钮状态，不改宽度和位置', () => {
+  var gridHidden = 0;
+  var tankKicked = 0;
+  var kept = 0;
   const box = {
     Math, Number, String, Array, Object, isFinite, parseFloat,
     conversationUsage: {},
     usageIcon: (name) => 'icon:' + name,
-    hideUsageContextGrid: () => {},
-    keepUsagePopoverInView: () => {},
+    hideUsageContextGrid: () => { gridHidden += 1; },
+    keepUsagePopoverInView: () => { kept += 1; },
+    usageKickTank: () => { tankKicked += 1; },
+    get gridHidden() { return gridHidden; },
+    get tankKicked() { return tankKicked; },
+    get kept() { return kept; },
   };
   const classes = new Set();
   const button = {
@@ -173,49 +190,50 @@ test('折叠/展开真实切换类名与按钮状态，不改宽度和位置', (
       toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
       contains(name) { return classes.has(name); },
     },
-    querySelector: (selector) => (selector === '.wbs-session-usage-minimize' ? button : null),
+    querySelector: (selector) => (selector === '.wbs-session-usage-hero-collapse' ? button : null),
   };
-  box.conversationUsage = { popover, collapsed: false };
+  box.conversationUsage = { popover, contextCollapsed: false };
   vm.createContext(box);
   vm.runInContext(
-    slice('function applyUsageCollapsedState()', 'function pinUsageDetail()') +
-    '\nthis.api = { applyUsageCollapsedState, setUsageCollapsed, toggleUsageCollapsed };',
+    slice('function applyUsageContextCollapsedState()', 'function pinUsageDetail()') +
+    '\nthis.api = { applyUsageContextCollapsedState, setUsageContextCollapsed, toggleUsageContextCollapsed };',
     box,
     { filename: 'usage-collapse.extracted.js' }
   );
   const api = box.api;
 
-  api.applyUsageCollapsedState();
-  assert.equal(button.title, '折叠');
-  assert.equal(button.attrs['aria-label'], '折叠');
-  assert.equal(button.attrs['aria-pressed'], 'false');
-  assert.equal(button.innerHTML, 'icon:minimize-2', '展开态显示折叠图标');
-  assert.equal(classes.has('is-collapsed'), false);
+  api.applyUsageContextCollapsedState();
+  assert.equal(button.title, '折叠上下文占用');
+  assert.equal(button.attrs['aria-label'], '折叠上下文占用');
+  assert.equal(button.attrs['aria-expanded'], 'true');
+  assert.equal(button.innerHTML, 'icon:chevron-up', '展开态显示收起图标');
+  assert.equal(classes.has('is-context-collapsed'), false);
 
-  assert.equal(api.toggleUsageCollapsed(), true);
-  assert.equal(classes.has('is-collapsed'), true, '点击后折叠');
-  assert.equal(classes.has('no-pop-anim'), true, '折叠切换不播放入场动画');
-  assert.equal(button.title, '展开', '折叠后按钮改为展开');
-  assert.equal(button.attrs['aria-label'], '展开');
-  assert.equal(button.attrs['aria-pressed'], 'true');
-  assert.equal(button.innerHTML, 'icon:maximize-2', '折叠态显示展开图标');
+  assert.equal(api.toggleUsageContextCollapsed(), true);
+  assert.equal(classes.has('is-context-collapsed'), true, '点击后折叠上下文占用');
+  assert.equal(button.title, '展开上下文占用', '折叠后按钮改为展开');
+  assert.equal(button.attrs['aria-label'], '展开上下文占用');
+  assert.equal(button.attrs['aria-expanded'], 'false');
+  assert.equal(button.innerHTML, 'icon:chevron-down', '折叠态显示展开图标');
+  assert.equal(box.gridHidden, 1, '折叠时收起占用网格');
   assert.equal(popover.style.width, '168px', '折叠不改宽度');
   assert.equal(popover.style.left, '1256px', '折叠不改位置');
   assert.equal(popover.style.top, '117px', '折叠不改顶部位置');
   assert.equal(popover.style.maxHeight, '735px', '折叠不改高度上限');
 
-  assert.equal(api.toggleUsageCollapsed(), false);
-  assert.equal(classes.has('is-collapsed'), false, '再次点击恢复展开');
-  assert.equal(button.title, '折叠');
-  assert.equal(button.attrs['aria-label'], '折叠');
-  assert.equal(button.attrs['aria-pressed'], 'false');
-  assert.equal(button.innerHTML, 'icon:minimize-2');
+  assert.equal(api.toggleUsageContextCollapsed(), false);
+  assert.equal(classes.has('is-context-collapsed'), false, '再次点击恢复展开');
+  assert.equal(button.title, '折叠上下文占用');
+  assert.equal(button.attrs['aria-expanded'], 'true');
+  assert.equal(button.innerHTML, 'icon:chevron-up');
+  assert.equal(box.tankKicked, 1, '展开后重新拉起液面循环');
+  assert.equal(box.gridHidden, 1, '展开不额外收起网格');
   assert.equal(popover.style.width, '168px');
   assert.equal(popover.style.left, '1256px');
   assert.equal(popover.style.top, '117px');
 });
 
-test('折叠切换带完整 i18n 文案', () => {
+test('上下文折叠按钮带完整 i18n 文案', () => {
   const start = injectSource.indexOf('var WBS_I18N_EN = {');
   const end = injectSource.indexOf('function wbsIsBuiltinAutomation(');
   assert.ok(start > 0 && end > start);
@@ -224,4 +242,6 @@ test('折叠切换带完整 i18n 文案', () => {
   vm.runInContext(injectSource.slice(start, end), sandbox);
   assert.equal(sandbox.wbsTranslateString('折叠', 'en'), 'Collapse');
   assert.equal(sandbox.wbsTranslateString('展开', 'en'), 'Expand');
+  assert.equal(sandbox.wbsTranslateString('折叠上下文占用', 'en'), 'Collapse context usage');
+  assert.equal(sandbox.wbsTranslateString('展开上下文占用', 'en'), 'Expand context usage');
 });

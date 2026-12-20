@@ -33,9 +33,9 @@ function makeStoreHarness(temp) {
     'inspiration store'
   );
   const MAX = 5;
-  const sandbox = { DATA_DIR: temp, fs, path, MAX_INSPIRATIONS_PER_CONV: MAX, log: () => {} };
+  const sandbox = { DATA_DIR: temp, fs, path, MAX_INSPIRATIONS_PER_CONV: MAX, log: () => {}, safeKey: (s) => String(s || 'unknown').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80) };
   vm.createContext(sandbox);
-  vm.runInContext(storeSrc + '\nthis.API = { readInspirations, writeInspirations, normalizeInspirationContent, inspirationSummary, validateInspirationKey, listInspirationRecords, deleteInspirationsForConversations, readInspirationRecord, persistInspirationRecord, displayInspirationContent, inspirationIndexPath };', sandbox);
+  vm.runInContext(storeSrc + '\nthis.API = { readInspirations, writeInspirations, normalizeInspirationContent, inspirationSummary, validateInspirationKey, listInspirationRecords, deleteInspirationsForConversations, migrateInspirationRecords, readInspirationRecord, persistInspirationRecord, displayInspirationContent, inspirationIndexPath };', sandbox);
   return sandbox.API;
 }
 
@@ -102,10 +102,96 @@ test('存储层真实读写：新增、双态、撤回、每会话隔离', () =>
 });
 
 test('/api/inspiration-add 满 5 条返回 409，且拒绝空内容', () => {
-  const block = slice(daemonSource, "p === '/api/inspiration-add'", '// 编辑：POST /api/inspiration-update', 'inspiration-add handler');
+  const block = slice(daemonSource, "p === '/api/inspiration-add'", '// 迁移：POST /api/inspiration-migrate', 'inspiration-add handler');
   assert.match(block, /existing\.length >= MAX_INSPIRATIONS_PER_CONV/, '达到上限判定');
   assert.match(block, /json\(res, 409,/, '满额返回 409');
   assert.match(block, /if \(!content\.text\.trim\(\) && !content\.items\.length\) return json\(res, 400/, '空内容拒绝');
+});
+
+test('新会话灵感桶：迁移记录改归属并重签 key，保留双态，目标满额时余下留原桶', () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-inspiration-move-'));
+  try {
+    const api = makeStoreHarness(temp);
+    const mk = (text) => api.normalizeInspirationContent({ text, items: [] });
+    const base = (key, conv, content, createdAt) => ({
+      key, conversationId: conv,
+      createdAt, updatedAt: createdAt,
+      original: content, enhanced: null, display: 'original', enhancedAt: null,
+      summary: api.inspirationSummary(content),
+    });
+    const draftKey = 'wbs-new-session';
+    api.writeInspirations([
+      base('i__wbs-new-session__1_a', draftKey, mk('草稿一'), '2026-12-20T00:00:00.000Z'),
+      base('i__wbs-new-session__2_b', draftKey, mk('草稿二'), '2026-12-20T00:01:00.000Z'),
+      base('i__other__1_c', 'other', mk('别的会话'), '2026-12-20T00:02:00.000Z'),
+    ]);
+    // 给第二条加增强文，迁移后双态/展示态必须原样保留。
+    const enhanced = api.readInspirationRecord('i__wbs-new-session__2_b');
+    enhanced.enhanced = mk('草稿二-增强');
+    enhanced.display = 'enhanced';
+    enhanced.enhancedAt = '2026-12-20T00:03:00.000Z';
+    api.persistInspirationRecord(enhanced);
+
+    const moved = api.migrateInspirationRecords(draftKey, 'sess-new');
+    assert.deepEqual(JSON.parse(JSON.stringify(moved)), { moved: 2, remaining: 0 }, '两条全部迁入新会话');
+    const target = api.listInspirationRecords('sess-new');
+    assert.equal(target.length, 2, '目标会话拿到两条');
+    assert.deepEqual(Array.from(target, (r) => r.original.text).sort(), ['草稿一', '草稿二'], '内容完整迁移');
+    assert.ok(target.every((r) => /^i__sess-new__/.test(r.key)), 'key 改签为新会话前缀');
+    assert.equal(api.listInspirationRecords(draftKey).length, 0, '原草稿桶清空');
+    assert.equal(api.listInspirationRecords('other').length, 1, '无关会话不受影响');
+    const kept = target.find((r) => r.original.text === '草稿二');
+    assert.equal(kept.display, 'enhanced', '展示态保留');
+    assert.equal(kept.enhanced.text, '草稿二-增强', '增强文保留');
+    assert.equal(kept.enhancedAt, '2026-12-20T00:03:00.000Z', '增强时间保留');
+
+    // 目标会话已有 4 条：只放得下 1 条，另一条留在草稿桶。
+    api.writeInspirations([
+      base('i__wbs-new-session__3_a', draftKey, mk('待迁一'), '2026-12-20T00:04:00.000Z'),
+      base('i__wbs-new-session__4_b', draftKey, mk('待迁二'), '2026-12-20T00:05:00.000Z'),
+      ...Array.from({ length: 4 }, (_, i) => base('i__sess-new__e' + i, 'sess-new', mk('已有' + i), '2026-12-20T00:06:00.000Z')),
+    ]);
+    const partial = api.migrateInspirationRecords(draftKey, 'sess-new');
+    assert.deepEqual(JSON.parse(JSON.stringify(partial)), { moved: 1, remaining: 1 }, '按目标空位迁移，余下不丢');
+    assert.equal(api.listInspirationRecords('sess-new').length, 5, '目标不超过每会话上限');
+    assert.equal(api.listInspirationRecords(draftKey).length, 1, '多余记录留在原桶');
+
+    // 迁移接口接线。
+    const migrateApi = slice(daemonSource, "p === '/api/inspiration-migrate'", '// 编辑：POST /api/inspiration-update', 'inspiration-migrate');
+    assert.match(migrateApi, /migrateInspirationRecords\(from, to\)/, '路由复用存储层迁移');
+    assert.match(migrateApi, /缺少会话 id/, '缺少 from/to 拒绝');
+    const migrateFn = slice(daemonSource, 'function migrateInspirationRecords(from, to) {', 'function deleteInspirationsForConversations', 'migrateInspirationRecords');
+    assert.match(migrateFn, /MAX_INSPIRATIONS_PER_CONV - already/, '按目标会话上限腾空位');
+    assert.match(migrateFn, /conversationId: target/, '改归属到目标会话');
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test('新会话也直接显示灵感入口：CodeDaddy/WorkBuddy 新任务输入区与草稿桶接线', () => {
+  const surface = slice(injectSource, 'var COMPOSER_SURFACE_SELECTOR =', 'function positionStash()', 'composer surface');
+  assert.match(surface, /agents-chat-input/, 'CodeDaddy Agents 输入区容器');
+  assert.match(surface, /agents-new-task-home|agents-new-task-composer/, 'CodeDaddy 新建任务输入区容器');
+  assert.match(surface, /wb-home-composer|wb-home-route__input-box/, 'WorkBuddy 新任务输入区容器');
+  const hasReal = slice(injectSource, 'function hasRealSessionComposer() {', 'function isWelcomePage()', 'hasRealSessionComposer');
+  assert.match(hasReal, /isComposerSurfaceEditor\(ed\)/, '新任务输入区也算真实输入框，不再要求已建会话');
+  const newSurface = slice(injectSource, 'function inspIsNewSessionSurface() {', 'var inspDraftKnownConvIds = null;', 'inspIsNewSessionSurface');
+  assert.match(newSurface, /agents-new-task-button\.is-selected/, 'CodeDaddy 新建任务选中态识别');
+  assert.match(newSurface, /querySelector\('\.wb-home-page'\)/, 'WorkBuddy 新任务首页识别');
+  const inspId = slice(injectSource, 'function inspCurrentSessionId() {', 'function inspRecordByKey(key) {', 'inspCurrentSessionId');
+  assert.match(inspId, /if \(inspIsNewSessionSurface\(\)\)[\s\S]*?return INSP_NEW_SESSION_CONV;[\s\S]*?return currentStashSessionId\(\);/, '新会话使用独立草稿桶，不落到侧栏第一个会话');
+  assert.match(injectSource, /var INSP_NEW_SESSION_CONV = 'wbs-new-session';/, '新会话草稿桶常量');
+  const load = slice(injectSource, 'function loadInspRecords() {', '// 每条灵感两件事', 'loadInspRecords');
+  assert.match(load, /maybeMigrateInspDraft\(\)/, '加载前检查新会话迁移');
+  const migrate = slice(injectSource, 'function maybeMigrateInspDraft() {', 'function inspCurrentSessionId() {', 'maybeMigrateInspDraft');
+  assert.match(migrate, /api\('\/api\/inspiration-migrate'/, '首次拿到真实会话 id 后调用迁移接口');
+  assert.match(migrate, /known\.indexOf\(real\) >= 0/, '点侧栏已有会话不迁移');
+  assert.match(migrate, /Date\.now\(\) - inspDraftSendPendingAt > 120000/, '只在发送后短窗口内迁移');
+  assert.match(injectSource, /function onInspSendClickCapture\(event\) \{[\s\S]*?noteInspNewSessionSend\(\);[\s\S]*?noteInspSendAttempt\(\);/, '点发送记录新会话发送待迁移');
+  assert.match(injectSource, /function onInspSendKeydownCapture\(event\) \{[\s\S]*?noteInspNewSessionSend\(\);[\s\S]*?noteInspSendAttempt\(\);/, '回车发送同样记录待迁移');
+  const clear = slice(injectSource, 'function clearModernComposerDraft(ed, sessionId) {', 'function clearComposerViaOnChange(expectedContent) {', 'clearModernComposerDraft');
+  assert.match(clear, /var newSessionDraft = sessionId === INSP_NEW_SESSION_CONV;/, '识别新会话草稿桶');
+  assert.match(clear, /if \(!storeMatched && newSessionDraft\)[\s\S]*?store\.api\.clear/, '新会话清空同 fiber 的 composer store');
 });
 
 test('编辑只落当前展示态，不改归属；撤回回原文；发送仅填入；增强操纵宿主按钮', () => {
@@ -138,11 +224,14 @@ test('sendStashToComposer 支持 noSend 仅填入分支', () => {
   assert.doesNotMatch(noSendBranch, /cdpMouseClick/, '仅填入分支不点击发送');
 });
 
-test('前端：点击灵感按钮存入当前输入，浮层仅展示列表', () => {
-  assert.match(injectSource, /id="wbs-insp-card"/, '会话页有灵感卡片');
-  assert.match(injectSource, /id="wbs-insp-card-list"/, '灵感列表容器');
+test('前端：灵感按钮存入当前输入，浮层仅展示列表，会话页面板不放卡片', () => {
+  assert.doesNotMatch(injectSource, /id="wbs-insp-card"/, '会话页面板不再出现灵感卡片');
+  assert.doesNotMatch(injectSource, /id="wbs-insp-card-list"/, '会话页不再渲染灵感列表容器');
+  assert.doesNotMatch(injectSource, /wbs-insp-card-list/, '卡片专用样式一并移除');
+  assert.doesNotMatch(injectSource, /inspCard\.addEventListener/, '不再给会话页卡片绑事件');
+  assert.match(injectSource, /id="wbs-insp-pop-list"/, '输入框灵感浮层保留列表容器');
+  assert.match(injectSource, /pop\.addEventListener\('click', onInspCardClick\)/, '浮层行操作事件委托保留');
   assert.match(injectSource, /var INSP_LIMIT = 5;/, '每会话上限 5');
-  assert.match(injectSource, /inspCard\.addEventListener\('click', onInspCardClick\)/, '灵感卡片统一事件委托');
   assert.match(injectSource, /api\('\/api\/inspiration-add'/, '按钮走新增灵感 API');
   assert.doesNotMatch(injectSource, /scope: 'all'/, '不再有全部会话范围状态');
   assert.match(injectSource, /\/api\/inspiration-list\?conversationId=/, '只按当前会话拉取灵感');
@@ -300,7 +389,7 @@ test('灵感悬浮预览：左侧全文小窗与快捷短语同款可滚动，�
   assert.match(injectSource, /\.wbs-insp-tip\.is-visible\{opacity:1;visibility:visible;pointer-events:auto\}/, '悬停显示并可交互滚动');
   assert.match(injectSource, /\.wbs-insp-tip-body\{[^}]*max-height:240px;overflow-y:auto/, '长文可上下滚动');
   assert.match(injectSource, /\.wbs-insp-pop-list\{[^}]*overflow:visible/, '列表不裁切左侧小窗');
-  assert.match(injectSource, /\.wbs-insp-card-list \.wbs-insp-tip\{display:none\}/, '仅输入框浮层显示预览小窗');
+  assert.doesNotMatch(injectSource, /\.wbs-insp-card-list/, '不再有会话页卡片隐藏预览小窗的补丁');
   assert.match(injectSource, /wireInspHoverTips\(popList\)/, '浮层渲染后接线悬停预览');
   const wire = slice(injectSource, 'function wireInspHoverTips(listNode) {', 'function hideInspSendTip() {', 'wireInspHoverTips');
   assert.match(wire, /item\.addEventListener\('mouseenter', showTip\)/, '悬停行显示小窗');
@@ -410,6 +499,10 @@ function composerStoreHarness(pageOptions = {}) {
     blocks: Array.isArray(pageOptions.blocks) ? pageOptions.blocks.map((b) => ({ ...b })) : [],
     activeSessionId: pageOptions.activeSessionId === undefined ? 'conv-1' : pageOptions.activeSessionId,
     storeFound: pageOptions.storeFound !== false,
+    staleSameText: !!pageOptions.staleSameText,
+    domText: pageOptions.domText === undefined
+      ? (Array.isArray(pageOptions.blocks) ? pageOptions.blocks.map((b) => b.text || '').join('') : '')
+      : pageOptions.domText,
     calls: { setText: [], clear: 0, send: 0, focusAtEnd: 0, focus: 0 },
     sendHandler: pageOptions.sendHandler || null,
   };
@@ -418,22 +511,38 @@ function composerStoreHarness(pageOptions = {}) {
     api: {
       getDraft() { return { content: { blocks: state.blocks.map((b) => ({ ...b })) } }; },
       isEmpty() { return !state.blocks.some((b) => b && b.type === 'text' && String(b.text || '').trim()); },
-      setText(text) { state.calls.setText.push(text); state.blocks = text ? [{ type: 'text', text }] : []; },
-      clear() { state.calls.clear += 1; state.blocks = []; },
+      setText(text) {
+        state.calls.setText.push(text);
+        const prevText = state.blocks.map((b) => b.text || '').join('');
+        state.blocks = text ? [{ type: 'text', text }] : [];
+        // 真实 store 对内容相同的 set-text 不产生新状态，订阅不会触发，DOM 保持原样。
+        if (state.staleSameText && text === prevText) return;
+        state.domText = text;
+      },
+      clear() { state.calls.clear += 1; state.blocks = []; state.domText = ''; },
       focusAtEnd() { state.calls.focusAtEnd += 1; },
       focus() { state.calls.focus += 1; },
       async send() {
         state.calls.send += 1;
         if (state.sendHandler) return state.sendHandler(state);
         state.blocks = [];
+        state.domText = '';
         return { ok: true };
       },
     },
   };
   const editor = {
+    tagName: 'DIV',
     getBoundingClientRect() { return { width: 600, height: 48, top: 400, left: 100, bottom: 448, right: 700 }; },
     closest() { return null; },
     parentElement: null,
+    cloneNode() {
+      return {
+        innerText: state.domText,
+        textContent: state.domText,
+        querySelectorAll() { return []; },
+      };
+    },
   };
   if (state.storeFound) editor.__reactFiber$test = { memoizedProps: { store }, return: null };
   const windowObj = {};
@@ -535,6 +644,25 @@ test('新版输入框：填入实时写入官方 composer store 并聚焦，不�
   assert.equal(page.state.blocks[0].text, '第一行\n第二行', 'store 草稿已是填入内容');
 });
 
+test('新版输入框：store 已是同一文本但输入框 DOM 未同步时，填入强制对账并当场可见', async () => {
+  const page = composerStoreHarness({
+    blocks: [{ type: 'text', text: '同一段灵感' }],
+    staleSameText: true,
+    domText: '',
+  });
+  const harness = loadSendStashToComposer(page);
+  const result = await harness.send({ content: { text: '同一段灵感', items: [] }, noSend: true });
+  assert.equal(result.filled, true, '返回已填入');
+  assert.equal(page.state.domText, '同一段灵感', '可见输入框 DOM 立即与 store 一致');
+  assert.ok(page.state.calls.clear >= 1, '通过 clear 制造状态变化驱动编辑器对账');
+  assert.deepEqual(page.state.calls.setText, ['同一段灵感', '同一段灵感'], '先 setText 命中旧 store，再清空后写回');
+});
+
+test('存入灵感清空输入框前设置当前会话 id，避免绕过官方 store 只清 DOM', () => {
+  const save = slice(injectSource, 'function saveComposerToInspiration() {', '// 灵感暂存与会话绑定', 'saveComposerToInspiration');
+  assert.match(save, /stashSessionAtClick = inspSid \|\| null;[\s\S]*?clearComposerViaOnChange\(content\);/, '清空前绑定本次会话 id，clearModernComposerDraft 才会清官方 store 草稿');
+});
+
 test('新版输入框：立即发送走官方 store.api.send，发送成功清空草稿才算成功', async () => {
   const page = composerStoreHarness();
   const harness = loadSendStashToComposer(page);
@@ -625,7 +753,9 @@ test('sendStashToComposer：纯文本先走 store 链路，rich items 与旧版�
   const legacyAt = fn.indexOf('const focusExpr =');
   assert.ok(storeAt > 0, '接入 store 写入/准备');
   assert.ok(legacyAt > 0 && storeAt < legacyAt, 'store 链路在旧 CDP 聚焦/键入之前');
-  assert.match(fn, /if \(!allItems\.length\) \{[\s\S]*?composerStoreTransferExpr\(record\.noSend \? 'fill' : 'prepare'/, '仅纯文本走 store，含图片/块的内容保留原链路');
+  assert.match(fn, /const codeBuddyNative = typeof PROFILE !== 'undefined' && PROFILE &&\s*\(PROFILE\.id === 'codebuddy-cn' \|\| PROFILE\.id === 'codebuddy-intl'\);/, '识别 CodeDaddy 原生输入框');
+  assert.match(fn, /if \(!allItems\.length && !codeBuddyNative\) \{[\s\S]*?composerStoreTransferExpr\(record\.noSend \? 'fill' : 'prepare'/, '仅 WorkBuddy 纯文本走 store；CodeDaddy 原生输入框与含图片/块的内容保留原链路');
+  assert.match(fn, /if \(codeBuddyNative\) \{[\s\S]{0,900}ref\.replace\(/, 'CodeDaddy 纯文本经 imperative ref 即时同步 Slate 模型与 DOM，不等切会话重绘');
   assert.match(fn, /if \(record\.beforeSubmit\) await record\.beforeSubmit\(\);\s*if \(record\.guard\) await record\.guard\(\);\s*let submitted = null;/, '提交前执行 beforeSubmit/guard 钩子');
   assert.match(fn, /composerStoreTransferExpr\('submit'/, '提交阶段调用官方 store.api.send');
   assert.match(fn, /storeValue\.unavailable !== true/, 'store 不可用时回退旧链路');

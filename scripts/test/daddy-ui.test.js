@@ -452,10 +452,10 @@ test('小窗能缩到很小，窄窗内容按容器宽度收口', () => {
     '最窄一档标题收字号与四个按钮同排显示');
   assert.match(injectSource, /@container wbs-usage \(max-width:152px\)[\s\S]{0,1100}flex-basis:18px;width:18px;height:18px/,
     '最窄一档四个按钮收一档给标题让位');
-  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed > :not\(\.wbs-session-usage-detail-title-row\)\{display:none!important\}/,
-    '折叠后只留标题栏一排');
-  assert.match(injectSource, /\.wbs-session-usage-popover\.is-collapsed \.wbs-session-usage-detail-title-row\{padding-bottom:0;border-bottom:0\}/,
-    '折叠后标题栏去掉底部分隔');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-bar,\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-breakdown\{display:none\}/,
+    '折叠上下文占用后藏起液罐与明细');
+  assert.match(injectSource, /\.wbs-session-usage-popover\.is-context-collapsed \.wbs-session-usage-hero-side\{flex-direction:row;align-items:center/,
+    '折叠后只留标题 + 百分比一行');
   assert.doesNotMatch(injectSource, /\.wbs-session-usage-copy\{display:none\}/,
     '任何档位都不再隐藏复制整个会话按钮');
   assert.match(injectSource, /--wbs-usage-tank-w:50px;--wbs-usage-tank-h:92px;/, '上下文占用圆柱体整体缩小');

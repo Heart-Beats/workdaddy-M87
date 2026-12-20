@@ -166,6 +166,9 @@ test('松手、调宽都记新落点，双击清空回到贴边', () => {
   assert.match(resize, /saveUsagePopoverPos\(conversationUsage\.dragLeft, conversationUsage\.dragTop\);/, '调宽后同样记落点');
   const drag = pick('function wireUsagePopoverDrag(', 'function wireUsagePopoverResize(');
   assert.match(drag, /clearUsagePopoverPos\(\);/, '双击清空落点');
+  assert.match(drag, /listen\(handle, 'dblclick', function \(event\) \{\s*\/\/[^\n]*\n\s*\/\/[^\n]*\n\s*if \(event\.target && event\.target\.closest && event\.target\.closest\('button,input,select,textarea,\[role="button"\]'\)\) return;/,
+    '标题栏操作按钮连点两下的 dblclick 冒泡不能误触发双击复位');
+  assert.match(drag, /if \(event\.target && event\.target\.closest && event\.target\.closest\('button'\)\) return;/, '拖动起点同样忽略按钮上的按下');
   assert.doesNotMatch(drag, /localStorage\.removeItem\('wbs-usage-pop-pos-v2'\)/, '不再直接动旧键');
   assert.match(injectSource, /userPlaced: false,/, '「亲手摆过」只在本次会话有效，下次启动仍做压正文检查');
 });

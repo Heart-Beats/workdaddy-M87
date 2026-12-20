@@ -3,9 +3,10 @@
 // 积分到期分布浮层的列顺序回归。
 //
 // 锁定的行为：
-//   1. 从左到右依次为 天数、积分、明细条；
+//   1. 从左到右依次为 天数、积分图标、积分、明细条；每行积分数字左侧带积分图标；
 //   2. 头部不再显示「剩余天数 积分」提示小字；
-//   3. CSS grid 三列宽度顺序与 DOM 顺序一致（天数 46px / 积分 56px / 明细条伸缩）；
+//   3. CSS grid 四列宽度顺序与 DOM 顺序一致（天数 46px / 积分图标 14px / 积分 56px / 明细条伸缩）；
+//   4. 底部不再显示任何汇总行（原有「N 个账号」以及未获取余额/不限量提示全部移除）；
 //   4. 滚动条复用浮层通用配色（--wb-scrollbar-thumb 宿主一致链），内容溢出即常驻显示，
 //      不再靠 .is-scrolling 临时显色。
 //
@@ -35,7 +36,7 @@ const RENDER_SOURCE = slice(
   '        popup.hidden = false;'
 );
 
-function renderSummary() {
+function renderSummary(overrides) {
   const sandbox = Object.assign({
     Date, Math, Number, String, Object, Array,
     popup: { innerHTML: '' },
@@ -60,7 +61,9 @@ function renderSummary() {
     creditSummaryTip: function () { return '额度提示'; },
     esc: function (v) { return String(v); },
     fmtCredits: function (v) { return Number(v).toFixed(2); },
+    CREDIT_ICON: '<svg class="credit-icon" data-credit-icon></svg>',
   });
+  if (overrides) Object.assign(sandbox.summary, overrides);
   vm.createContext(sandbox);
   vm.runInContext('(function () {' + RENDER_SOURCE + '})()', sandbox);
   return sandbox.popup.innerHTML;
@@ -81,14 +84,29 @@ test('积分到期浮层每行按 天数 → 积分 → 明细条 从左到右�
     const next = rowStarts[index + 1] === undefined ? html.length : rowStarts[index + 1];
     const row = html.slice(start, next);
     const daysAt = row.indexOf('<span>');
+    const iconAt = row.indexOf('wbs-credit-summary-icon');
     const creditsAt = row.indexOf('<b>');
     const barAt = row.indexOf('wbs-credit-summary-track');
     assert.ok(daysAt !== -1, '第 ' + (index + 1) + ' 行应有天数标签');
+    assert.ok(iconAt !== -1, '第 ' + (index + 1) + ' 行积分数字左侧应有积分图标');
     assert.ok(creditsAt !== -1, '第 ' + (index + 1) + ' 行应有积分值');
     assert.ok(barAt !== -1, '第 ' + (index + 1) + ' 行应有明细条');
-    assert.ok(daysAt < creditsAt && creditsAt < barAt,
-      '第 ' + (index + 1) + ' 行顺序应为 天数→积分→明细条，实际 ' + [daysAt, creditsAt, barAt].join('/'));
+    assert.ok(daysAt < iconAt && iconAt < creditsAt && creditsAt < barAt,
+      '第 ' + (index + 1) + ' 行顺序应为 天数→积分图标→积分→明细条，实际 ' + [daysAt, iconAt, creditsAt, barAt].join('/'));
+    assert.match(row.slice(iconAt, creditsAt), /data-credit-icon/, '积分图标复用 CREDIT_ICON 矢量');
+    assert.match(row.slice(iconAt, creditsAt), /aria-hidden="true"/, '装饰图标对读屏隐藏');
   });
+});
+
+test('积分到期分布不再渲染任何底部汇总行', () => {
+  const html = renderSummary();
+  assert.ok(!html.includes('个账号'), '不显示「N 个账号」');
+  assert.ok(!html.includes('wbs-credit-summary-foot'), '底部汇总行整体不渲染');
+  const withNotes = renderSummary({ unavailable: 1, unlimited: 2 });
+  assert.ok(!withNotes.includes('wbs-credit-summary-foot'), '有未获取余额/不限量账号时底部这一行同样不渲染');
+  assert.ok(!withNotes.includes('未获取余额'), '未获取余额提示不再显示');
+  assert.ok(!withNotes.includes('个不限量'), '不限量提示不再显示');
+  assert.ok(!injectSource.includes('wbs-credit-summary-foot'), '对应样式与模板一并移除');
 });
 
 test('积分到期浮层头部不再显示提示小字', () => {
@@ -107,10 +125,10 @@ function cssRule(selector) {
   return injectSource.slice(start + needle.length, end);
 }
 
-test('积分到期浮层 CSS 三列紧凑排列 天数→积分→明细条', () => {
+test('积分到期浮层 CSS 四列紧凑排列 天数→积分图标→积分→明细条', () => {
   const rule = cssRule('.wbs-credit-summary-row');
-  assert.match(rule, /grid-template-columns:46px 56px minmax\(30px,1fr\)/,
-    '列宽应为 天数 46px、积分 56px、明细条伸缩，缩短天数与积分之间的空白');
+  assert.match(rule, /grid-template-columns:46px 14px 56px minmax\(30px,1fr\)/,
+    '列宽应为 天数 46px、积分图标 14px、积分 56px、明细条伸缩，缩短各列之间的空白');
   assert.match(rule, /gap:6px/, '列间距收紧到 6px');
   assert.match(cssRule('.wbs-credit-summary-row>b'), /text-align:left/,
     '积分左对齐，紧跟天数列，不再右对齐留出大片空白');
