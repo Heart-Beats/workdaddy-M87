@@ -22,6 +22,13 @@ function shouldRefreshAccessToken(auth, now = Date.now(), thresholdMs = DAY_MS) 
   return expiresAt === null || expiresAt <= now || expiresAt - now < thresholdMs;
 }
 
+// 服务端明确拒绝这份凭据：重试没有意义，只能重新登录。
+// 官方返回形如 `12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)`。
+const AUTH_REJECTED_PATTERN = /(^|\D)(401|403)(\D|$)|invalid_grant|revoked|unauthorized/i;
+function isAuthRejectedError(message) {
+  return AUTH_REJECTED_PATTERN.test(String(message || ''));
+}
+
 function responseMessage(payload, status) {
   if (payload && typeof payload === 'object') {
     const value = payload.message || payload.msg || payload.error;
@@ -98,4 +105,4 @@ async function refreshAuthToken(auth, options = {}) {
   return { ok: true, auth: next };
 }
 
-module.exports = { DAY_MS, normalizeTimestamp, shouldRefreshAccessToken, refreshAuthToken };
+module.exports = { DAY_MS, normalizeTimestamp, shouldRefreshAccessToken, isAuthRejectedError, refreshAuthToken };

@@ -121,6 +121,7 @@ test('原生会话暂不可读时保留登录文件，只有显式退出才删�
       path,
       AUTH_FILE: authFile,
       nativeAuthSyncTail: Promise.resolve(),
+      nativeAuthUnreadableLoggedAt: 0,
       log: (line) => logs.push(line),
       accountIdentity: (value) => String((value && value.uid) || ''),
       writeCodeBuddyNativeState: (uid, explicitLogout) => writes.push({ uid, explicitLogout }),
