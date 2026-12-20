@@ -6,7 +6,7 @@ WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版�
 
 - 仓库：<https://github.com/M87shaonv/workdaddy-M87>
 - 镜像：<https://gitee.com/M87monster/workdaddy-M87>
-- 当前版本：`5.2.0.13`（`DAEMON_BUILD_ID = release-5.2.0.13-official-space-groups`）
+- 当前版本：`5.2.0.14`（`DAEMON_BUILD_ID = release-5.2.0.14-official-space-groups`）
 - 产品：`workbuddy-cn`（WorkDaddy）、`workbuddy-ai`（WorkDaddy AI）、`codebuddy-cn`（CodeDaddy CN）、`codebuddy-intl`（CodeDaddy）
 - 源码：`scripts/` 是唯一运行时，核心逻辑使用 Node.js 与浏览器端 JavaScript，原生启动器使用 Go，打包脚本使用 PowerShell、Inno Setup 与 Shell
 - 平台：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -62,7 +62,7 @@ WorkDaddy-M87 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版�
 
 ```powershell
 # Windows PowerShell
-Get-FileHash .\workdaddy-Setup-5.2.0.13.exe -Algorithm SHA256
+Get-FileHash .\workdaddy-Setup-5.2.0.14.exe -Algorithm SHA256
 ```
 
 ```bash
@@ -138,7 +138,10 @@ daddy 小窗在 ChatGPT、Gemini、Claude、DeepSeek、Kimi、MiniMax 六种主�
 | 健康状态 | 分为健康、积分不足、模型限流、身份过期四种；模型限流可以查看被限流的模型与重置时间。 |
 | 登录与备份 | 支持通过系统浏览器扫码授权登录新账号，授权成功后自动切换到新账号；支持将账号导出为加密备份文件，或从加密文件导入账号。 |
 | 自动切换 | 开启积分不足时自动切换账号后，当前账号积分不足时会自动切换到积分最高的账号，切换过程不发送任何消息。 |
-| 账号池互通 | 只读扫描其它产品中已经登录的账号，可按需一键导入本产品；目标账号已存在时不会覆盖。国内版之间、国际版之间可以互相导入，国内版与国际版的登录互不通用。 |
+| 账号池互通 | 只读扫描其它产品中已经登录的账号，可按需一键导入本产品；本产品已有且可用时不覆盖，只有本产品这份已过期或被服务端拒绝时才用对方的副本接回。国内版之间、国际版之间可以互相导入，国内版与国际版的登录互不通用。 |
+| 凭据续期 | 切号与导入都不会主动换发凭据，只有 accessToken 临近过期时才用官方刷新接口续期；你在客户端里继续使用时，宿主换发到的新凭据会同步给同区域的其它产品，避免旧 refresh token 被反复使用。 |
+| 同账号单点在线 | 同一账号同一时刻只允许在一个产品里保持登录态：切到正在其它产品使用的账号会被拦下并提示。两个产品同时登录同一账号会共用同一条刷新链，任一方刷新都会让另一方的凭据作废，落后方再刷新还会触发复用检测把整条链一起吊销。 |
+| 失效后重新登录 | 账号显示「身份过期」时，在账号页点「登录新账号」，用该账号再授权一次即可：登录会在服务端新建一条独立的链，无感登录会自动覆盖本产品那份失效凭据。刷新接口不能新建链，用旧凭据刷新只会把链换走。 |
 
 ## 多账号会话同步
 
@@ -277,6 +280,14 @@ daddy 小窗在 ChatGPT、Gemini、Claude、DeepSeek、Kimi、MiniMax 六种主�
 
 可以。四个产品数据目录相互独立，各自维护账号、会话与设置；但国内版与国际版的登录互不通用，账号池互通只在同类区域之间可用（国内版之间、国际版之间）。
 
+**同一个账号可以在两个产品里同时登录吗？**
+
+可以，但必须分别在各自产品里授权登录一次，让每个产品各自拥有一条独立的刷新链。只把一方的账号备份导入另一方、让两边共用同一份凭据是不行的：官方一条链只认最后换发的那份，两边同时刷新会互相作废，落后方再刷新还会触发复用检测，把整条链一起吊销，最后两边都要重新登录。工具会拦下「切换到正在其它产品使用的账号」这一操作并给出提示。
+
+**账号显示「身份过期」怎么办？**
+
+在账号页点「登录新账号」，用该账号再授权一次。登录是唯一能在服务端新建链的动作，完成后无感登录会把新会话写入本产品账号池并覆盖那份失效凭据；刷新接口只能在原链上轮换，救不回已被吊销的链。
+
 **会与其它注入插件冲突吗？**
 
 - **agy-capsule**：面向 Antigravity，数据层与 WorkDaddy 没有交集，可以同时安装。
@@ -349,7 +360,7 @@ git config core.hooksPath .githooks
 powershell -File scripts/build-windows-native.ps1
 
 # 四个产品全量构建（需要 Git Bash、Inno Setup 6、Python、Go）
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.13
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.14
 
 # 本地一键构建并发布 Gitee 发行版（macOS dmg 自动从 GitHub 下载）
 Publish-Gitee.cmd
