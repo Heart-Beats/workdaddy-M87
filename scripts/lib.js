@@ -1214,9 +1214,13 @@ function recoverCorruptMetaFromBackup(dataDir) {
 // 用钩子而不是直接引用缓存变量，避免 writeMeta 依赖后面才声明的 const。
 let invalidateAutoCopyConfigCacheHook = null;
 
-function writeMeta(dataDir, meta) {
+function writeMeta(dataDir, meta, options) {
   // 即使调用方绕过 readMeta，也不能用新内容静默覆盖损坏或不可读的元数据。
-  readMeta(dataDir);
+  // 同一同步调用栈内刚 readMeta 成功并持有解析结果的读改写路径（如
+  // mutateAutoCopyConfig）可传 { verified: true } 跳过二次解析；其余直接写入
+  // 必须继续校验，损坏或不可读时抛错且不覆盖原文件。
+  const verified = !!(options && options.verified === true);
+  if (!verified) readMeta(dataDir);
   ensureDirs(dataDir);
   const mf = metaFile(dataDir);
   // 必须先 fsync 临时文件再 rename：否则断电/崩溃后 NTFS 可能留下
@@ -1605,7 +1609,7 @@ function readAutoCopyConfig(dataDir) {
     (meta.autoCopy.mode === 'off' || meta.autoCopy.mode === 'session'));
   const autoCopy = ensureAutoCopyMeta(meta);
   if (!wasCurrent) {
-    writeMeta(dataDir, meta);
+    writeMeta(dataDir, meta, { verified: true });
     try { const stat = fs.statSync(metaFile(dataDir)); fingerprint = stat.mtimeMs + ':' + stat.size; } catch (_) { fingerprint = null; }
   }
   const value = {
@@ -1620,6 +1624,8 @@ function readAutoCopyConfig(dataDir) {
     sessionIndex: autoCopy.sessionIndex,
     workspaces: autoCopy.workspaces,
     copies: autoCopy.copies,
+    // normalizeAutoCopyLineages 据此判断重复项是否变化，命中缓存时无需再读盘。
+    duplicates: Array.isArray(autoCopy.duplicates) ? autoCopy.duplicates : [],
   };
   autoCopyConfigCache.set(dataDir, { fingerprint, value });
   return value;
@@ -1638,7 +1644,7 @@ function mutateAutoCopyConfig(dataDir, mutate) {
   const meta = readMeta(dataDir);
   const config = ensureAutoCopyMeta(meta);
   const outcome = mutate(config) || {};
-  if (outcome.changed !== false) writeMeta(dataDir, meta);
+  if (outcome.changed !== false) writeMeta(dataDir, meta, { verified: true });
   return outcome.value;
 }
 
@@ -2090,8 +2096,9 @@ function collectAutoCopyDuplicates(config) {
 }
 
 function normalizeAutoCopyLineages(dataDir) {
-  const meta = readMeta(dataDir);
-  const config = ensureAutoCopyMeta(meta);
+  // 计划生成时每次都会调用：命中 readAutoCopyConfig 缓存就直接判断重复项，
+  // 无变化时不再额外解析或写盘；有变化才走既有的读改写与缓存失效。
+  const config = readAutoCopyConfig(dataDir);
   const duplicates = collectAutoCopyDuplicates(config);
   const previous = Array.isArray(config.duplicates) ? config.duplicates : [];
   const unchanged = previous.length === duplicates.length && previous.every((item, index) => item
@@ -2099,8 +2106,9 @@ function normalizeAutoCopyLineages(dataDir) {
     && String(item.uid) === duplicates[index].uid
     && String(item.id) === duplicates[index].id);
   if (unchanged) return false;
-  config.duplicates = duplicates;
-  writeMeta(dataDir, meta);
+  const meta = readMeta(dataDir);
+  ensureAutoCopyMeta(meta).duplicates = duplicates;
+  writeMeta(dataDir, meta, { verified: true });
   return true;
 }
 

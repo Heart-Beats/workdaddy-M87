@@ -36,6 +36,47 @@ function countRenames(run) {
   }
 }
 
+// meta.json 的读盘次数与写盘次数：直接写入路径与新同步路径都靠它计数。
+function countMetaIo(root, run) {
+  const metaPath = path.resolve(path.join(root, 'meta.json'));
+  const originalRead = fs.readFileSync;
+  const originalRename = fs.renameSync;
+  let reads = 0;
+  let renames = 0;
+  fs.readFileSync = function patchedReadFileSync(target, ...args) {
+    if (typeof target === 'string' && path.resolve(target) === metaPath) reads++;
+    return originalRead.call(fs, target, ...args);
+  };
+  fs.renameSync = (...args) => { renames++; return originalRename.apply(fs, args); };
+  try {
+    return { result: run(), reads, renames };
+  } finally {
+    fs.readFileSync = originalRead;
+    fs.renameSync = originalRename;
+  }
+}
+
+function autoCopyFixture(t, members, duplicates) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-meta-normalize-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const autoCopy = {
+    version: 2,
+    allSessions: true,
+    mode: 'session',
+    modeChosen: true,
+    targets: { default: null, workspaces: {}, sessions: {} },
+    sessions: {
+      'lineage-dup': { enabled: true, createdAt: 1, members },
+    },
+    sessionIndex: { 'uid-a': { 'sess-1': 'lineage-dup', 'sess-2': 'lineage-dup' } },
+    workspaces: {},
+    copies: {},
+  };
+  if (duplicates !== undefined) autoCopy.duplicates = duplicates;
+  fs.writeFileSync(path.join(root, 'meta.json'), JSON.stringify({ accounts: {}, autoCopy }, null, 2));
+  return root;
+}
+
 test('挂成员与写映射只落一次盘', async (t) => {
   const { root, lineageId } = fixture(t);
   const { renames, result } = await countRenames(() => lib.setAutoCopySessionMemberAndMapping(
@@ -86,4 +127,83 @@ test('lineage 不存在时仍然写映射，与原两个函数串联的行为一
   assert.equal(result.memberAdded, false, '没有 lineage 就挂不上成员');
   const mapping = lib.getAutoCopyMapping(root, 'missing-lineage', 'uid-b');
   assert.equal(mapping && mapping.targetId, 'copy-4', '映射照写，否则面板永远显示未同步');
+});
+
+test('同步读改写只读盘解析一次，writeMeta 不再二次 readMeta', (t) => {
+  const { root, lineageId } = fixture(t);
+  const { result, reads, renames } = countMetaIo(root, () => lib.setAutoCopySessionMemberAndMapping(
+    root, lineageId, 'uid-b', 'copy-single-parse',
+    { targetId: 'copy-single-parse', status: 'copied' }
+  ));
+  assert.equal(reads, 1, 'mutateAutoCopyConfig 只解析一次 meta.json');
+  assert.equal(renames, 1, '仍然只做一次原子替换');
+  assert.equal(result.memberAdded, true);
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'meta.json'), 'utf8'));
+  assert.ok(saved.autoCopy.sessions[lineageId].members.some((member) => member.uid === 'uid-b' && member.id === 'copy-single-parse'));
+  assert.equal(saved.autoCopy.copies[JSON.stringify([lineageId, 'uid-b'])].status, 'copied');
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'meta.json.last-good'), 'utf8')).autoCopy.copies,
+    saved.autoCopy.copies, 'last-good 维护保持不变');
+});
+
+test('meta.json 损坏时同步读改写仍抛错且不覆盖原文件', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-meta-corrupt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const metaPath = path.join(root, 'meta.json');
+  const damaged = '{"accounts":';
+  fs.writeFileSync(metaPath, damaged);
+  assert.throws(() => lib.setAutoCopySessionMemberAndMapping(
+    root, 'lineage-1', 'uid-b', 'copy-x', { targetId: 'copy-x', status: 'copied' }
+  ), (error) => {
+    assert.equal(error.code, 'EINVALIDMETA');
+    assert.equal(error.path, metaPath);
+    return true;
+  });
+  assert.equal(fs.readFileSync(metaPath, 'utf8'), damaged);
+  assert.deepEqual(fs.readdirSync(root), ['meta.json']);
+});
+
+test('normalizeAutoCopyLineages 无重复变化时不额外解析或写盘', (t) => {
+  const members = [
+    { uid: 'uid-a', id: 'sess-1' },
+    { uid: 'uid-a', id: 'sess-2' },
+  ];
+  const expected = [{ lineageId: 'lineage-dup', uid: 'uid-a', id: 'sess-2' }];
+  const root = autoCopyFixture(t, members, expected);
+  const warm = lib.readAutoCopyConfig(root);
+  assert.deepEqual(warm.duplicates, expected, '缓存值带上 duplicates 供 normalize 判断');
+  const warmIo = countMetaIo(root, () => lib.normalizeAutoCopyLineages(root));
+  assert.equal(warmIo.result, false, '重复项无变化返回 false');
+  assert.equal(warmIo.reads, 0, '命中缓存时不再读盘解析');
+  assert.equal(warmIo.renames, 0, '无变化不写盘');
+
+  lib.invalidateAutoCopyConfigCache(root);
+  const coldIo = countMetaIo(root, () => lib.normalizeAutoCopyLineages(root));
+  assert.equal(coldIo.result, false);
+  assert.equal(coldIo.reads, 1, '冷缓存只允许 readAutoCopyConfig 自己解析一次');
+  assert.equal(coldIo.renames, 0, '冷缓存无变化同样不写盘');
+});
+
+test('normalizeAutoCopyLineages 无重复 lineage 时不重写', (t) => {
+  const root = autoCopyFixture(t, [{ uid: 'uid-a', id: 'sess-1' }]);
+  lib.readAutoCopyConfig(root);
+  const io = countMetaIo(root, () => lib.normalizeAutoCopyLineages(root));
+  assert.equal(io.result, false);
+  assert.equal(io.reads, 0);
+  assert.equal(io.renames, 0);
+});
+
+test('normalizeAutoCopyLineages 发现重复项变化时写盘并失效缓存', (t) => {
+  const members = [
+    { uid: 'uid-a', id: 'sess-1' },
+    { uid: 'uid-a', id: 'sess-2' },
+  ];
+  const root = autoCopyFixture(t, members, []);
+  const io = countMetaIo(root, () => lib.normalizeAutoCopyLineages(root));
+  assert.equal(io.result, true, '重复项变化必须报告已修正');
+  assert.equal(io.renames, 1, '有变化走既有原子写入');
+  const saved = JSON.parse(fs.readFileSync(path.join(root, 'meta.json'), 'utf8'));
+  assert.deepEqual(saved.autoCopy.duplicates, [{ lineageId: 'lineage-dup', uid: 'uid-a', id: 'sess-2' }]);
+  assert.deepEqual(lib.readAutoCopyConfig(root).duplicates, saved.autoCopy.duplicates,
+    '写入后缓存失效并能读到新的 duplicates');
+  assert.equal(lib.normalizeAutoCopyLineages(root), false, '再次正常化无变化');
 });

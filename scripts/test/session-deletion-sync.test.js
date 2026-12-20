@@ -855,3 +855,307 @@ test('删除弹窗在真实作用域里可以打开、进入第二级并提交',
   assert.equal(calls.some((call) => call.modal === false), true, '成功后要关闭弹窗');
   assert.equal(calls.some((call) => call.reload), true, '成功后要刷新列表');
 });
+
+// 旧实现：每条已删会话都遍历全部 sessionIndex / lineage 成员 / copies。
+// 这里作为语义基准，校验单次反向索引在大量元数据下的命中顺序、去重与最终效果一致。
+function legacyLineageIdsForSession(config, uid, id) {
+  const lineages = config.sessions || {};
+  const key = String(uid || '').trim();
+  const physical = String(id || '').trim();
+  if (!physical) return [];
+  const found = new Set();
+  const direct = key && config.sessionIndex && config.sessionIndex[key] && config.sessionIndex[key][physical];
+  if (direct && lineages[direct]) found.add(String(direct));
+  for (const index of Object.values(config.sessionIndex || {})) {
+    const lineageId = index && index[physical];
+    if (lineageId && lineages[lineageId]) found.add(String(lineageId));
+  }
+  for (const [lineageId, lineage] of Object.entries(lineages)) {
+    if (!lineage || !Array.isArray(lineage.members)) continue;
+    if (lineage.members.some((member) => String(member && member.id || '').trim() === physical)) {
+      found.add(String(lineageId));
+    }
+  }
+  for (const [mapKey, mapping] of Object.entries(config.copies || {})) {
+    if (!mapping || String(mapping.targetId || '').trim() !== physical) continue;
+    try {
+      const parts = JSON.parse(mapKey);
+      const lineageId = Array.isArray(parts) ? String(parts[0] || '') : '';
+      if (lineages[lineageId]) found.add(lineageId);
+    } catch (_) {}
+  }
+  return Array.from(found);
+}
+
+function legacyLineageMembers(lineage) {
+  return (Array.isArray(lineage && lineage.members) ? lineage.members : [])
+    .map((member) => ({ id: String(member && member.id || '').trim(), user_id: String(member && member.uid || '').trim() }))
+    .filter((member) => member.id && member.user_id);
+}
+
+test('官方删除核对：大量删除行×同步元数据改单次反向索引，命中与旧逐条遍历结果一致', async () => {
+  const config = {
+    allSessions: true,
+    sessions: {},
+    sessionIndex: { 'uid-a': {}, 'uid-b': {}, 'uid-legacy': {} },
+    workspaces: {},
+    copies: {},
+  };
+  const deleted = [];
+  const live = [];
+  const addLineage = (lineageId, members, options = {}) => {
+    config.sessions[lineageId] = {
+      enabled: true,
+      members,
+      excludedUids: options.excludedUids || [],
+    };
+  };
+  const addIndex = (uid, id, lineageId) => {
+    if (!config.sessionIndex[uid]) config.sessionIndex[uid] = {};
+    config.sessionIndex[uid][id] = lineageId;
+  };
+
+  // 30 组直接 sessionIndex 命中。
+  for (let i = 0; i < 30; i += 1) {
+    const lineageId = 'L' + i;
+    const a = 'l' + i + '-a';
+    const b = 'l' + i + '-b';
+    addLineage(lineageId, [{ uid: 'uid-a', id: a }, { uid: 'uid-b', id: b }]);
+    addIndex('uid-a', a, lineageId);
+    addIndex('uid-b', b, lineageId);
+    deleted.push({ id: a, user_id: 'uid-a', deleted_at: 1000 - i });
+    live.push({ id: b, user_id: 'uid-b', deleted_at: null });
+  }
+  // 10 组仅其他账号 sessionIndex 登记，需要反向索引命中。
+  for (let i = 0; i < 10; i += 1) {
+    const lineageId = 'IX' + i;
+    const a = 'ix' + i + '-a';
+    const b = 'ix' + i + '-b';
+    addLineage(lineageId, [{ uid: 'uid-a', id: a }, { uid: 'uid-b', id: b }]);
+    addIndex('uid-legacy', a, lineageId);
+    deleted.push({ id: a, user_id: 'uid-a', deleted_at: 900 - i });
+    live.push({ id: b, user_id: 'uid-b', deleted_at: null });
+  }
+  // 10 组仅成员表命中。
+  for (let i = 0; i < 10; i += 1) {
+    const lineageId = 'M' + i;
+    const a = 'm' + i + '-a';
+    const b = 'm' + i + '-b';
+    addLineage(lineageId, [{ uid: 'uid-a', id: a }, { uid: 'uid-b', id: b }]);
+    deleted.push({ id: a, user_id: 'uid-a', deleted_at: 800 - i });
+    live.push({ id: b, user_id: 'uid-b', deleted_at: null });
+  }
+  // 10 组仅历史 copies 命中（已删物理会话不在成员表里）。
+  for (let i = 0; i < 10; i += 1) {
+    const lineageId = 'C' + i;
+    const a = 'c' + i + '-a';
+    const keep = 'c' + i + '-keep';
+    addLineage(lineageId, [{ uid: 'uid-b', id: keep }]);
+    config.copies[JSON.stringify([lineageId, 'uid-b'])] = { targetId: a };
+    deleted.push({ id: a, user_id: 'uid-x', deleted_at: 700 - i });
+    live.push({ id: keep, user_id: 'uid-b', deleted_at: null });
+  }
+  // 同一个物理会话同时命中直接 sessionIndex、成员表与历史 copies，验证合并与去重。
+  addLineage('COMBO-MEMBER', [{ uid: 'uid-b', id: 'combo' }]);
+  addLineage('COMBO-INDEX', [{ uid: 'uid-a', id: 'combo' }]);
+  addLineage('COMBO-COPIES', [{ uid: 'uid-b', id: 'combo-copy-keep' }]);
+  addIndex('uid-a', 'combo', 'COMBO-INDEX');
+  addIndex('uid-b', 'combo', 'COMBO-INDEX');
+  config.copies[JSON.stringify(['COMBO-COPIES', 'uid-b'])] = { targetId: ' combo ' };
+  config.copies[JSON.stringify(['COMBO-COPIES', 'uid-c'])] = { targetId: 'combo' };
+  deleted.push({ id: 'combo', user_id: 'uid-a', deleted_at: 600 });
+  live.push({ id: 'combo-copy-keep', user_id: 'uid-b', deleted_at: null });
+  // 成员表 id 两端带空白，按 trim 后命中。
+  addLineage('TRIM', [{ uid: 'uid-w', id: ' trim-member ' }]);
+  deleted.push({ id: 'trim-member', user_id: 'uid-w', deleted_at: 550 });
+  // 已登记排除的行：仍清理残留活副本，但不重复登记级联排除。
+  addLineage('EXCLUDED', [{ uid: 'uid-a', id: 'ex-a' }, { uid: 'uid-b', id: 'ex-b' }], { excludedUids: ['uid-a'] });
+  addIndex('uid-a', 'ex-a', 'EXCLUDED');
+  addIndex('uid-b', 'ex-b', 'EXCLUDED');
+  deleted.push({ id: 'ex-a', user_id: 'uid-a', deleted_at: 540 });
+  live.push({ id: 'ex-b', user_id: 'uid-b', deleted_at: null });
+  // 已排除账号重新出现活副本：不级联删除，走恢复解排除。
+  addLineage('RESTORE', [{ uid: 'uid-a', id: 'r-a' }, { uid: 'uid-b', id: 'r-b' }], { excludedUids: ['uid-a', 'uid-b'] });
+  addIndex('uid-a', 'r-a', 'RESTORE');
+  addIndex('uid-b', 'r-b', 'RESTORE');
+  deleted.push({ id: 'r-a', user_id: 'uid-a', deleted_at: 520 });
+  live.push({ id: 'r-b', user_id: 'uid-b', deleted_at: null });
+  // 指向不存在 lineage 的索引、损坏与缺失 lineage 的 copies 不应命中任何 lineage。
+  addIndex('uid-a', 'bad-index', 'NO-LINEAGE');
+  config.copies['not-json'] = { targetId: 'bad-copy' };
+  config.copies[JSON.stringify(['MISSING', 'uid-b'])] = { targetId: 'bad-lineage' };
+  deleted.push({ id: 'bad-index', user_id: 'uid-a', deleted_at: 500 });
+  deleted.push({ id: 'bad-copy', user_id: 'uid-x', deleted_at: 490 });
+  deleted.push({ id: 'bad-lineage', user_id: 'uid-x', deleted_at: 480 });
+
+  // 用旧逐条遍历算法推导期望结果。
+  const excludedMembers = new Map();
+  for (const lineage of Object.values(config.sessions)) {
+    if (!lineage || !Array.isArray(lineage.excludedUids) || !lineage.excludedUids.length) continue;
+    const uids = new Set(lineage.excludedUids.map((uid) => String(uid || '').trim()).filter(Boolean));
+    for (const member of legacyLineageMembers(lineage)) {
+      if (!uids.has(member.user_id)) continue;
+      if (!excludedMembers.has(member.id)) excludedMembers.set(member.id, new Set());
+      excludedMembers.get(member.id).add(member.user_id);
+    }
+  }
+  const cleanupIds = new Set();
+  const cascadeLineages = new Set();
+  for (const row of deleted) {
+    const hits = legacyLineageIdsForSession(config, row.user_id, row.id)
+      .map((lineageId) => ({ lineageId, lineage: config.sessions[lineageId] }));
+    if (!hits.length) continue;
+    for (const hit of hits) {
+      for (const member of legacyLineageMembers(hit.lineage)) cleanupIds.add(member.id);
+    }
+    const uid = String(row.user_id || '').trim();
+    const alreadyExcluded = hits.some((hit) => Array.isArray(hit.lineage.excludedUids)
+      && hit.lineage.excludedUids.includes(uid));
+    if (alreadyExcluded) continue;
+    for (const hit of hits) {
+      cascadeLineages.add(hit.lineageId);
+    }
+  }
+  const copyKey = (uid, id) => String(uid || '').trim() + '\0' + String(id || '').trim();
+  const liveCleanup = live.filter((row) => cleanupIds.has(String(row.id || '').trim()) && row.deleted_at == null);
+  const expectedRestoredIds = new Set(liveCleanup
+    .filter((row) => {
+      const owners = excludedMembers.get(String(row.id || '').trim());
+      return owners && owners.has(String(row.user_id || '').trim());
+    })
+    .map((row) => copyKey(row.user_id, row.id)));
+  const expectedDeletable = liveCleanup
+    .filter((row) => !expectedRestoredIds.has(copyKey(row.user_id, row.id)))
+    .map((row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') }));
+  const expectedExclusions = [];
+  for (const lineageId of cascadeLineages) {
+    for (const member of legacyLineageMembers(config.sessions[lineageId])) expectedExclusions.push(member);
+  }
+  const expectedRestoreRows = live
+    .filter((row) => {
+      if (row.deleted_at != null) return false;
+      const owners = excludedMembers.get(String(row.id || '').trim());
+      return owners && owners.has(String(row.user_id || '').trim());
+    })
+    .map((row) => ({ id: String(row.id || '').trim(), user_id: String(row.user_id || '').trim() }));
+  const restoreMemberIds = new Set();
+  for (const row of expectedRestoreRows) {
+    for (const lineageId of legacyLineageIdsForSession(config, row.user_id, row.id)) {
+      for (const member of legacyLineageMembers(config.sessions[lineageId])) restoreMemberIds.add(member.id);
+    }
+  }
+  const expectedRestoreIds = Array.from(restoreMemberIds).filter(Boolean);
+
+  const sandbox = reconcileSandbox();
+  sandbox.readAutoCopyConfig = () => config;
+  const captured = { cleanupQueryParams: null, updateSql: '', updateParams: null, deleted: [], recorded: [], cleared: [] };
+  sandbox.sqliteQuery = async (sql, params) => {
+    const list = Array.from(params || []);
+    if (sql.includes('deleted_at IS NOT NULL') && !sql.includes('id IN (')) return deleted.slice();
+    if (sql.includes('deleted_at IS NULL') && sql.includes('COALESCE')) {
+      captured.cleanupQueryParams = list;
+      return live.filter((row) => list.includes(row.id) && row.deleted_at == null && !row.is_background_automation);
+    }
+    if (sql.includes('deleted_at IS NULL') && sql.includes('id IN (')) {
+      return live.filter((row) => list.includes(row.id) && row.deleted_at == null);
+    }
+    return [];
+  };
+  sandbox.sqliteRun = async (sql, params) => {
+    captured.updateSql = sql;
+    captured.updateParams = Array.from(params || []);
+  };
+  sandbox.deleteSessionCopiesTransactional = async (rows) => {
+    captured.deleted = Array.from(rows || [], (row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') }));
+    return { deleted: captured.deleted.length, filesRemoved: 0, rulesRemoved: 0 };
+  };
+  sandbox.recordSessionDeletion = (dir, rows, options) => {
+    captured.recorded = Array.from(rows || [], (row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') }));
+    captured.recordOptions = options;
+    return captured.recorded.length;
+  };
+  sandbox.clearAutoCopyDeletionExclusions = (dir, rows, options) => {
+    captured.cleared = Array.from(rows || [], (row) => ({ id: String(row.id || ''), user_id: String(row.user_id || '') }));
+    captured.clearOptions = options;
+    return captured.cleared.length;
+  };
+
+  const result = await sandbox.reconcile();
+  assert.deepEqual(captured.cleanupQueryParams, Array.from(cleanupIds), '清理候选的命中顺序与去重必须与旧逐条遍历一致');
+  assert.deepEqual(captured.deleted, expectedDeletable, '实际删除的活副本与旧逻辑一致');
+  assert.deepEqual(captured.recorded, expectedExclusions, '级联排除登记顺序与旧逻辑一致');
+  assert.equal(captured.recordOptions && captured.recordOptions.preserveMembers, true);
+  assert.equal(captured.recordOptions && captured.recordOptions.excludeLineageMembers, true);
+  assert.deepEqual(captured.cleared, expectedRestoreRows, '恢复解排除与旧逻辑一致');
+  assert.equal(captured.clearOptions && captured.clearOptions.lineageWide, true);
+  assert.match(captured.updateSql, /UPDATE sessions SET deleted_at = NULL/);
+  assert.deepEqual(captured.updateParams.slice(1), expectedRestoreIds, '恢复清除删除标记的成员与旧逻辑一致');
+  assert.equal(result.deleted, expectedDeletable.length);
+  assert.equal(result.cleared, expectedRestoreRows.length);
+
+  // 三类命中的代表性结果，防止基准数据写错导致空跑通过。
+  assert.ok(captured.cleanupQueryParams.includes('ix0-b'), '跨账号 sessionIndex 反向命中');
+  assert.ok(captured.cleanupQueryParams.includes('m0-b'), '仅成员表命中');
+  assert.ok(captured.recorded.some((row) => row.id === 'c0-keep'), '仅历史 copies 命中参与级联排除');
+  assert.ok(captured.recorded.some((row) => row.id === 'trim-member' && row.user_id === 'uid-w'), '成员表 id 按 trim 命中');
+  assert.deepEqual(
+    captured.recorded.filter((row) => row.id === 'combo').map((row) => row.user_id),
+    ['uid-a', 'uid-b'],
+    '直接 sessionIndex 命中排在最前，后续成员表命中按原顺序追加'
+  );
+  assert.equal(captured.recorded.some((row) => row.id === 'ex-b' && row.user_id === 'uid-b'), false, '已排除行不重复登记级联排除');
+  assert.equal(captured.deleted.some((row) => row.id === 'ex-b'), true, '已排除行仍清理残留活副本');
+  assert.equal(captured.deleted.some((row) => row.id === 'r-b'), false, '已恢复的活副本不得再次级联删除');
+});
+
+test('官方删除核对：反向索引单趟构建，遍历同步元数据次数不随已删会话数量增长', async () => {
+  async function runScenario(deletedCount) {
+    const lineages = {
+      'L-shared': {
+        enabled: true,
+        members: [{ uid: 'uid-a', id: 'sess-shared' }, { uid: 'uid-b', id: 'sess-other' }],
+        excludedUids: [],
+      },
+    };
+    const sessionIndex = { 'uid-a': { 'sess-shared': 'L-shared' }, 'uid-b': {} };
+    const copies = {};
+    for (let i = 0; i < 20; i += 1) {
+      lineages['L' + i] = { enabled: true, members: [{ uid: 'uid-b', id: 'target-' + i }], excludedUids: [] };
+      sessionIndex['uid-b']['sess-' + i] = 'L' + i;
+      copies[JSON.stringify(['L' + i, 'uid-b'])] = { targetId: 'copy-target-' + i };
+    }
+    const counts = { sessions: 0, sessionIndex: 0, copies: 0 };
+    const counted = (target, name) => new Proxy(target, {
+      ownKeys(obj) {
+        counts[name] += 1;
+        return Reflect.ownKeys(obj);
+      },
+    });
+    const config = {
+      allSessions: true,
+      sessions: counted(lineages, 'sessions'),
+      sessionIndex: counted(sessionIndex, 'sessionIndex'),
+      copies: counted(copies, 'copies'),
+      workspaces: {},
+    };
+    const deleted = [{ id: 'sess-shared', user_id: 'uid-a', deleted_at: 2000 }];
+    for (let i = 1; i < deletedCount; i += 1) {
+      deleted.push({ id: 'sess-' + (i % 20), user_id: 'uid-b', deleted_at: 2000 - i });
+    }
+    const sandbox = reconcileSandbox();
+    sandbox.readAutoCopyConfig = () => config;
+    sandbox.sqliteQuery = async (sql) => (sql.includes('deleted_at IS NOT NULL') && !sql.includes('id IN (') ? deleted.slice() : []);
+    sandbox.deleteSessionCopiesTransactional = async () => ({ deleted: 0, filesRemoved: 0, rulesRemoved: 0 });
+    sandbox.recordSessionDeletion = () => 0;
+    sandbox.clearAutoCopyDeletionExclusions = () => 0;
+    await sandbox.reconcile();
+    return counts;
+  }
+
+  const small = await runScenario(8);
+  const large = await runScenario(60);
+  assert.deepEqual(small, large, '同步元数据的遍历次数必须与已删会话数量无关');
+  assert.ok(large.sessions <= 4, 'lineages 只做常数次遍历，实际 ' + large.sessions);
+  assert.ok(large.sessionIndex <= 2, 'sessionIndex 只遍历一次，实际 ' + large.sessionIndex);
+  assert.ok(large.copies <= 2, 'copies 只遍历一次，实际 ' + large.copies);
+});
