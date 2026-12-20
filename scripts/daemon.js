@@ -21878,7 +21878,14 @@ function handleApi(req, res) {
 
   if (req.method === 'GET' && p === '/api/storage/overview') {
     try {
-      const data = storageUsage.getOverview({ refresh: url.searchParams.get('refresh') === '1' });
+      const refresh = url.searchParams.get('refresh') === '1';
+      const category = String(url.searchParams.get('category') || '');
+      const refreshable = ['clientTemp', 'logs', 'backups', 'clientData'];
+      if (refresh && refreshable.includes(category) && typeof storageUsage.refresh === 'function') {
+        // 单项重试：立即重扫指定分类；其余分类在缓存有效期内继续复用。
+        storageUsage.refresh(category);
+      }
+      const data = storageUsage.getOverview({ refresh: refresh && !refreshable.includes(category) });
       return json(res, 200, { ok: true, ...data });
     } catch (error) {
       return json(res, 500, { ok: false, error: error && error.message || '读取存储占用失败 请重试' });
@@ -21922,6 +21929,22 @@ function handleApi(req, res) {
       }
       return json(res, 200, { ok: true, ...storageUsage.runSyncBackupCleanup(cleanupOptions) });
     }).catch((error) => json(res, 500, { ok: false, error: error && error.message || '清理旧备份失败 请重试' }));
+  }
+  if (req.method === 'POST' && p === '/api/storage/client-temp/cleanup') {
+    return readBody(req).then((body) => {
+      if (!body || (body.preview !== true && body.confirm !== true)) {
+        return json(res, 400, { ok: false, error: '清理请求无效' });
+      }
+      if (process.platform !== 'win32' || PROFILE.customTarget || !PROFILE.capabilities || !PROFILE.capabilities.clientTempCleanup) {
+        return json(res, 400, { ok: false, error: '当前客户端不支持清理客户端临时文件' });
+      }
+      if (body.preview === true) {
+        return Promise.resolve(storageUsage.previewClientTempCleanup())
+          .then((data) => json(res, 200, { ok: true, preview: true, ...data }));
+      }
+      return Promise.resolve(storageUsage.runClientTempCleanup())
+        .then((result) => json(res, 200, { ok: true, ...result }));
+    }).catch((error) => json(res, 500, { ok: false, error: error && error.message || '清理临时文件失败 请重试' }));
   }
 
   if (req.method === 'GET' && p === '/api/client-launch-settings') {
@@ -23084,27 +23107,31 @@ function handleApi(req, res) {
     });
   }
 
-  // 电脑休眠控制：GET/POST /api/sleep-mode（三模式 allow/keep/until-done + 显示器开关）+ POST /api/sleep-now（立即休眠）
+  // 电脑休眠控制：GET/POST /api/sleep-mode（三模式 allow/keep/until-done + 显示器开关）
+  // 不提供手动立即休眠接口：自动睡眠只在 until-done 条件满足时由 daemon 内部触发。
   if (req.method === 'GET' && p === '/api/sleep-mode') {
-    let st = { mode: 'allow', displaySleep: false };
-    try { st = Object.assign(st, JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'sleep-mode.json'), 'utf8'))); } catch (_) {}
-    return json(res, 200, { ok: true, mode: st.mode, displaySleep: !!st.displaySleep, preventing: st.mode === 'keep' || st.mode === 'until-done', active: !!(IS_WIN ? sleepPowershell : IS_LINUX ? sleepInhibit : sleepCaffeinate), antiLock: !!sleepUserActivityTimer });
+    const st = readSleepModeSetting();
+    return json(res, 200, {
+      ok: true, mode: st.mode, displaySleep: st.displaySleep, preventing: st.mode === 'keep' || st.mode === 'until-done', active: !!(IS_WIN ? sleepPowershell : IS_LINUX ? sleepInhibit : sleepCaffeinate), antiLock: !!sleepUserActivityTimer, untilDoneWatching: !!sleepUntilDoneTimer,
+      pendingSleep: !!sleepPendingProbeTimer,
+      keepAwakeError: sleepKeepAwakeError || null,
+      lastChange: sleepLastChange,
+      status: sleepStatusSnapshot(Date.now()),
+    });
   }
   if (req.method === 'POST' && p === '/api/sleep-mode') {
     return readBody(req).then((body) => {
       try {
-        const mode = body.mode === 'keep' || body.mode === 'until-done' ? body.mode : 'allow';
-        const displaySleep = !!body.displaySleep;
-        if (!applySleepMode(mode, displaySleep)) return json(res, 500, { ok: false, error: 'caffeinate 启动失败' });
-        fs.writeFileSync(path.join(DATA_DIR, 'sleep-mode.json'), JSON.stringify({ mode, displaySleep }, null, 2));
-        return json(res, 200, { ok: true, mode, displaySleep, preventing: mode === 'keep' || mode === 'until-done' });
+        const setting = normalizeSleepSettings(body);
+        cancelSleepPendingProbe();
+        if (!applySleepMode(setting.mode, setting.displaySleep)) return json(res, 500, { ok: false, error: 'caffeinate 启动失败' });
+        writeSleepModeSetting(setting.mode, setting.displaySleep);
+        sleepUntilDoneCooldownUntil = 0;
+        sleepLastChange = null;
+        return json(res, 200, { ok: true, mode: setting.mode, displaySleep: setting.displaySleep, preventing: setting.mode === 'keep' || setting.mode === 'until-done' });
       } catch (e) { return json(res, 500, { ok: false, error: e.message }); }
     });
   }
-  if (req.method === 'POST' && p === '/api/sleep-now') {
-    return sleepNow() ? json(res, 200, { ok: true }) : json(res, 500, { ok: false, error: '立即休眠失败' });
-  }
-
   // 会话同步回滚备份：只返回占用与状态摘要，不返回备份内容。
   // Keep this expression self-contained because old renderer test harnesses
   // evaluate only handleApi without the daemon module's top-level imports.
@@ -25883,15 +25910,80 @@ function handleApi(req, res) {
 }
 
 
-// ===== 电脑休眠控制（三模式：allow/keep/until-done + 显示器开关 + 立即休眠）=====
-// mode: 'allow' 允许电脑休眠（默认）| 'keep' 持续禁止休眠 | 'until-done' 所有任务结束后允许休眠
+// ===== 电脑休眠控制（三模式：allow/keep/until-done + 显示器开关）=====
+// mode: 'allow' 允许电脑休眠（默认）| 'keep' 持续禁止休眠 | 'until-done' 会话结束后自动睡眠
+// until-done 触发条件：所有会话已结束（成功或失败均视为结束）且用户连续 5 分钟无操作，
+// 由 daemon 发起非强制睡眠（系统睡眠同时熄屏），并回到允许电脑休眠。
 // displaySleep: 禁止休眠时是否允许显示器休眠（默认 false = 显示器也保持唤醒）
 let sleepCaffeinate = null;
 let sleepUserActivity = null; // 防锁屏：caffeinate -u -t 300（UserIsActive 断言，阻止屏保启动/空闲锁屏）
 let sleepUserActivityTimer = null; // -u 断言每 240s 续期一次（-t 300 超时前续期，保持无间隙）
 let sleepPowershell = null; // Windows: 常驻 powershell 进程持有 SetThreadExecutionState
 let sleepInhibit = null; // Linux: systemd-inhibit 持有 sleep/idle inhibitor
+let sleepUntilDoneTimer = null; // until-done（会话结束后自动睡眠）：daemon 侧看门狗，独立确认会话是否全部结束与用户空闲
+let sleepUntilDoneUnknownSince = 0; // 连续无法确认（会话状态或用户空闲）的起始时间
+let sleepUntilDoneEndedSince = 0; // 连续确认全部会话已结束的起始时间（出现忙碌或无法确认时重置，用于日志与状态判定）
+let sleepUntilDoneChecking = false; // 防止探测耗时超过轮询间隔时并发重入
+let sleepAutoSleepTimer = null; // 条件已满足，等待发起前的最终复核
+let sleepIdleQueryWarned = false; // 空闲时长探测失败只记一次日志，恢复后重置
+let sleepWatchPhase = 'idle'; // until-done 看门狗当前阶段：idle/busy/ended-waiting/unknown/sleeping/cooldown
+let sleepActiveIdleMs = null; // 最近一次成功读取的用户空闲毫秒
+let sleepActiveIdleAt = 0; // 读取到 sleepActiveIdleMs 的墙钟时间，用于把旧读数外推为当前值
+let sleepUntilDoneCooldownUntil = 0; // 自动睡眠未生效后的重试冷却截止时间
+let sleepPendingProbeTimer = null; // 已发起睡眠，等待唤醒校验（系统未真正挂起则判失败重试）
+let sleepLastChange = null; // 最近一次由 daemon 发起的模式变化：{ type: 'auto-sleep' | 'fallback' | 'sleep-failed', reason, at }
+let sleepKeepAwakeError = ''; // 保持唤醒进程启动失败或异常退出的原因，供界面提示
+let sleepKeepAwakeRetryTimer = null; // 保持唤醒进程异常退出后的一次自动重启
+let sleepKeepAwakeRetried = false; // 本轮模式设置内是否已用过自动重启，避免持续失败时反复拉起
+// 渲染层每 3 秒同步状态，daemon 侧按较低频率独立探测；环境变量仅供测试与现场排障覆盖。
+const SLEEP_UNTIL_DONE_POLL_MS = Math.max(1000, Number(process.env.WBS_SLEEP_UNTIL_DONE_POLL_MS) || 10000);
+const SLEEP_UNTIL_DONE_UNKNOWN_LIMIT_MS = Math.max(1000, Number(process.env.WBS_SLEEP_UNTIL_DONE_UNKNOWN_LIMIT_MS) || 10 * 60 * 1000);
+const sleepUntilDoneIdleEnvMs = Number(process.env.WBS_SLEEP_UNTIL_DONE_IDLE_MS);
+const SLEEP_UNTIL_DONE_IDLE_MS = Number.isFinite(sleepUntilDoneIdleEnvMs) && sleepUntilDoneIdleEnvMs >= 0 ? sleepUntilDoneIdleEnvMs : 5 * 60 * 1000;
+const SLEEP_IDLE_QUERY_TIMEOUT_MS = 5000;
+const SLEEP_AUTO_SLEEP_RECHECK_MS = 500; // 条件满足后短暂等待再复核，缩小「刚好满足条件用户就操作」的临界竞态窗口
+const SLEEP_WAKE_PROBE_DELAY_MS = 15000; // 发起睡眠后等待校验：进程挂起期间定时器暂停，唤醒后墙钟远大于计划延时说明确实睡过
+const SLEEP_WAKE_PROBE_TOLERANCE_MS = 5000; // 超过计划延时这么多毫秒才触发，才认定系统真的挂起过
+const SLEEP_RETRY_COOLDOWN_MS = 60 * 1000; // 自动睡眠未生效后等待重试，避免请求被挡时反复刷系统调用
+const SLEEP_KEEP_AWAKE_RETRY_MS = 3000; // 保持唤醒进程异常退出后自动重启一次
+function sleepStatusSnapshot(now) {
+  const snap = { phase: sleepWatchPhase, idleMs: null, idleRemainingMs: null, unknownRemainingMs: null, cooldownRemainingMs: 0 };
+  if (sleepWatchPhase === 'ended-waiting' && typeof sleepActiveIdleMs === 'number') {
+    const aged = sleepActiveIdleMs + Math.max(0, now - sleepActiveIdleAt);
+    snap.idleMs = aged;
+    snap.idleRemainingMs = Math.max(0, SLEEP_UNTIL_DONE_IDLE_MS - aged);
+  } else if (sleepWatchPhase === 'unknown' && sleepUntilDoneUnknownSince) {
+    snap.unknownRemainingMs = Math.max(0, SLEEP_UNTIL_DONE_UNKNOWN_LIMIT_MS - (now - sleepUntilDoneUnknownSince));
+  } else if (sleepWatchPhase === 'cooldown' && sleepUntilDoneCooldownUntil) {
+    snap.cooldownRemainingMs = Math.max(0, sleepUntilDoneCooldownUntil - now);
+  }
+  return snap;
+}
+function normalizeSleepSettings(input) {
+  const raw = input && typeof input === 'object' ? input : {};
+  const mode = raw.mode === 'keep' || raw.mode === 'until-done' ? raw.mode : 'allow';
+  // 允许显示器休眠只在持续禁止休眠下生效；until-done / allow 一律关闭
+  const displaySleep = mode === 'keep' && !!raw.displaySleep;
+  return { mode, displaySleep };
+}
+function sleepModeFilePath() {
+  return path.join(DATA_DIR, 'sleep-mode.json');
+}
+function readSleepModeSetting() {
+  try {
+    return normalizeSleepSettings(JSON.parse(fs.readFileSync(sleepModeFilePath(), 'utf8')));
+  } catch (_) {
+    return { mode: 'allow', displaySleep: false };
+  }
+}
+function writeSleepModeSetting(mode, displaySleep) {
+  const setting = normalizeSleepSettings({ mode, displaySleep });
+  fs.writeFileSync(sleepModeFilePath(), JSON.stringify(setting, null, 2));
+  return setting;
+}
 function stopCaffeinate() {
+  if (sleepKeepAwakeRetryTimer) { clearTimeout(sleepKeepAwakeRetryTimer); sleepKeepAwakeRetryTimer = null; }
+  sleepKeepAwakeError = '';
   if (IS_LINUX) {
     const c = sleepInhibit;
     sleepInhibit = null;
@@ -25934,42 +26026,89 @@ function startUserActivityLoop() {
   sleepUserActivityTimer = setInterval(tick, 240 * 1000);
   if (sleepUserActivityTimer.unref) sleepUserActivityTimer.unref();
 }
+// 保持唤醒进程在仍应保持唤醒时异常退出：记录原因供界面提示，并在 3 秒后自动重启一次。
+// 重启直接读盘上的持久化模式，用户已切换模式则不再拉起；已有进程或已有重启计划时不重复。
+function handleKeepAwakeExit(name, code) {
+  sleepKeepAwakeError = name + ' 异常退出' + (code ? ' code=' + code : '');
+  log('[sleep] 保持唤醒进程异常退出 ' + name + (code ? ' code=' + code : ''));
+  if (sleepKeepAwakeRetryTimer || sleepKeepAwakeRetried) return;
+  const st = readSleepModeSetting();
+  if (st.mode !== 'keep' && st.mode !== 'until-done') return;
+  sleepKeepAwakeRetried = true;
+  sleepKeepAwakeRetryTimer = setTimeout(() => {
+    sleepKeepAwakeRetryTimer = null;
+    const cur = readSleepModeSetting();
+    if (cur.mode !== 'keep' && cur.mode !== 'until-done') return;
+    if (IS_WIN ? sleepPowershell : IS_LINUX ? sleepInhibit : sleepCaffeinate) return;
+    try {
+      startCaffeinate(cur.mode === 'keep' && !!cur.displaySleep);
+      log('[sleep] 保持唤醒进程异常退出 已自动重启');
+    } catch (e) { log('[sleep] 保持唤醒进程重启失败: ' + (e && e.message || e)); }
+  }, SLEEP_KEEP_AWAKE_RETRY_MS);
+  if (sleepKeepAwakeRetryTimer && typeof sleepKeepAwakeRetryTimer.unref === 'function') sleepKeepAwakeRetryTimer.unref();
+}
 function startCaffeinate(displaySleep) {
+  sleepKeepAwakeError = '';
   if (IS_LINUX) {
     // logind 的 idle inhibitor 不保证阻止 Wayland 锁屏；不接管合盖策略。
     const child = spawn('systemd-inhibit', [
       '--what=' + (displaySleep ? 'sleep' : 'sleep:idle'), '--mode=block',
       '--who=WorkDaddy', '--why=WorkDaddy 正在运行任务', 'sleep', 'infinity',
     ], { detached: true, stdio: 'ignore' });
-    child.on('error', (e) => { log('[sleep] systemd-inhibit 启动失败: ' + e.message); if (sleepInhibit === child) sleepInhibit = null; });
-    child.on('exit', () => { if (sleepInhibit === child) sleepInhibit = null; });
+    child.on('error', (e) => { sleepKeepAwakeError = 'systemd-inhibit 启动失败'; log('[sleep] systemd-inhibit 启动失败: ' + e.message); if (sleepInhibit === child) sleepInhibit = null; });
+    child.on('exit', (code) => {
+      if (sleepInhibit !== child) return;
+      sleepInhibit = null;
+      handleKeepAwakeExit('systemd-inhibit', code);
+    });
     sleepInhibit = child;
     return child;
   }
   if (IS_WIN) {
     // Windows：常驻 powershell 循环调用 SetThreadExecutionState。
     // 0x80000000 ES_CONTINUOUS | 0x1 ES_SYSTEM_REQUIRED | 0x2 ES_DISPLAY_REQUIRED
-    const flags = displaySleep ? '0x80000001' : '0x80000003';
+    // PowerShell 会把 0x80000001/0x80000003 解析为有符号 Int32（负数），传给 uint 参数会抛
+    // 「无法将值 -2147483645 转换为 System.UInt32」且循环照常继续，等于从未调用成功（曾导致
+    // 持续禁止休眠失效）。因此改用无符号十进制并显式 [uint32] 转换：
+    // 2147483649 = 0x80000001（仅阻止系统睡眠），2147483651 = 0x80000003（同时阻止显示器关闭）。
+    const flags = displaySleep ? '2147483649' : '2147483651';
+    // $ErrorActionPreference='Stop'：Add-Type 或首次 SetThreadExecutionState 异常时以非零码退出，
+    // 由 exit 回调写入日志，避免防休眠静默失效；首次返回 0 也视为失败退出。
     // 循环条件带上 daemon 的 PID：daemon 被强杀时脚本自己退出，不会再留下一个
     // 永久阻止休眠的 powershell.exe（它不随父进程结束）。
-    const ps = "Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint e);' -Name WSleep -Namespace WB -PassThru | Out-Null; while(Get-Process -Id " + process.pid + " -ErrorAction SilentlyContinue){ [WB.WSleep]::SetThreadExecutionState(" + flags + "); Start-Sleep -Seconds 90 }";
+    const ps = "$ErrorActionPreference='Stop'; Add-Type -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint e);' -Name WSleep -Namespace WB -PassThru | Out-Null; if ([WB.WSleep]::SetThreadExecutionState([uint32]" + flags + ") -eq 0) { exit 2 }; while(Get-Process -Id " + process.pid + " -ErrorAction SilentlyContinue){ [void][WB.WSleep]::SetThreadExecutionState([uint32]" + flags + "); Start-Sleep -Seconds 90 }";
     // cwd 必须挪出安装目录：daemon 被更新脚本强杀时这个 powershell 还会活最多 90 秒，
     // 继承 <AppDir>\scripts 作为工作目录会让便携版更新无法重命名安装目录。
     const child = spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], { stdio: 'ignore', windowsHide: true, cwd: os.tmpdir() });
-    child.on('error', (e) => { log('[sleep] 防休眠进程启动失败: ' + e.message); if (sleepPowershell === child) sleepPowershell = null; });
-    child.on('exit', () => { if (sleepPowershell === child) sleepPowershell = null; });
+    child.on('error', (e) => { sleepKeepAwakeError = 'powershell 启动失败'; log('[sleep] 保持唤醒进程启动失败: ' + e.message); if (sleepPowershell === child) sleepPowershell = null; });
+    child.on('exit', (code) => {
+      if (sleepPowershell !== child) return;
+      sleepPowershell = null;
+      handleKeepAwakeExit('powershell', code);
+    });
     sleepPowershell = child;
     return child;
   }
   const child = spawn('caffeinate', displaySleep ? ['-i', '-s', '-m'] : ['-d', '-i', '-s', '-m'], { stdio: 'ignore' });
-  child.on('error', (e) => { log('[sleep] caffeinate 启动失败: ' + e.message); if (sleepCaffeinate === child) sleepCaffeinate = null; });
-  child.on('exit', () => { if (sleepCaffeinate === child) sleepCaffeinate = null; });
+  child.on('error', (e) => { sleepKeepAwakeError = 'caffeinate 启动失败'; log('[sleep] caffeinate 启动失败: ' + e.message); if (sleepCaffeinate === child) sleepCaffeinate = null; });
+  child.on('exit', (code) => {
+    if (sleepCaffeinate !== child) return;
+    sleepCaffeinate = null;
+    stopUserActivity();
+    handleKeepAwakeExit('caffeinate', code);
+  });
   sleepCaffeinate = child;
   // 显示器保持唤醒时启用防锁屏（-u 用户活动断言）；允许显示器休眠时屏幕黑屏后由系统锁屏策略决定，无法防锁屏
   if (!displaySleep) startUserActivityLoop(); else stopUserActivity();
   return child;
 }
 function applySleepMode(mode, displaySleep) {
+  const setting = normalizeSleepSettings({ mode, displaySleep });
+  mode = setting.mode;
+  displaySleep = setting.displaySleep;
+  sleepKeepAwakeRetried = false; // 每次应用模式都是一次新的开始，允许再自动重启一次
+  // until-done：交给 daemon 侧看门狗持续确认会话状态；其他模式一律停止看门狗
+  if (mode === 'until-done') startSleepUntilDoneWatch(); else stopSleepUntilDoneWatch();
   const preventing = mode === 'keep' || mode === 'until-done';
   if (preventing) {
     if (IS_WIN || IS_LINUX) {
@@ -25977,7 +26116,7 @@ function applySleepMode(mode, displaySleep) {
       stopCaffeinate();
       try {
         startCaffeinate(!!displaySleep);
-        log('[sleep] 禁止休眠已开启 ' + (IS_LINUX ? 'Linux systemd-inhibit' : 'Windows') + ' 模式=' + mode + (displaySleep ? ' 允许显示器休眠' : IS_LINUX ? ' 请求阻止空闲休眠' : ' 显示器保持唤醒'));
+        log('[sleep] 禁止睡眠已开启 ' + (IS_LINUX ? 'Linux systemd-inhibit' : 'Windows') + ' 模式=' + mode + (displaySleep ? ' 允许显示器睡眠' : IS_LINUX ? ' 请求阻止空闲睡眠' : ' 显示器保持唤醒'));
       } catch (e) { log('[sleep] 开启失败: ' + e.message); return false; }
       return true;
     }
@@ -25989,45 +26128,270 @@ function applySleepMode(mode, displaySleep) {
     stopCaffeinate();
     try {
       startCaffeinate(!!displaySleep);
-      log('[sleep] 禁止休眠已开启 模式=' + mode + (displaySleep ? ' 允许显示器休眠 防锁屏关闭' : ' 显示器保持唤醒 防锁屏开启'));
+      log('[sleep] 禁止睡眠已开启 模式=' + mode + (displaySleep ? ' 允许显示器睡眠 防锁屏关闭' : ' 显示器保持唤醒 防锁屏开启'));
     } catch (e) { log('[sleep] 开启失败: ' + e.message); return false; }
   } else {
     if (!sleepCaffeinate && !sleepPowershell && !sleepInhibit && !sleepUserActivityTimer) return true;
     stopCaffeinate();
-    log('[sleep] 禁止休眠已解除 允许电脑休眠');
+    log('[sleep] 禁止睡眠已解除 允许电脑睡眠');
   }
   return true;
 }
-function sleepNow() {
+// until-done（会话结束后自动睡眠）兜底：渲染层页面关闭/刷新或未注入时，由 daemon 独立探测。
+// 触发条件：所有会话已结束（成功、失败、停止等只要不在运行态均视为结束）且用户连续 5 分钟无操作；
+// 满足后发起非强制睡眠（系统睡眠同时熄屏）并回到允许电脑休眠。
+// 会话状态或用户空闲无法确认时不主动睡眠、保持当前防休眠，连续超过上限后回退为允许休眠。
+function stopSleepUntilDoneWatch() {
+  if (sleepUntilDoneTimer) { clearInterval(sleepUntilDoneTimer); sleepUntilDoneTimer = null; }
+  if (sleepAutoSleepTimer) { clearTimeout(sleepAutoSleepTimer); sleepAutoSleepTimer = null; }
+  sleepUntilDoneUnknownSince = 0;
+  sleepUntilDoneEndedSince = 0;
+  sleepWatchPhase = 'idle';
+  sleepActiveIdleMs = null;
+  sleepActiveIdleAt = 0;
+}
+function cancelSleepPendingProbe() {
+  if (sleepPendingProbeTimer) { clearTimeout(sleepPendingProbeTimer); sleepPendingProbeTimer = null; }
+}
+function finishSleepUntilDoneAllow(reason) {
+  stopSleepUntilDoneWatch();
+  applySleepMode('allow', false);
+  try { writeSleepModeSetting('allow', false); } catch (e) { log('[sleep] 写睡眠设置失败: ' + (e && e.message || e)); }
+  sleepLastChange = { type: 'fallback', reason: String(reason || ''), at: Date.now() };
+  log('[sleep] ' + reason);
+}
+// 用户空闲时长（毫秒）：取系统最后一次键鼠/触控输入，覆盖整个桌面而不只是本面板。
+// Windows: user32 GetLastInputInfo；macOS: ioreg HIDIdleTime（纳秒）；Linux: xprintidle 或 GNOME ScreenSaver。
+// 返回 null 表示无法确认（命令失败、超时或输出无法解析），调用方必须按无法确认处理，不得当作空闲。
+const SLEEP_WIN_IDLE_TYPE = 'using System; using System.Runtime.InteropServices; public static class WBSleepIdle { ' +
+  '[StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; } ' +
+  '[DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii); ' +
+  'public static long IdleMs() { LASTINPUTINFO li = new LASTINPUTINFO(); li.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO)); ' +
+  'if (!GetLastInputInfo(ref li)) { return -1; } return unchecked((uint)Environment.TickCount - li.dwTime); } }';
+const SLEEP_WIN_IDLE_SCRIPT = "$ErrorActionPreference='Stop'; Add-Type -TypeDefinition '" + SLEEP_WIN_IDLE_TYPE + "'; " +
+  '$ms = [WBSleepIdle]::IdleMs(); if ($ms -lt 0) { exit 3 }; Write-Output $ms';
+function parseSystemIdleMs(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return null;
+  // 纯整数输出（Windows GetLastInputInfo 毫秒 / xprintidle 毫秒），允许前面有告警等杂项行，取最后一行
+  const plain = /(?:^|\n)\s*(\d+)\s*$/.exec(text);
+  if (plain) return Number(plain[1]);
+  // macOS ioreg HIDIdleTime 单位为纳秒
+  const mac = /"HIDIdleTime"\s*=\s*(\d+)/.exec(text);
+  if (mac) return Math.floor(Number(mac[1]) / 1e6);
+  // Linux GNOME ScreenSaver.GetSessionIdleTime 返回秒
+  const gnome = /uint32\s+(\d+)/.exec(text);
+  if (gnome) return Number(gnome[1]) * 1000;
+  return null;
+}
+function getSystemIdleMs() {
+  return new Promise((resolve) => {
+    let cmd, args;
+    if (IS_WIN) {
+      cmd = 'powershell';
+      args = ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', SLEEP_WIN_IDLE_SCRIPT];
+    } else if (IS_LINUX) {
+      cmd = 'sh';
+      args = ['-c', 'xprintidle 2>/dev/null || dbus-send --session --print-reply --dest=org.gnome.ScreenSaver /org/gnome/ScreenSaver org.gnome.ScreenSaver.GetSessionIdleTime 2>/dev/null'];
+    } else {
+      cmd = 'sh';
+      args = ['-c', 'ioreg -c IOHIDSystem 2>/dev/null'];
+    }
+    const fail = (detail) => {
+      if (!sleepIdleQueryWarned) { sleepIdleQueryWarned = true; log('[sleep] 用户空闲时长探测失败: ' + detail); }
+      resolve(null);
+    };
+    try {
+      execFile(cmd, args, { encoding: 'utf8', timeout: SLEEP_IDLE_QUERY_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+        if (err) { fail(String((err && err.message) || err)); return; }
+        const ms = parseSystemIdleMs(stdout);
+        if (ms === null) { fail('无法解析输出'); return; }
+        sleepIdleQueryWarned = false;
+        resolve(ms);
+      });
+    } catch (e) { fail(String((e && e.message) || e)); }
+  });
+}
+// 条件满足后短暂延迟再复核一次会话与空闲：任一不满足则取消本次睡眠，继续由看门狗监控。
+function scheduleSleepUntilDoneSleep(reason) {
+  if (sleepAutoSleepTimer) return;
+  sleepAutoSleepTimer = setTimeout(async () => {
+    sleepAutoSleepTimer = null;
+    if (!sleepUntilDoneTimer) return; // 期间模式已被切换/关闭
+    try {
+      let busy = null;
+      try { busy = await sessionSyncBusy(); } catch (_) { busy = null; }
+      if (!sleepUntilDoneTimer) return;
+      if (busy !== false) {
+        sleepWatchPhase = 'idle';
+        log('[sleep] 自动睡眠前复核未通过 会话状态=' + (busy === true ? '运行中' : '无法确认') + ' 取消本次自动睡眠');
+        return;
+      }
+      const idleMs = await getSystemIdleMs();
+      if (!sleepUntilDoneTimer) return;
+      if (idleMs === null || idleMs < SLEEP_UNTIL_DONE_IDLE_MS) {
+        sleepWatchPhase = 'idle';
+        log('[sleep] 自动睡眠前复核未通过 检测到新的用户操作或无法确认空闲 取消本次自动睡眠');
+        return;
+      }
+      finishSleepUntilDoneSleep(reason);
+    } catch (e) {
+      log('[sleep] 自动睡眠前复核异常: ' + (e && e.message || e));
+    }
+  }, SLEEP_AUTO_SLEEP_RECHECK_MS);
+  if (sleepAutoSleepTimer && typeof sleepAutoSleepTimer.unref === 'function') sleepAutoSleepTimer.unref();
+}
+// 发起睡眠前先落盘 allow（睡眠期间断电重启也不会带着 until-done 再睡一次）；随后校验是否真的睡过，
+// 未生效时由 handleAutoSleepFailed 恢复 until-done。
+function finishSleepUntilDoneSleep(reason) {
+  stopSleepUntilDoneWatch();
+  applySleepMode('allow', false);
+  try { writeSleepModeSetting('allow', false); } catch (e) { log('[sleep] 写睡眠设置失败: ' + (e && e.message || e)); }
+  log('[sleep] ' + reason);
+  sleepWatchPhase = 'sleeping';
+  if (!requestSystemSleep()) { handleAutoSleepFailed(reason); return; }
+  armSleepWakeProbe(reason);
+}
+// 自动睡眠未生效（系统未挂起或被其他电源请求拦住）：恢复保持唤醒与看门狗，冷却一段时间后重试。
+function handleAutoSleepFailed(reason) {
+  log('[sleep] 自动睡眠未生效 系统未进入睡眠 保持唤醒并将在 ' + Math.round(SLEEP_RETRY_COOLDOWN_MS / 1000) + ' 秒后重试');
+  sleepLastChange = { type: 'sleep-failed', reason: String(reason || ''), at: Date.now() };
+  sleepUntilDoneCooldownUntil = Date.now() + SLEEP_RETRY_COOLDOWN_MS;
+  try { writeSleepModeSetting('until-done', false); } catch (e) { log('[sleep] 写睡眠设置失败: ' + (e && e.message || e)); }
+  applySleepMode('until-done', false);
+  sleepWatchPhase = 'cooldown';
+}
+// 发起睡眠后等待校验：系统真正挂起时进程与定时器都会暂停，唤醒后墙钟远大于计划延时；
+// 若定时器按计划时间准时触发，说明系统根本没睡（请求被拒或被电源请求拦住），按失败处理。
+function armSleepWakeProbe(reason) {
+  cancelSleepPendingProbe();
+  const requestedAt = Date.now();
+  sleepPendingProbeTimer = setTimeout(() => {
+    sleepPendingProbeTimer = null;
+    const elapsed = Date.now() - requestedAt;
+    if (elapsed >= SLEEP_WAKE_PROBE_DELAY_MS + SLEEP_WAKE_PROBE_TOLERANCE_MS) {
+      sleepWatchPhase = 'idle';
+      sleepLastChange = { type: 'auto-sleep', reason: String(reason || ''), at: Date.now() };
+      log('[sleep] 已从自动睡眠恢复 当前为允许电脑睡眠');
+      return;
+    }
+    handleAutoSleepFailed(reason);
+  }, SLEEP_WAKE_PROBE_DELAY_MS);
+  if (sleepPendingProbeTimer && typeof sleepPendingProbeTimer.unref === 'function') sleepPendingProbeTimer.unref();
+}
+function runSleepUntilDoneUnknown(now) {
+  if (!sleepUntilDoneUnknownSince) sleepUntilDoneUnknownSince = now;
+  sleepWatchPhase = 'unknown';
+  if (now - sleepUntilDoneUnknownSince >= SLEEP_UNTIL_DONE_UNKNOWN_LIMIT_MS) {
+    finishSleepUntilDoneAllow('无法确认会话状态或用户空闲超过 ' + Math.round(SLEEP_UNTIL_DONE_UNKNOWN_LIMIT_MS / 60000) + ' 分钟 已恢复允许电脑睡眠 不主动睡眠');
+    return 'allow';
+  }
+  return 'unknown';
+}
+async function runSleepUntilDoneCheck() {
+  if (!sleepUntilDoneTimer) return 'stopped';
+  if (sleepUntilDoneChecking) return 'skipped';
+  const startAt = Date.now();
+  if (sleepUntilDoneCooldownUntil) {
+    if (startAt < sleepUntilDoneCooldownUntil) { sleepWatchPhase = 'cooldown'; return 'cooldown'; }
+    sleepUntilDoneCooldownUntil = 0;
+  }
+  sleepUntilDoneChecking = true;
+  try {
+    let busy = null;
+    try {
+      busy = await sessionSyncBusy();
+    } catch (e) {
+      log('[sleep] until-done 会话探测失败: ' + (e && e.message || e));
+    }
+    if (!sleepUntilDoneTimer) return 'stopped'; // 等待期间模式已被切换
+    const now = Date.now();
+    if (busy === true) {
+      sleepUntilDoneUnknownSince = 0;
+      sleepUntilDoneEndedSince = 0; // 又有会话运行，结束状态中断
+      sleepActiveIdleMs = null;
+      sleepActiveIdleAt = 0;
+      sleepWatchPhase = 'busy';
+      return 'busy';
+    }
+    if (busy === false) {
+      if (!sleepUntilDoneEndedSince) {
+        sleepUntilDoneEndedSince = now;
+        log('[sleep] 所有会话已结束 需连续 ' + Math.round(SLEEP_UNTIL_DONE_IDLE_MS / 1000) + ' 秒无用户操作后自动睡眠');
+      }
+      const idleMs = await getSystemIdleMs();
+      if (!sleepUntilDoneTimer) return 'stopped';
+      if (idleMs === null) {
+        sleepUntilDoneEndedSince = 0; // 无法确认空闲：中断结束连续性，走无法确认兜底
+        sleepActiveIdleMs = null;
+        sleepActiveIdleAt = 0;
+        return runSleepUntilDoneUnknown(now);
+      }
+      sleepUntilDoneUnknownSince = 0;
+      sleepActiveIdleMs = idleMs;
+      sleepActiveIdleAt = Date.now();
+      if (idleMs >= SLEEP_UNTIL_DONE_IDLE_MS) {
+        sleepWatchPhase = 'sleeping';
+        scheduleSleepUntilDoneSleep('所有会话已结束且连续 ' + Math.round(SLEEP_UNTIL_DONE_IDLE_MS / 1000) + ' 秒无操作 自动进入睡眠并熄屏');
+        return 'sleeping';
+      }
+      sleepWatchPhase = 'ended-waiting';
+      return 'waiting';
+    }
+    sleepUntilDoneEndedSince = 0;
+    sleepActiveIdleMs = null;
+    sleepActiveIdleAt = 0;
+    return runSleepUntilDoneUnknown(now);
+  } finally {
+    sleepUntilDoneChecking = false;
+  }
+}
+function startSleepUntilDoneWatch() {
+  if (sleepUntilDoneTimer) return;
+  sleepUntilDoneUnknownSince = 0;
+  sleepUntilDoneEndedSince = 0;
+  sleepWatchPhase = 'idle';
+  sleepActiveIdleMs = null;
+  sleepActiveIdleAt = 0;
+  sleepUntilDoneTimer = setInterval(() => {
+    runSleepUntilDoneCheck().catch((e) => log('[sleep] until-done 检查异常: ' + (e && e.message || e)));
+  }, SLEEP_UNTIL_DONE_POLL_MS);
+  if (sleepUntilDoneTimer && typeof sleepUntilDoneTimer.unref === 'function') sleepUntilDoneTimer.unref();
+}
+// 自动睡眠：仅在「会话结束后自动睡眠」条件满足时内部调用，不提供手动按钮或 HTTP 入口。
+// Windows 用 SetSuspendState(Hibernate=0, ForceCritical=0, DisableWakeEvent=0)：非强制，
+// 尊重其他程序的电源请求（会议、下载等）；被挡住时不强行挂起，由系统空闲策略与日志体现。
+function requestSystemSleep() {
   try {
     if (IS_LINUX) {
       const c = spawn('systemctl', ['suspend'], { stdio: 'ignore' });
-      c.on('error', (e) => log('[sleep] 立即休眠失败: ' + e.message));
-      c.on('exit', (code) => log(code === 0 ? '[sleep] 已请求立即休眠 systemctl suspend' : '[sleep] systemctl suspend 失败 退出码=' + code));
+      c.on('error', (e) => log('[sleep] 自动睡眠失败: ' + e.message));
+      c.on('exit', (code) => log(code === 0 ? '[sleep] 已请求自动睡眠 systemctl suspend' : '[sleep] 自动睡眠失败 systemctl suspend 退出码=' + code));
       return true;
     }
     if (IS_WIN) {
-      // Windows：SetSuspendState(Hibernate=0, ForceCritical=0, DisableWakeEvent=0) → 睡眠
-      const c = spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { stdio: 'ignore', windowsHide: true });
-      c.on('error', (e) => log('[sleep] 立即休眠失败: ' + e.message));
-      c.on('exit', () => log('[sleep] 已请求立即休眠 Windows SetSuspendState'));
+      const c = spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,0,0'], { stdio: 'ignore', windowsHide: true });
+      c.on('error', (e) => log('[sleep] 自动睡眠失败: ' + e.message));
+      c.on('exit', (code) => log('[sleep] 已请求自动睡眠 Windows SetSuspendState 退出码=' + code));
       return true;
     }
     const c = spawn('pmset', ['sleepnow'], { stdio: 'ignore' });
-    c.on('error', (e) => log('[sleep] 立即休眠失败: ' + e.message));
-    c.on('exit', () => log('[sleep] 已请求立即休眠'));
+    c.on('error', (e) => log('[sleep] 自动睡眠失败: ' + e.message));
+    c.on('exit', () => log('[sleep] 已请求自动睡眠'));
     return true;
-  } catch (e) { log('[sleep] 立即休眠失败: ' + e.message); return false; }
+  } catch (e) { log('[sleep] 自动睡眠失败: ' + e.message); return false; }
 }
 function restoreSleepMode() {
   try {
-    const f2 = path.join(DATA_DIR, 'sleep-mode.json');
-    if (fs.existsSync(f2)) {
-      const c = JSON.parse(fs.readFileSync(f2, 'utf8'));
-      const mode = c.mode === 'keep' || c.mode === 'until-done' ? c.mode : 'allow';
-      applySleepMode(mode, !!c.displaySleep);
-    }
-  } catch (_) {}
+    if (!fs.existsSync(sleepModeFilePath())) return;
+    const setting = readSleepModeSetting();
+    cancelSleepPendingProbe();
+    sleepUntilDoneCooldownUntil = 0;
+    sleepLastChange = null;
+    applySleepMode(setting.mode, setting.displaySleep);
+    // 旧版本遗留的非法组合（如 until-done 带 displaySleep=true）归一化后回写
+    writeSleepModeSetting(setting.mode, setting.displaySleep);
+  } catch (e) { log('[sleep] 恢复睡眠设置失败: ' + (e && e.message || e)); }
 }
 
 function startServer() {

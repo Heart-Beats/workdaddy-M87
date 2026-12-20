@@ -316,7 +316,15 @@ test('会话分支、侧边栏分组与两张设置卡不得按 profile 身份�
   assert.match(injectSource, /CAPS\.sessionFork === false \|\| !sessState\.fork/, '逐消息分支按钮必须由 CAPS.sessionFork 撤除');
   assert.match(injectSource, /if \(CAPS\.sidebarGroups !== false\) \{/, '侧边栏分组必须由 CAPS.sidebarGroups 决定');
   assert.match(injectSource, /CAPS\.softwareRendering === true/, '软件渲染卡必须由 CAPS.softwareRendering 决定');
-  assert.match(injectSource, /CAPS\.clientTempCleanup !== false/, '客户端临时文件卡必须由 CAPS.clientTempCleanup 决定');
+  assert.match(daemonSource, /process\.platform !== 'win32' \|\| PROFILE\.customTarget \|\| !PROFILE\.capabilities \|\| !PROFILE\.capabilities\.clientTempCleanup/,
+    '临时文件清理路由必须由 caps.clientTempCleanup 决定');
+  assert.match(daemonSource, /if \(!PROFILE\.capabilities\.clientTempCleanup\) \{/,
+    '临时文件统计接口必须由 caps.clientTempCleanup 决定');
+  assert.match(injectSource, /var tempSupported = temp\.supported !== false;/,
+    '前端按后端返回的 supported（读 caps.clientTempCleanup）决定是否展示临时文件');
+  assert.match(injectSource, /data\.supported === false/,
+    '前端管理弹窗按后端 supported 隐藏临时文件行的清理入口');
+  assert.doesNotMatch(injectSource, /wbs-client-temp-card/, '旧客户端临时文件卡已并入存储占用卡管理弹窗');
   assert.match(injectSource, /var hasProgramIcon = CAPS\.programIcon !== false/, '图标卡必须由 CAPS.programIcon 决定');
   assert.match(injectSource, /var hasGlassRobot = CAPS\.glassRobot !== false/, '毛玻璃机器人选项必须由 CAPS.glassRobot 决定');
   assert.doesNotMatch(injectSource, /CAPS\.avatarLibrary/, '旧的 avatarLibrary 能力项必须彻底移除');

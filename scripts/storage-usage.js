@@ -10,6 +10,8 @@ const SYNC_BACKUP_KEEP_DEFAULT = 1;
 const SYNC_BACKUP_MAX_AGE_DAYS = 30;
 const OVERVIEW_STALE_MS = 5 * 60 * 1000;
 const CLIENT_TEMP_STALE_MS = 5 * 60 * 1000;
+const CLEANUP_STATE_FILE = 'storage-cleanup-state.json';
+const CLEANUP_STATE_MAX_BYTES = 64 * 1024;
 const ANY_LOG_RE = /\.log(?:\.\d+|\.old|\.bak)?$/i;
 const ROTATED_LOG_RE = /\.log(?:\.\d+|\.old|\.bak)$/i;
 const TRANSCRIPT_NAMES = new Set(['projects', 'sessions', 'history']);
@@ -328,12 +330,66 @@ async function inspectBackups(layout, options = {}) {
   };
 }
 
+// 数据所在磁盘的剩余与总容量。Node 18.15+ 的 statfsSync 在三平台可用；
+// 老运行时或受限环境返回 null，由界面隐藏该行，不影响存储统计。
+function readDiskSpaceSync(dir, statfsImpl) {
+  try {
+    const statfs = typeof statfsImpl === 'function' ? statfsImpl : fs.statfsSync;
+    if (typeof statfs !== 'function') return null;
+    const info = statfs(dir);
+    if (!info) return null;
+    const blockSize = Number(info.bsize || info.frsize);
+    const totalBytes = Number(info.blocks) * blockSize;
+    const available = info.bavail !== undefined ? Number(info.bavail) : Number(info.bfree);
+    const freeBytes = available * blockSize;
+    if (!Number.isFinite(totalBytes) || !Number.isFinite(freeBytes) || totalBytes <= 0 || freeBytes < 0) return null;
+    return { totalBytes: Math.round(totalBytes), freeBytes: Math.round(Math.min(freeBytes, totalBytes)) };
+  } catch (_) { return null; }
+}
+
+// 上次清理摘要：只记录时间、数量与字节数，不落任何路径或文件名。
+function readCleanupState(dataDir) {
+  const state = { logs: null, backups: null };
+  try {
+    const file = path.join(dataDir, CLEANUP_STATE_FILE);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > CLEANUP_STATE_MAX_BYTES) return state;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    for (const key of ['logs', 'backups']) {
+      const item = parsed && parsed[key];
+      if (!item || typeof item !== 'object') continue;
+      const at = Number(item.at);
+      if (!Number.isFinite(at) || at <= 0) continue;
+      const record = {
+        at: Math.round(at),
+        removed: Math.max(0, Math.floor(Number(item.removed) || 0)),
+        removedBytes: Math.max(0, Math.floor(Number(item.removedBytes) || 0)),
+        skipped: Math.max(0, Math.floor(Number(item.skipped) || 0)),
+      };
+      if (key === 'backups') record.retainedRecovery = Math.max(0, Math.floor(Number(item.retainedRecovery) || 0));
+      state[key] = record;
+    }
+  } catch (_) {}
+  return state;
+}
+
+function writeCleanupState(dataDir, state) {
+  try {
+    const file = path.join(dataDir, CLEANUP_STATE_FILE);
+    const temp = file + '.tmp-' + process.pid;
+    fs.writeFileSync(temp, JSON.stringify({ logs: state.logs || null, backups: state.backups || null }) + '\n', { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch (_) {}
+}
+
 function createStorageUsageService(options = {}) {
   const dataDir = absolutePath(options.dataDir);
   if (!dataDir) throw new Error('数据目录必须是绝对路径');
   const profile = options.profile || {};
   const platform = options.platform || process.platform;
   const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const statfsSync = typeof options.statfsSync === 'function' ? options.statfsSync : undefined;
+  const cleanupState = readCleanupState(dataDir);
   const systemTempDir = typeof options.systemTempDir === 'string' ? options.systemTempDir : undefined;
   const layout = resolveStorageLayout({
     dataDir, profile, platform,
@@ -424,12 +480,14 @@ function createStorageUsageService(options = {}) {
   }
   function categoryView(key) {
     const state = states[key];
-    return {
+    const view = {
       ...(state.data || {}),
       scanning: !!state.scanning,
       updatedAt: state.updatedAt || 0,
       error: state.error || null,
     };
+    if (key === 'logs' || key === 'backups') view.lastResult = cleanupState[key] || null;
+    return view;
   }
   return {
     layout,
@@ -447,7 +505,19 @@ function createStorageUsageService(options = {}) {
       };
       const refreshing = Object.values(states).some((state) => state.scanning);
       const updatedAt = Math.max(...Object.values(states).map((state) => state.updatedAt || 0));
-      return { profile: { id: profile.id || '', kind: profile.kind || '' }, updatedAt, refreshing, categories };
+      // 可清理合计只累加互不重叠的三类清理入口（临时文件根目录、日志根目录、同步备份目录）。
+      const cleanableBytes = Object.values(categories).reduce((sum, item) => {
+        if (!item || item.supported === false) return sum;
+        return sum + (Number(item.cleanableBytes) || 0);
+      }, 0);
+      return {
+        profile: { id: profile.id || '', kind: profile.kind || '' },
+        updatedAt,
+        refreshing,
+        cleanableBytes,
+        disk: readDiskSpaceSync(dataDir, statfsSync),
+        categories,
+      };
     },
     previewLogCleanup() {
       const plan = planLogCleanup(dataDir, { now: now() });
@@ -462,14 +532,32 @@ function createStorageUsageService(options = {}) {
     },
     runLogCleanup() {
       const result = runLogCleanup(dataDir, { now: now() });
+      cleanupState.logs = {
+        at: now(), removed: result.removed, removedBytes: result.removedBytes, skipped: result.skipped,
+      };
+      writeCleanupState(dataDir, cleanupState);
       startScan('logs');
       return result;
+    },
+    previewClientTempCleanup() {
+      return clientTemp.previewClientTempCleanup(dataDir, profile, { platform, systemTempDir, clock: now });
+    },
+    runClientTempCleanup() {
+      return clientTemp.runClientTempCleanup(dataDir, profile, { platform, systemTempDir, clock: now }).then((result) => {
+        startScan('clientTemp');
+        return result;
+      });
     },
     previewSyncBackupCleanup(cleanupOptions = {}) {
       return previewSyncBackupCleanup(dataDir, { ...cleanupOptions, now: now() });
     },
     runSyncBackupCleanup(cleanupOptions = {}) {
       const result = runSyncBackupCleanup(dataDir, { ...cleanupOptions, now: now() });
+      cleanupState.backups = {
+        at: now(), removed: result.removed, removedBytes: result.removedBytes, skipped: result.skipped,
+        retainedRecovery: result.retainedRecovery || 0,
+      };
+      writeCleanupState(dataDir, cleanupState);
       startScan('backups');
       return result;
     },
