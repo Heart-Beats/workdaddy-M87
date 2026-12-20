@@ -223,17 +223,26 @@ function sessionRelatives(id) {
   ];
 }
 
+// 文件被备份/索引服务锁住时，Windows 上 rename/rm 抛这三个错误码；删除链路可以
+// 跳过该文件交给延迟清理，其它错误仍必须抛出回滚整单事务。
+const SKIPPABLE_LOCK_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
 /**
  * 把某个会话的消息文件搬进隔离区。
  *
  * dataRoot: WorkBuddy 数据根（PROFILE.dataRoot）
  * id: 会话 id
  * targetDir: quarantineSessionDir(...)
+ * options.skipLocked: 删除链路用；单个文件被占用/中途消失时跳过而不是抛错，
+ *   已搬走的文件仍返回，残留文件由调用方登记延迟清理。
+ * options.onSkip(info): 跳过或源残留时的通知（info = { id, path, code, message, partial }）。
  *
- * 返回搬走的相对路径列表。任何一步失败都抛错，调用方必须按「未完成」处理。
+ * 返回搬走的相对路径列表。默认任何一步失败都抛错，调用方必须按「未完成」处理。
  */
-function quarantineSessionFiles(dataRoot, id, targetDir) {
+function quarantineSessionFiles(dataRoot, id, targetDir, options = {}) {
   if (!isValidSessionId(id)) throw new Error('无效的会话 ID');
+  const skipLocked = !!(options && options.skipLocked === true);
+  const onSkip = options && typeof options.onSkip === 'function' ? options.onSkip : null;
   let root;
   try {
     root = fs.realpathSync(dataRoot);
@@ -246,6 +255,18 @@ function quarantineSessionFiles(dataRoot, id, targetDir) {
   if (!destination) throw new Error('缺少隔离区目录');
   fs.mkdirSync(destination, { recursive: true, mode: 0o700 });
   const moved = [];
+  const reportSkip = (relative, error, partial) => {
+    if (!onSkip) return;
+    try {
+      onSkip({
+        id,
+        path: relative,
+        code: String(error && error.code || ''),
+        message: String(error && error.message || error),
+        partial: partial === true,
+      });
+    } catch (_) {}
+  };
   const move = (target) => {
     let stat;
     try { stat = fs.lstatSync(target); }
@@ -256,16 +277,53 @@ function quarantineSessionFiles(dataRoot, id, targetDir) {
     if (fs.existsSync(dest)) {
       // 上次跨分区移动已复制成功但源文件未删干净：只有内容完全一致才按已隔离
       // 处理并清理源文件；不一致说明隔离区不是这份正文，必须报错保留锚点。
-      if (!sameTreeContent(target, dest, stat)) {
+      let same = false;
+      try {
+        same = sameTreeContent(target, dest, stat);
+      } catch (error) {
+        if (skipLocked && SKIPPABLE_LOCK_CODES.has(String(error && error.code || ''))) {
+          reportSkip(relative, error, true);
+          return false;
+        }
+        throw error;
+      }
+      if (!same) {
         throw new Error('隔离区已存在同名条目且内容不一致 已停止搬迁');
       }
-      fs.rmSync(target, { recursive: true, force: true });
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch (error) {
+        const code = String(error && error.code || '');
+        if (skipLocked && (SKIPPABLE_LOCK_CODES.has(code) || code === 'ENOENT')) {
+          // 隔离区已经有完整副本，源残留交给延迟清理，仍按已搬走记为成功。
+          if (code !== 'ENOENT') reportSkip(relative, error, true);
+          moved.push(relative);
+          return true;
+        }
+        throw error;
+      }
       moved.push(relative);
       return true;
     }
-    movePath(target, dest, stat);
-    moved.push(relative);
-    return true;
+    try {
+      movePath(target, dest, stat);
+      moved.push(relative);
+      return true;
+    } catch (error) {
+      if (!skipLocked) throw error;
+      const code = String(error && error.code || '');
+      // 检查后、搬移前文件已被删掉：按已不存在处理，不算失败。
+      if (code === 'ENOENT') return false;
+      if (!SKIPPABLE_LOCK_CODES.has(code)) throw error;
+      // 跨分区复制已完成（目标已生成）但删源被占用：隔离区副本完整，源残留交给延迟清理。
+      if (fs.existsSync(dest)) {
+        moved.push(relative);
+        reportSkip(relative, error, true);
+        return true;
+      }
+      reportSkip(relative, error, false);
+      return false;
+    }
   };
   // projects/<项目>/<id>.jsonl 与 <id>/ 是消息正文核心。
   const projectsDir = path.join(root, 'projects');

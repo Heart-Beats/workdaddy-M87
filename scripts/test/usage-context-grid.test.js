@@ -301,12 +301,14 @@ test('悬浮上下文占用模块即出网格窗口，移出模块或网格立�
   assert.ok(showFn.includes('node.hidden = false;'), '窗口常驻 body，悬浮上下文占用模块时才显示');
   assert.ok(showFn.includes('renderUsageContextGrid(metrics);'), '显示时按当前指标重画');
   assert.ok(showFn.includes('positionUsageContextGrid();'), '显示时重新定位');
-  assert.match(injectSource, /listen\(hero, 'mouseenter', showUsageContextGrid\);/, '悬浮整个上下文占用模块矩形打开网格');
+  assert.match(injectSource, /listen\(hero, 'mouseenter', function \(\) \{\s*showUsageContextGrid\(\);\s*\}\);/, '悬浮整个上下文占用模块矩形打开网格（模块折叠成一行时同样可悬浮展示明细）');
+  assert.doesNotMatch(showFn, /conversationUsage\.contextCollapsed/, '上下文占用折叠后仍允许弹出占用明细网格');
+  assert.match(injectSource, /var barRect = bar \? bar\.getBoundingClientRect\(\) : null;[\s\S]{0,420}var anchor = barRect && barRect\.width > 2 && barRect\.height > 2\s*\? barRect\s*: \(heroRect && heroRect\.width > 2 && heroRect\.height > 2 \? heroRect : rect\);/, '折叠后液罐隐藏量不到尺寸时改用折叠后的上下文占用行作锚点，网格跟着这一行出现');
   assert.match(injectSource, /function usageContextHoverZoneContains\(x, y\) \{[\s\S]{0,420}usageHoverRectsContain\(rects, x, y, 32\);/, '悬浮区只认上下文占用模块与外侧网格（含短间隙）');
   assert.match(injectSource, /listen\(document, 'mousemove', function \(event\) \{\s*var node = conversationUsage\.gridWindow;\s*if \(!node \|\| node\.hidden\) return;\s*if \(usageContextHoverZoneContains\(event\.clientX, event\.clientY\)\) \{[\s\S]{0,160}var key = usageGridHoverKey\(event\.target\);\s*if \(key !== null\) usageGridHot\(key\);\s*return;\s*\}\s*hideUsageContextGrid\(\);\s*\}, true\);/,
     '联合区内没有命中格子或明细行时回全览，移出悬浮区立即收起，不挂延时');
   assert.match(injectSource, /listen\(heroHead, 'mouseenter', function \(\) \{\s*heroHead\.classList\.add\('is-active'\);\s*usageGridHot\(''\);\s*\}\);/,
-    '悬浮上下文占用百分比读数时放大读数并显示未选中的全态总览');
+    '悬浮上下文占用百分比读数时放大读数并显示未选中的全态总览（折叠态同样生效）');
   assert.match(injectSource, /listen\(heroHead, 'mouseleave', function \(\) \{\s*heroHead\.classList\.remove\('is-active'\);\s*\}\);/,
     '离开百分比读数时缩回读数');
   assert.doesNotMatch(injectSource, /scheduleHideUsageContextGrid|WBS_USAGE_GRID_HIDE_MS/, '不再用延时收起');
@@ -330,6 +332,65 @@ test('悬浮上下文占用模块即出网格窗口，移出模块或网格立�
     '卡片宽度按列数、格宽与间距直接算出，不读会被拉伸的 offsetWidth');
   assert.doesNotMatch(injectSource, /cellsBox\.offsetWidth/, '不再读取块级网格的 offsetWidth，避免卡片宽度只增不减');
 });
+
+test('上下文折叠后上下文明细贴着折叠行出现，不再对齐小窗顶部', () => {
+  // 真实故障：上下文折叠成一行后液罐隐藏，定位退回整窗 rect，网格跑到了小窗顶部，
+  // 与底部「上下文占用」折叠行隔开一大截，指针从折叠行移向网格时还会中途丢失悬浮区。
+  const src = injectSource.slice(
+    injectSource.indexOf('function positionUsageContextGrid()'),
+    injectSource.indexOf('function hideUsageContextGrid()')
+  );
+  assert.ok(src.length > 0, 'positionUsageContextGrid 必须存在');
+  const node = {
+    hidden: false,
+    style: { setProperty(name, value) { this[name] = value; } },
+    offsetHeight: 200,
+    querySelector(selector) {
+      if (selector !== '.wbs-session-usage-grid-cells') return null;
+      return { children: new Array(240) };
+    },
+  };
+  const rects = {
+    popover: { left: 1633, top: 80, right: 1912, bottom: 554, width: 279, height: 474 },
+    bar: { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 },
+    hero: { left: 1646, top: 266, right: 1899, bottom: 298, width: 253, height: 32 },
+  };
+  const popover = {
+    getBoundingClientRect: () => rects.popover,
+    querySelector(selector) {
+      if (selector === '.wbs-session-usage-hero-bar') return { getBoundingClientRect: () => rects.bar };
+      if (selector === '.wbs-session-usage-hero') return { getBoundingClientRect: () => rects.hero };
+      return null;
+    },
+  };
+  const box = {
+    Math, Number, isFinite, Object, Array, String,
+    WBS_USAGE_GRID_COLUMNS: 24,
+    conversationUsage: { gridWindow: node, popover },
+    window: {
+      innerWidth: 1920,
+      innerHeight: 1032,
+      getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    },
+  };
+  vm.createContext(box);
+  vm.runInContext(src + '\nthis.position = positionUsageContextGrid;', box);
+  box.position();
+  assert.equal(node.style.left, '1315px', '折叠后仍贴在小窗左侧外沿');
+  assert.equal(node.style.top, '266px', '折叠后纵向对齐上下文占用折叠行的顶边，而不是小窗顶部');
+
+  layoutHeroTop(rects, 430);
+  box.position();
+  assert.equal(node.style.top, '430px', '折叠行位置变化时网格跟着走');
+
+  rects.bar = { left: 1654, top: 274, right: 1704, bottom: 417, width: 50, height: 143 };
+  box.position();
+  assert.equal(node.style.top, '274px', '展开态仍以液罐顶边为纵向锚点');
+});
+
+function layoutHeroTop(rects, top) {
+  rects.hero = Object.assign({}, rects.hero, { top, bottom: top + 32 });
+}
 
 test('悬浮即出内容的元素不再挂原生悬浮提示', () => {
   // 悬浮本身已经弹出内容（网格窗口、小窗、积分汇总、模型限制、快捷短语气泡）时，

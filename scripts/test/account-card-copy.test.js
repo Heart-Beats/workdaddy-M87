@@ -58,6 +58,7 @@ function cardSandbox(overrides) {
     CHECKIN_OK_SVG: '<svg data-icon="ok"></svg>',
     CHECKIN_NO_SVG: '<svg data-icon="no"></svg>',
     CHECKIN_LOADING_SVG: '<svg data-icon="loading"></svg>',
+    CHECKIN_FAIL_SVG: '<svg data-icon="fail"></svg>',
     escAttr: (value) => String(value == null ? '' : value).replace(/"/g, '&quot;'),
   }, overrides || {}));
 }
@@ -120,6 +121,24 @@ test('签到标签三态：已签到 / 未签到 / 读取中，都带图标且�
   }
   assert.equal(cardSandbox({ CAPS: { checkin: false, growthDaily: true } })
     .checkinHtml({ checkin: { ok: true } }), '', '没有签到能力的产品不输出标签');
+});
+
+// Issue #89：凭据本地解不开或服务端刚 401 拒过时，签到不能永远停在「读取中」。
+test('签到读取失败态：凭据不可读或被服务端拒绝时显示读取失败并可提示重新登录', () => {
+  const box = cardSandbox();
+  for (const account of [{ checkinUnavailable: true }, { authRejected: true }, { checkinUnavailable: true, checkin: null }]) {
+    const html = box.checkinHtml(account);
+    assert.match(html, /wbs-checkin-tag fail/, '必须落到 fail 态');
+    assert.match(html, /data-icon="fail"/);
+    assert.match(html, /wbs-checkin-label">读取失败</);
+    assert.match(html, /title="账号凭据不可读 请重新登录"/);
+    assert.match(html, /wbs-checkin-label">读取失败</, '主标签必须是读取失败');
+    assert.doesNotMatch(html, /wbs-checkin-label">读取中</, '不能继续把读取中当主状态');
+  }
+  const css = cssRule('.wbs-checkin-tag.fail');
+  assert.match(css, /color:#dc2626/, '读取失败用红色提示，与读取中区分');
+  // 已经查到今天的回执时不能被状态标记盖掉；只有不可读/被拒才走 fail。
+  assert.match(box.checkinHtml({ checkin: { ok: true }, authRejected: false }), /wbs-checkin-tag ok/);
 });
 
 test('有效期 7 天后只显示日期，7 天内保持到分钟', () => {

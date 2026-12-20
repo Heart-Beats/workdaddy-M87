@@ -230,6 +230,17 @@ test('发布脚本给内部函数传参必须与函数声明一致', () => {
   }
   assert.deepEqual(problems, [], '传了未声明的参数，PowerShell 会在运行到那一步时直接失败');
 });
+
+test('Windows 发布构建复用统一的 Git Bash 探测，便携版 Git 不再漏检', () => {
+  // build-win-release.ps1 曾只查 Program Files\Git；PATH 里的便携版 Git 与
+  // GIT_BASH_PATH 全部漏掉，一键发布在没装标准 Git 的机器上直接报找不到 bash.exe。
+  const source = readSource('build-win-release.ps1');
+  assert.match(source, /release-local\.js/, '构建脚本必须调用同一份 findGitBash');
+  assert.match(source, /findGitBash\(\)/, '不能在本脚本里再写一套候选路径');
+  assert.match(source, /\$gitBashCandidates = @\(\$resolvedBash\)/, '探测结果必须进入候选列表');
+  assert.match(source, /FromBase64String/, '中文路径必须按 UTF-8 解码，不能让 PowerShell 用 ANSI 读坏');
+  assert.match(source, /if \(-not \$GitBashPath\)/, '显式 -GitBashPath 仍应优先');
+});
 // 发布包只带运行期文件：测试、Inno 脚本、Go 源码与构建脚本不能随包分发。
 test('build-win-zip.sh 剔除开发资产且保留运行期入口', () => {
   assert.match(zipScript, /for dev_dir in test win windows-native macos-app-shell/);

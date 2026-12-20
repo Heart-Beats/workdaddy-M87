@@ -71,7 +71,7 @@ Third-party code and inspiration:
   Contributors 2025.
   https://github.com/lucide-icons/lucide
   The bot, settings-2, pin, copy, check, x, grip-vertical, sparkles, plus,
-  eye-off, and trash-2 SVG paths are reused in inject.js.
+  chevron-down, eye-off, and trash-2 SVG paths are reused in inject.js.
 - electron/rcedit, MIT License,
   Copyright (c) 2013 GitHub Inc.
   https://github.com/electron/rcedit

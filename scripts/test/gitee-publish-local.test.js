@@ -98,10 +98,10 @@ test('参数解析与令牌来源', () => {
   assert.equal(parsed.skipRefs, true);
   assert.equal(parsed.verify, false);
   assert.equal(parsed.dryRun, true);
-  assert.equal(resolveToken(parsed), 'env-token');
+  assert.equal(resolveToken(parsed, {}, []), 'env-token');
   assert.throws(() => parseArgs(['--unknown'], {}), /未知参数/);
   assert.throws(() => parseArgs(['--version'], {}), /缺少取值/);
-  assert.equal(resolveToken({ token: '  ', assetDirs: [] }, {}), '');
+  assert.equal(resolveToken({ token: '  ', assetDirs: [] }, {}, []), '');
 });
 
 test('GitHub Release 资产按构建矩阵核对齐全才允许发布', () => {
@@ -333,6 +333,7 @@ test('缺少令牌时给出配置路径且不发起 Gitee 上传', async () => {
     log: () => {},
     errorLog: (line) => errors.push(line),
     env: {},
+    tokenFiles: [],
     fetchImpl: async () => new Response(JSON.stringify(fakeRelease()), { status: 200 }),
   });
   assert.equal(code, 2);

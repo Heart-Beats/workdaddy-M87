@@ -154,7 +154,7 @@ test('主题页拼接必须保留分块变量，避免共用卡片再次被三�
 });
 
 test('四个产品共用同一套 Tab，入口不按产品能力隐藏', () => {
-  const tabs = ['account', 'theme', 'sessions', 'models', 'enhance', 'automations', 'pc', 'about'];
+  const tabs = ['account', 'theme', 'sessions', 'enhance', 'automations', 'pc', 'about'];
   const first = injectSource.indexOf('data-tab="account"');
   const last = injectSource.indexOf('data-tab="about"');
   assert.ok(first !== -1 && last > first, '找不到 Tab 定义');
@@ -167,7 +167,6 @@ test('四个产品共用同一套 Tab，入口不按产品能力隐藏', () => {
   const panes = {
     theme: ['themePane', 'buildThemePane'],
     sessions: ['sessionsPane', 'buildSessionsPane'],
-    models: ['modelsPane', 'buildModelsPane'],
     enhance: ['enhancePane', 'buildEnhancePane'],
     automations: ['automationPane', 'buildAutomationPane'],
     pc: ['pcPane', 'buildPcPane'],

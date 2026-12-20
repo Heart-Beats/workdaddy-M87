@@ -28,6 +28,7 @@ const crypto = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { Readable } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
+const { once } = require('node:events');
 
 const {
   DEFAULT_API,
@@ -127,10 +128,10 @@ function readDaemonVersion(rootDir = ROOT) {
   return match[1];
 }
 
-function resolveToken(options, env = process.env) {
+function resolveToken(options, env = process.env, tokenFiles = TOKEN_FILES) {
   const direct = String(options.token || env.GITEE_TOKEN || '').trim();
   if (direct) return direct;
-  for (const file of TOKEN_FILES) {
+  for (const file of tokenFiles) {
     try {
       const text = fs.readFileSync(file, 'utf8').trim();
       if (text) return text;
@@ -238,8 +239,180 @@ async function buildChecksumLines(entries, hashFile = sha256File) {
   return lines;
 }
 
-async function downloadToFile(url, dest, fetchImpl = fetch) {
+const DOWNLOAD_CONNECTIONS = 12;
+const RANGE_MIN_BYTES = 4 * 1024 * 1024;
+const CHUNK_MIN_BYTES = 256 * 1024;
+const CHUNK_ATTEMPTS = 3;
+
+function describeDownloadSpeed(bytes, ms) {
+  const seconds = Math.max(0.001, ms / 1000);
+  return Math.round(bytes / 1024 / seconds) + 'KB/s';
+}
+
+async function streamResponseToFile(response, filePath, onBytes) {
+  const source = Readable.fromWeb(response.body);
+  const out = fs.createWriteStream(filePath);
+  try {
+    for await (const chunk of source) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (onBytes) onBytes(buffer.length);
+      if (!out.write(buffer)) await once(out, 'drain');
+    }
+    out.end();
+    await once(out, 'close');
+  } catch (error) {
+    out.destroy();
+    throw error;
+  }
+}
+
+// 直接把分片写到同一个临时文件的指定偏移，避免为每个分片创建/删除小文件。
+// Windows 上安全删除护栏会限制单次任务的删除次数，分片文件逐个清理会撞阈值；
+// 单文件按位写入只在最终失败时清理一个临时文件，正常路径零删除。
+async function downloadRangeAttempt(url, tempPath, start, end, expectedLen, fetchImpl, signal, onBytes) {
+  let response;
+  try {
+    response = await fetchImpl(url, {
+      redirect: 'follow',
+      headers: {
+        'User-Agent': 'workdaddy-gitee-publish',
+        Range: 'bytes=' + start + '-' + end,
+      },
+      signal,
+    });
+  } catch (error) {
+    throw new Error('范围请求失败: ' + (error && error.message ? error.message : String(error)));
+  }
+  if (response.status === 200) {
+    // 服务器不支持 Range 或忽略分片：交给单连接路径重来，避免写出错位内容。
+    try { if (response.body && response.body.cancel) await response.body.cancel(); } catch (_) {}
+    const error = new Error('服务器未按 Range 返回 206');
+    error.rangeUnsupported = true;
+    throw error;
+  }
+  if (response.status !== 206 || !response.body) {
+    throw new Error('下载 GitHub 资产分片失败，HTTP ' + response.status);
+  }
+  const fd = fs.openSync(tempPath, 'r+');
+  try {
+    let written = 0;
+    for await (const chunk of Readable.fromWeb(response.body)) {
+      if (signal.aborted) throw signal.reason || new Error('已取消');
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      fs.writeSync(fd, buffer, 0, buffer.length, start + written);
+      written += buffer.length;
+      if (onBytes) onBytes(buffer.length);
+      if (written > expectedLen) throw new Error('分片超出预期长度');
+    }
+    if (written !== expectedLen) {
+      throw new Error('分片字节数不足：期望 ' + expectedLen + '，实际 ' + written);
+    }
+  } finally {
+    try { fs.closeSync(fd); } catch (_) {}
+  }
+}
+
+async function downloadChunkWithRetry(url, tempPath, start, end, options) {
+  const { fetchImpl, signal, onBytes, log, name, retryDelayMs = 1000 } = options;
+  const expectedLen = end - start + 1;
+  let lastError = null;
+  for (let attempt = 1; attempt <= CHUNK_ATTEMPTS; attempt += 1) {
+    if (signal.aborted) throw signal.reason || new Error('已取消');
+    try {
+      await downloadRangeAttempt(url, tempPath, start, end, expectedLen, fetchImpl, signal, onBytes);
+      return;
+    } catch (error) {
+      lastError = error;
+      if (error.rangeUnsupported) throw error;
+      if (attempt < CHUNK_ATTEMPTS) {
+        if (log) log('[gitee] 分片 ' + name + ' ' + start + '-' + end + ' 第 ' + attempt + ' 次失败，重试: ' + (error.message || error));
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+      }
+    }
+  }
+  throw lastError || new Error('分片下载失败');
+}
+
+// GitHub Release 资产从部分国内网络单连接只有 20-30KB/s，而总带宽并未占满；
+// 按 Range 分片并发拉取可把聚合速率提升约一个数量级。落盘后仍由调用方按
+// GitHub 资产 digest 与体积校验，任何分片缺失/超时失败都会重试或回退单连接。
+async function downloadRanged(url, dest, fetchImpl, options) {
+  const { expectedSize, connections, log, name, retryDelayMs } = options;
+  const minChunk = Number(options.minChunkBytes) || CHUNK_MIN_BYTES;
+  const chunkCount = Math.max(2, Math.min(connections, Math.ceil(expectedSize / minChunk)));
+  const chunkSize = Math.ceil(expectedSize / chunkCount);
+  const chunks = [];
+  for (let index = 0; index < chunkCount; index += 1) {
+    const start = index * chunkSize;
+    const end = Math.min(expectedSize - 1, start + chunkSize - 1);
+    if (start > end) break;
+    chunks.push({ index, start, end });
+  }
   const temp = dest + '.part';
+  const fd = fs.openSync(temp, 'w');
+  try { fs.ftruncateSync(fd, expectedSize); } finally { fs.closeSync(fd); }
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  let received = 0;
+  let timer = null;
+  if (log) {
+    const totalText = (expectedSize / 1048576).toFixed(1) + 'MB';
+    const progress = () => {
+      const mb = Math.min(expectedSize, received) / 1048576;
+      const speed = describeDownloadSpeed(received, Date.now() - startedAt);
+      log('[gitee] 下载中 ' + name + ' ' + mb.toFixed(1) + '/' + totalText + ' ' + speed + '（' + Math.min(connections, chunks.length) + ' 路分片）');
+    };
+    timer = setInterval(progress, 20000);
+    if (timer.unref) timer.unref();
+  }
+  let nextIndex = 0;
+  let firstError = null;
+  const onBytes = (count) => { received += count; };
+  const worker = async () => {
+    while (!firstError) {
+      const cursor = nextIndex;
+      nextIndex += 1;
+      const chunk = chunks[cursor];
+      if (!chunk) return;
+      try {
+        await downloadChunkWithRetry(url, temp, chunk.start, chunk.end, {
+          fetchImpl,
+          signal: controller.signal,
+          onBytes,
+          log,
+          name,
+          retryDelayMs,
+        });
+      } catch (error) {
+        if (!firstError) {
+          firstError = error;
+          controller.abort(error);
+        }
+        return;
+      }
+    }
+  };
+  try {
+    const workers = Array.from({ length: Math.min(connections, chunks.length) }, () => worker());
+    await Promise.allSettled(workers);
+    if (firstError) throw firstError;
+    fs.renameSync(temp, dest);
+  } catch (error) {
+    try { fs.rmSync(temp, { force: true }); } catch (_) {}
+    throw error;
+  } finally {
+    if (timer) clearInterval(timer);
+  }
+  const totalMs = Date.now() - startedAt;
+  if (log) {
+    log('[gitee] 下载完成 ' + name + ' ' + (expectedSize / 1048576).toFixed(1) + 'MB 用时 ' +
+      Math.round(totalMs / 1000) + 's ' + describeDownloadSpeed(expectedSize, totalMs));
+  }
+}
+
+async function downloadSingle(url, dest, fetchImpl, { name, log, expectedSize } = {}) {
+  const temp = dest + '.part';
+  const startedAt = Date.now();
   const response = await fetchImpl(url, {
     redirect: 'follow',
     headers: { 'User-Agent': 'workdaddy-gitee-publish' },
@@ -248,8 +421,38 @@ async function downloadToFile(url, dest, fetchImpl = fetch) {
   if (!response.ok || !response.body) {
     throw new Error('下载 GitHub 资产失败，HTTP ' + response.status + ': ' + url);
   }
-  await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temp));
+  await streamResponseToFile(response, temp);
   fs.renameSync(temp, dest);
+  if (log && expectedSize) {
+    log('[gitee] 下载完成 ' + name + ' ' + (expectedSize / 1048576).toFixed(1) + 'MB 用时 ' +
+      Math.round((Date.now() - startedAt) / 1000) + 's');
+  }
+}
+
+async function downloadToFile(url, dest, fetchImpl = fetch, options = {}) {
+  const expectedSize = Number(options.expectedSize) || 0;
+  const envConnections = Number(process.env.GITEE_DOWNLOAD_CONNECTIONS) || 0;
+  const connections = Math.max(1, Number(options.connections) || envConnections || DOWNLOAD_CONNECTIONS);
+  const minRangeBytes = options.minRangeBytes === undefined ? RANGE_MIN_BYTES : Number(options.minRangeBytes);
+  if (connections > 1 && expectedSize >= minRangeBytes) {
+    try {
+      await downloadRanged(url, dest, fetchImpl, {
+        expectedSize,
+        connections,
+        log: options.log,
+        name: options.name || path.basename(dest),
+        retryDelayMs: options.retryDelayMs,
+        minChunkBytes: options.minChunkBytes,
+      });
+      return;
+    } catch (error) {
+      if (options.log) {
+        options.log('[gitee] 分片下载 ' + (options.name || path.basename(dest)) + ' 失败，改用单连接重试: ' + (error.message || error));
+      }
+      if (error && error.name === 'AbortError' && options.noFallback) throw error;
+    }
+  }
+  await downloadSingle(url, dest, fetchImpl, { name: options.name, log: options.log, expectedSize });
 }
 
 async function resolvePublishAssets({ options, plan, tag, assetDirs, cacheDir, log, fetchImpl = fetch, dryRun = false, hashFile = sha256File }) {
@@ -313,7 +516,7 @@ async function resolvePublishAssets({ options, plan, tag, assetDirs, cacheDir, l
     }
 
     log('[gitee] 下载 GitHub 资产 ' + name + '（' + Math.round(expectedSize / 1048576) + 'MB）');
-    await downloadToFile(asset.browser_download_url, cachePath, fetchImpl);
+    await downloadToFile(asset.browser_download_url, cachePath, fetchImpl, { expectedSize, name, log });
     const stat = fs.statSync(cachePath);
     if (expectedSize && stat.size !== expectedSize) {
       fs.rmSync(cachePath, { force: true });
@@ -496,10 +699,11 @@ async function main(argv = process.argv.slice(2), deps = {}) {
       ? fs.readFileSync(path.resolve(options.notesFile), 'utf8').replace(/^\uFEFF/, '')
       : '';
 
-    token = options.dryRun ? '' : resolveToken(options);
+    const tokenFiles = deps.tokenFiles || TOKEN_FILES;
+    token = options.dryRun ? '' : resolveToken(options, deps.env || process.env, tokenFiles);
     if (!options.dryRun && !token) {
       throw new Error('缺少 Gitee 令牌：设置环境变量 GITEE_TOKEN，或写入 ' +
-        path.relative(ROOT, TOKEN_FILES[0]) + '（该目录已被 .gitignore 忽略）');
+        path.relative(ROOT, tokenFiles[0] || TOKEN_FILES[0]) + '（该目录已被 .gitignore 忽略）');
     }
 
     const release = await fetchGithubRelease({
@@ -615,6 +819,7 @@ module.exports = {
   formatChecksumFile,
   buildChecksumLines,
   resolvePublishAssets,
+  downloadToFile,
   runGit,
   parseRemoteTagMap,
   buildMirrorRefspecs,

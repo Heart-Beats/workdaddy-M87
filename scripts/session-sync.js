@@ -847,24 +847,30 @@ async function removeSyncBackupAsync(backup) {
 }
 
 function measureSyncBackupTree(root) {
-  const walk = (file) => {
-    let info;
-    try { info = fs.lstatSync(file); } catch (_) { return { bytes: 0, files: 0 }; }
-    if (info.isSymbolicLink()) return { bytes: 0, files: 0 };
-    if (info.isFile()) return { bytes: info.size, files: 1 };
-    if (!info.isDirectory()) return { bytes: 0, files: 0 };
-    let bytes = 0;
-    let files = 0;
-    let children;
-    try { children = fs.readdirSync(file); } catch (_) { return { bytes: 0, files: 0 }; }
-    for (const child of children) {
-      const part = walk(path.join(file, child));
-      bytes += part.bytes;
-      files += part.files;
+  const totals = { bytes: 0, files: 0 };
+  let rootInfo;
+  try { rootInfo = fs.lstatSync(root); } catch (_) { return totals; }
+  if (rootInfo.isSymbolicLink()) return totals;
+  if (rootInfo.isFile()) return { bytes: rootInfo.size, files: 1 };
+  if (!rootInfo.isDirectory()) return totals;
+  const stack = [root];
+  while (stack.length) {
+    const dir = stack.pop();
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { continue; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) { stack.push(full); continue; }
+      if (!entry.isFile()) continue;
+      try {
+        const info = fs.statSync(full);
+        totals.bytes += info.size;
+        totals.files += 1;
+      } catch (_) {}
     }
-    return { bytes, files };
-  };
-  return walk(root);
+  }
+  return totals;
 }
 
 // Shared plan for both preview and execution. Successful and fully rolled-back
