@@ -112,6 +112,7 @@ cp scripts/*.js "$COMMON_SCRIPTS/"
 cp scripts/*.css "$COMMON_SCRIPTS/"
 cp scripts/*-linux.sh "$COMMON_SCRIPTS/"
 cp -R scripts/builtin "$COMMON_SCRIPTS/builtin"
+cp -R scripts/codebuddy-cli-plugin "$COMMON_SCRIPTS/codebuddy-cli-plugin"
 cp -R scripts/builtin-overrides "$COMMON_SCRIPTS/builtin-overrides"
 cp scripts/assets/workdaddy-logo.svg scripts/assets/workdaddy-app-icon-source.svg \
   scripts/assets/workbuddy-buddy-mark.svg "$COMMON_SCRIPTS/assets/"

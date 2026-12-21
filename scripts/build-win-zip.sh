@@ -230,6 +230,8 @@ rm -f "$STAGE/scripts"/build-* \
       "$STAGE/scripts"/WorkDaddyLauncher.exe 2>/dev/null || true
 # 运行期入口一个都不能少：漏删/误删会比多打包更隐蔽，这里硬校验。
 for runtime_file in daemon.js win-launcher.js watchdog.js inject.js profiles.js \
+  codebuddy-cli-bridge.js codebuddy-cli-plugin-install.js \
+  codebuddy-cli-plugin/hooks/index.js codebuddy-cli-plugin/.codebuddy-plugin/plugin.json \
   apply-update.ps1 apply-update.vbs windows-process-boundary.ps1 launcher.cmd \
   assets/workdaddy-logo.svg assets/workbuddy-buddy-mark.svg \
   assets/workdaddy-app-icon-source.svg; do
@@ -498,7 +500,7 @@ if [[ "$PROFILE" == codebuddy-* ]]; then
 from pathlib import Path
 import sys
 stage, brand = Path(sys.argv[1]), sys.argv[2]
-client = 'CodeBuddy CN' if brand == 'CodeDaddy CN' else 'CodeBuddy'
+client = 'WorkBuddy Code CN' if brand == 'CodeDaddy CN' else 'WorkBuddy Code'
 for name in ['Start-WorkDaddy.cmd', 'Stop-WorkDaddy.cmd', 'scripts/launcher.cmd', 'scripts/verify-win.cmd']:
     file = stage / name
     if not file.exists(): continue

@@ -37,9 +37,9 @@ const appPath = (name, winExec, winDir) =>
       ? plat.linuxAppBinary(LINUX_APP_KIND[name] || 'workbuddy')
       : `/Applications/${name}.app`;
 
-// Current CN builds use "CodeBuddy CN.exe" while international builds use
-// "CodeBuddy.exe". Older CN builds used the international filename, so product
-// metadata remains the final identity check before selecting or stopping one.
+// 官方升级 WorkBuddy Code 后安装目录与可执行文件名保持不变：CN 仍是
+// "CodeBuddy CN.exe"，国际版仍是 "CodeBuddy.exe"。更早的 CN 版本沿用国际版
+// 文件名，因此仍以 product.json 元数据作为身份校验的最终依据。
 function isCodeBuddyBinary(binary, profileId) {
   if (!['codebuddy-cn','codebuddy-intl'].includes(profileId)) return false;
   try {
@@ -101,7 +101,7 @@ const PROFILES = {
     targetHints: ['workbuddy ai', 'workbuddy'],
   },
   'codebuddy-cn': {
-    id: 'codebuddy-cn', name: 'CodeBuddy CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddycn', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddycn', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy CN', 'CodeBuddy CN.exe'),
     binaryNames: ['CodeBuddy CN.exe', 'CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -109,17 +109,17 @@ const PROFILES = {
     dataRoot: path.join(home, '.codebuddy'),
     authFile: path.join(sharedDataDir(), 'profiles', 'codebuddy-cn', 'native-current.info'),
     sessionDb: path.join(appSupport, 'CodeBuddy CN', 'codebuddy-sessions.vscdb'),
-    // CodeBuddy 把官方定时任务放在单独的用户数据目录里（automations/automations.db），
+    // 官方客户端把定时任务放在单独的用户数据目录里（automations/automations.db），
     // 会话库里没有 automations 表；同步与「会话任务列表」必须读这一份。
     automationsDb: path.join(appSupport, 'CodeBuddy CN', 'automations', 'automations.db'),
-    // CodeBuddy 的自定义模型配置由 Electron 主进程写入用户目录；
+    // 官方客户端的自定义模型配置由 Electron 主进程写入用户目录；
     // User/globalStorage/state.vscdb 只保存 VS Code 状态，不是模型配置。
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.cn',
-    targetHints: ['codebuddy cn'],
+    targetHints: ['codebuddy cn', 'workbuddy code cn'],
   },
   'codebuddy-intl': {
-    id: 'codebuddy-intl', name: 'CodeBuddy', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy'),
     binaryNames: ['CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -130,7 +130,7 @@ const PROFILES = {
     automationsDb: path.join(appSupport, 'CodeBuddy', 'automations', 'automations.db'),
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.ai',
-    targetHints: ['codebuddy'],
+    targetHints: ['codebuddy', 'workbuddy code'],
   },
 };
 
@@ -160,22 +160,22 @@ const CAPABILITY_MATRIX = {
     apiTransport: {
       defaultValue: 'fetch',
       overrides: { 'codebuddy-cn': 'cdp', 'codebuddy-intl': 'cdp' },
-      reason: 'WorkBuddy 使用面板同源请求 CodeBuddy IDE 必须经 CDP 桥接调用本地服务',
+      reason: 'WorkBuddy 使用面板同源请求 WorkBuddy Code IDE 必须经 CDP 桥接调用本地服务',
     },
     sharedPoolStartupAlign: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 会话归属存放在本地数据库 可在启动时无损对齐 CodeBuddy 需移动会话目录 只允许在账号切换的受控流程中执行',
+      reason: 'WorkDaddy 会话归属存放在本地数据库 可在启动时无损对齐 WorkBuddy Code 需移动会话目录 只允许在账号切换的受控流程中执行',
     },
     nativeComposer: {
       defaultValue: false,
       overrides: { 'codebuddy-cn': true, 'codebuddy-intl': true },
-      reason: 'CodeBuddy 是 IDE 提示词必须进入原生输入框 WorkDaddy 使用面板草稿',
+      reason: 'WorkBuddy Code 是 IDE 提示词必须进入原生输入框 WorkDaddy 使用面板草稿',
     },
     themeTakeover: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkDaddy 可接管自身面板外观 CodeBuddy 必须跟随 IDE 宿主主题',
+      reason: 'WorkDaddy 可接管自身面板外观 WorkBuddy Code 必须跟随 IDE 宿主主题',
     },
     videoWallpaper: {
       defaultValue: true,
@@ -185,12 +185,12 @@ const CAPABILITY_MATRIX = {
     panelAppearance: {
       defaultValue: 'theme',
       overrides: { 'codebuddy-cn': 'native', 'codebuddy-intl': 'native' },
-      reason: 'CodeBuddy 面板颜色由原生宿主决定 WorkDaddy 面板跟随当前主题',
+      reason: 'WorkBuddy Code 面板颜色由原生宿主决定 WorkDaddy 面板跟随当前主题',
     },
     hostScrollbar: {
       defaultValue: 'webkit',
       overrides: { 'codebuddy-cn': 'vscode', 'codebuddy-intl': 'vscode' },
-      reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色 CodeBuddy 是 VS Code 宿主 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条 必须单独收窄 圆角化并改为悬停显示 否则和 WorkDaddy 视觉不一致',
+      reason: 'WorkBuddy 用 6px 原生滚动条并在悬停时显色 WorkBuddy Code 是 VS Code 宿主 侧边栏与右侧面板走 .monaco-scrollable-element 自绘滚动条 必须单独收窄 圆角化并改为悬停显示 否则和 WorkDaddy 视觉不一致',
     },
     checkin: {
       defaultValue: true,
@@ -200,7 +200,7 @@ const CAPABILITY_MATRIX = {
     modelRateLimitSource: {
       defaultValue: 'renderer',
       overrides: { 'codebuddy-cn': 'ide-log', 'codebuddy-intl': 'ide-log' },
-      reason: 'WorkBuddy 的聊天在 renderer 内 限速可以直接从会话 controller 读取 CodeBuddy 的聊天是 IDE 的 vscode-webview 注入页 workbench 发现不到 controller 只能读宿主扩展写在 dataRoot/logs 里的 429 日志 两种来源都写同一张模型限流表 面板展示与刷新行为完全一致',
+      reason: 'WorkBuddy 的聊天在 renderer 内 限速可以直接从会话 controller 读取 WorkBuddy Code 的聊天是 IDE 的 vscode-webview 注入页 workbench 发现不到 controller 只能读宿主扩展写在 dataRoot/logs 里的 429 日志 两种来源都写同一张模型限流表 面板展示与刷新行为完全一致',
     },
     growthDaily: {
       defaultValue: true,
@@ -210,7 +210,7 @@ const CAPABILITY_MATRIX = {
     officialWebsite: {
       defaultValue: 'https://www.workbuddy.cn',
       overrides: { 'workbuddy-ai': 'https://www.workbuddy.ai', 'codebuddy-intl': 'https://www.codebuddy.ai' },
-      reason: '官网 成长中心外链必须跟随产品区域 CodeBuddy CN 的成长中心路由只在 WorkBuddy 站点实现 因此国内两条产品线共用默认值',
+      reason: '官网 成长中心外链必须跟随产品区域 WorkBuddy Code CN 的成长中心路由只在 WorkBuddy 站点实现 因此国内两条产品线共用默认值',
     },
     builtinAutomations: {
       defaultValue: true,
@@ -225,17 +225,17 @@ const CAPABILITY_MATRIX = {
     poolDedupe: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'WorkBuddy 共享池支持去重 CodeBuddy 当前仅支持归属迁移 不执行去重',
+      reason: 'WorkBuddy 共享池支持去重 WorkBuddy Code 当前仅支持归属迁移 不执行去重',
     },
     sessionFork: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: 'CodeDaddy 宿主 CodeBuddy 5.13 起 自带原生 Fork 分支对话 自建分支入口与宿主重复 且自建实现只操作 WorkBuddy 会话库 CodeDaddy 无法落地 WorkDaddy 保留自建分支',
+      reason: 'CodeDaddy 宿主 WorkBuddy Code 5.13 起 自带原生 Fork 分支对话 自建分支入口与宿主重复 且自建实现只操作 WorkBuddy 会话库 CodeDaddy 无法落地 WorkDaddy 保留自建分支',
     },
     sidebarGroups: {
       defaultValue: true,
       overrides: { 'codebuddy-cn': false, 'codebuddy-intl': false },
-      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表 CodeBuddy 的会话目录不含该表结构 接口与面板入口一并隐藏',
+      reason: '侧边栏分组写入 WorkBuddy 会话库的 spaces 表 WorkBuddy Code 的会话目录不含该表结构 接口与面板入口一并隐藏',
     },
     softwareRendering: {
       defaultValue: false,
@@ -344,7 +344,18 @@ const BUILD_RUNTIME_FILES = [
   'client-temp.js', 'storage-usage.js', 'workbuddy-launch-env.js', 'ui-port.js', 'checkin-result.js',
   'lib.js', 'platform.js', 'profiles.js', 'workbuddy-target.js', 'cdp-targets.js',
   'sentry-report.js', 'usage-report.js', 'update-service.js', 'watchdog.js',
+  'codebuddy-cli-bridge.js', 'codebuddy-cli-plugin-install.js',
   'install.sh', 'relaunch-with-cdp.sh', 'uninstall.sh', 'apply-update.sh',
+];
+
+// 官方 CodeBuddy CLI 插件是目录而不是单文件：三个平台的打包脚本都要原样复制
+// scripts/codebuddy-cli-plugin/，缺任何一个文件都应在构建前失败。
+const BUILD_PLUGIN_DIR = 'codebuddy-cli-plugin';
+const BUILD_PLUGIN_FILES = [
+  `${BUILD_PLUGIN_DIR}/package.json`,
+  `${BUILD_PLUGIN_DIR}/.codebuddy-plugin/plugin.json`,
+  `${BUILD_PLUGIN_DIR}/hooks/hooks.json`,
+  `${BUILD_PLUGIN_DIR}/hooks/index.js`,
 ];
 
 const BUILD_RESOURCE_FILES = {
@@ -404,7 +415,7 @@ function validateBuildInputs(root, platform) {
   // 调用方传入的是仓库根目录（build-win-zip.sh / build-mac-dmg.sh 都用 process.cwd()），
   // 而 BUILD_RUNTIME_FILES / BUILD_RESOURCE_FILES 的路径都相对 scripts/ 声明。
   // 必须与 validateStagedBuild 的 root 语义保持一致：root 是包含 scripts/ 的目录。
-  const missing = missingBuildFiles(path.join(root, 'scripts'), [...BUILD_RUNTIME_FILES, ...BUILD_RESOURCE_FILES[platform]]);
+  const missing = missingBuildFiles(path.join(root, 'scripts'), [...BUILD_RUNTIME_FILES, ...BUILD_PLUGIN_FILES, ...BUILD_RESOURCE_FILES[platform]]);
   if (missing.length) throw new Error(`构建输入缺失: ${missing.join(', ')}`);
   return true;
 }
@@ -415,7 +426,7 @@ function validateStagedBuild(root, options = {}) {
   if (!BUILD_RESOURCE_FILES[platform]) throw new Error(`未知构建平台: ${platform}`);
   const windows = platform === 'windows';
   const scripts = windows ? path.join(root, 'scripts') : path.join(root, 'Contents', 'Resources', 'scripts');
-  const required = [...BUILD_RUNTIME_FILES];
+  const required = [...BUILD_RUNTIME_FILES, ...BUILD_PLUGIN_FILES];
   if (windows) required.push('install-win.ps1', 'uninstall-win.ps1', 'apply-update.ps1');
   const missing = missingBuildFiles(scripts, required);
   if (windows) {
@@ -549,6 +560,7 @@ function profileDataDir(profile, configured) {
 
 module.exports = {
   isCodeBuddyBinary, PROFILES, CAPABILITY_MATRIX, BUILD_PRODUCTS, BUILD_RUNTIME_FILES,
+  BUILD_PLUGIN_DIR, BUILD_PLUGIN_FILES,
   PACKAGE_NAMES, packageNameFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
   applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,

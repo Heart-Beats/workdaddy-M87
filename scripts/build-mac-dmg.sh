@@ -91,6 +91,9 @@ while IFS= read -r f; do
   [ -n "$f" ] || continue
   cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
 done <<< "$RUNTIME_FILES"
+# 官方 CodeBuddy CLI 插件目录（并非单文件清单）整目录复制，供安装脚本注册到 CLI。
+rm -rf "$APP/Contents/Resources/scripts/codebuddy-cli-plugin"
+cp -R scripts/codebuddy-cli-plugin "$APP/Contents/Resources/scripts/codebuddy-cli-plugin"
 # Theme tokens are source code too; the reusable shell may contain older colors.
 mkdir -p "$APP/Contents/Resources/scripts/builtin/nebula"
 cp scripts/builtin/nebula/theme.json "$APP/Contents/Resources/scripts/builtin/nebula/theme.json"
