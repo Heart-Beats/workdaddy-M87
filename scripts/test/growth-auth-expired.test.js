@@ -67,15 +67,15 @@ function sliceDaemon(startMarker, endMarker) {
 
 const RETRY_SOURCE = sliceDaemon('const TOKEN_REJECTED_TTL_MS = 10 * 60 * 1000;', 'const growthStreakCache = createGrowthStreakCache(');
 
-function retrySandbox(refreshResult) {
-  const sandbox = {
+function retrySandbox(refreshResult, extras) {
+  const sandbox = Object.assign({
     Date, Map, String, Promise, Error,
     wdCompatAuthToken: (auth) => String((auth && auth.accessToken) || ''),
     refreshAccountBackupToken: async () => refreshResult,
     // 401 自愈成功后要撤销刷新接口留下的持久「已拒绝」结论。
     loadTokenRefreshState: () => ({ accounts: {} }),
     saveTokenRefreshState: () => {},
-  };
+  }, extras || {});
   vm.createContext(sandbox);
   vm.runInContext(RETRY_SOURCE, sandbox);
   return sandbox;
@@ -121,6 +121,27 @@ test('401 自愈：续期失败保留需要重新登录标记，非 401 错误�
   assert.equal(thrown, plain, '非 expired 错误原样抛出');
   assert.equal(retried, 1, '非 401 不触发续期重试');
   assert.equal(other.isTokenRejected('u3'), false);
+});
+
+test('另一产品重新登录并镜像新备份后，内存里的 401 拒绝立即失效', async () => {
+  let signature = 't1:100';
+  const box = retrySandbox({ error: 'refresh-rejected' }, {
+    accountBackupFile: () => 'fixture.info',
+    accountBackupSignature: () => signature,
+  });
+  await box.withAccountAuthRetry('u9', 'dead-token', async () => {
+    throw expiredError();
+  }).catch(() => {});
+  assert.equal(box.isTokenRejected('u9'), true, '原凭据被拒时保持拒绝标记');
+  // 在另一产品重新登录，新凭据被镜像进本产品备份（mtime/size 变化）。
+  signature = 't2:200';
+  assert.equal(box.isTokenRejected('u9'), false, '备份签名变化后旧 401 结论必须失效');
+  // 同一份新备份再次被官方 401 拒绝时仍要正常记录。
+  signature = 't3:300';
+  await box.withAccountAuthRetry('u9', 'new-token', async () => {
+    throw expiredError();
+  }).catch(() => {});
+  assert.equal(box.isTokenRejected('u9'), true, '新凭据被拒后重新标记');
 });
 
 test('账号卡片状态：authRejected 与 checkinUnavailable 必须由 daemon 下发', () => {

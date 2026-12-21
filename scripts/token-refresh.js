@@ -53,7 +53,25 @@ async function refreshAuthToken(auth, options = {}) {
   if (typeof fetchImpl !== 'function') return { ok: false, auth: original, error: '当前运行时不支持 fetch' };
 
   const accessToken = tokenValue(original, 'accessToken', 'access_token');
-  const headers = { accept: 'application/json', 'content-type': 'application/json', 'X-Refresh-Token': refreshToken };
+  // 新版 WorkBuddy Code IDE（genie 5.x）的刷新接口会带 X-Domain 与
+  // X-Auth-Refresh-Source：缺失时服务端可能按未知来源或错误域拒绝。
+  // X-Domain 优先取登录态里的 domain，缺省按 apiHost 主机名推导。
+  const explicitDomain = options.domain !== undefined && options.domain !== null
+    ? String(options.domain).trim()
+    : '';
+  let domain = explicitDomain || tokenValue(original, 'domain', 'domain').trim();
+  if (!domain) {
+    try { domain = new URL(apiHost).host; } catch (_) { domain = ''; }
+  }
+  const refreshSource = String(options.refreshSource || options.source || 'plugin').trim() || 'plugin';
+  const headers = {
+    accept: 'application/json',
+    'content-type': 'application/json',
+    'X-Refresh-Token': refreshToken,
+    'X-Auth-Refresh-Source': refreshSource,
+  };
+  if (domain) headers['X-Domain'] = domain;
+  if (options.userAgent) headers['user-agent'] = String(options.userAgent);
   if (accessToken) headers.authorization = `Bearer ${accessToken}`;
 
   let response;

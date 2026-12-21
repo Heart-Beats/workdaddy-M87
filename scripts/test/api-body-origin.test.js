@@ -220,8 +220,12 @@ test('新增写接口与恢复接口都走统一本地鉴权，不能进入公�
   const sandbox = { URL, Buffer, crypto: require('node:crypto'), PROFILE: { id: 'workbuddy-cn', customTarget: false, apiHost: 'https://www.workbuddy.cn' }, API_TOKEN: 'token-abc' };
   vm.createContext(sandbox);
   vm.runInContext(daemon.slice(start, authEnd) + '\nthis.isApiRequestAuthorized = isApiRequestAuthorized; this.PUBLIC_API_PATHS = PUBLIC_API_PATHS;', sandbox);
-  assert.deepEqual([...sandbox.PUBLIC_API_PATHS].sort(), ['/api/about', '/api/about/', '/api/status', '/api/update-check', '/api/update-status'],
-    '公开免 token 名单只允许只读状态接口，新增写接口不能加入');
+  assert.deepEqual([...sandbox.PUBLIC_API_PATHS].sort(), ['/api/about', '/api/about/', '/api/cli/challenge', '/api/status', '/api/update-check', '/api/update-status'],
+    '公开免 token 名单只允许只读状态接口与 CLI HMAC 握手，新增写接口不能加入');
+  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/challenge'), true,
+    'CLI 挑战只返回 API_TOKEN 对随机数的 HMAC，不泄露 token，可免 token 访问');
+  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/ping'), false,
+    'CLI ping 会返回本地路径信息，仍必须带 token');
   const token = { 'x-workdaddy-token': 'token-abc' };
   for (const [method, pathname] of [
     ['POST', '/api/sessions/recovery'],

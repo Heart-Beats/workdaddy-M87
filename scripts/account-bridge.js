@@ -370,14 +370,15 @@ function mirrorAccountFileToPeers(options = {}) {
   for (const profileId of profileIds) {
     if (!profileId || profileId === currentProfileId) continue;
     if (isCrossRegion(options.regionOf, currentProfileId, profileId)) continue;
+    let targetFile = '';
     try {
-      const targetFile = path.join(accountDir(dataDirOf(profileId)), id + '.info');
+      targetFile = path.join(accountDir(dataDirOf(profileId)), id + '.info');
       if (!canReplaceWithSource(sourceContent, targetFile, id, options)) continue;
       fs.mkdirSync(path.dirname(targetFile), { recursive: true, mode: 0o700 });
       writeAccountFileAtomic(targetFile, sourceContent);
-      results.push({ profileId, mirrored: true, error: '' });
+      results.push({ profileId, mirrored: true, error: '', targetFile });
     } catch (error) {
-      results.push({ profileId, mirrored: false, error: error && error.message ? error.message : String(error) });
+      results.push({ profileId, mirrored: false, error: error && error.message ? error.message : String(error), targetFile });
     }
   }
   return { results };
@@ -427,6 +428,7 @@ async function syncBridgeAccountToPeers(options = {}) {
         separated: false,
         separateError: '',
         error: error && error.message ? error.message : String(error),
+        targetFile,
       });
       continue;
     }
@@ -451,7 +453,7 @@ async function syncBridgeAccountToPeers(options = {}) {
         separateError = 'refresh-threw';
       }
     }
-    results.push({ profileId: target.profileId, synced: true, separated, separateError, error: '' });
+    results.push({ profileId: target.profileId, synced: true, separated, separateError, error: '', targetFile: target.targetFile });
   }
   return { results };
 }

@@ -120,6 +120,8 @@ test('原生会话暂不可读时保留登录文件，只有显式退出才删�
       fs,
       path,
       AUTH_FILE: authFile,
+      PROFILE: { kind: 'workbuddy' },
+      writeCodeBuddySessionFile: () => {},
       nativeAuthSyncTail: Promise.resolve(),
       nativeAuthUnreadableLoggedAt: 0,
       log: (line) => logs.push(line),
@@ -127,6 +129,7 @@ test('原生会话暂不可读时保留登录文件，只有显式退出才删�
       writeCodeBuddyNativeState: (uid, explicitLogout) => writes.push({ uid, explicitLogout }),
       readCodeBuddyNativeState: () => ({ uid: 'user-a', explicitLogout: state.explicitLogout === true }),
       recoverCodeBuddyNativeSession: async () => state.recovered || null,
+      readCodeBuddyOfficialSharedSession: () => null,
       codeBuddyNative: { read: async () => state.session || null },
     };
     vm.createContext(sandbox);
