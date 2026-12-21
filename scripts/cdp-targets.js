@@ -3,8 +3,8 @@
 const { win32: winPath } = require('node:path');
 
 // CDP target 归属判定（纯函数，无副作用，便于单测）。
-// 背景：WorkDaddy 现在支持四个客户端（WorkBuddy CN / WorkBuddy AI / CodeBuddy CN /
-// CodeBuddy 国际版），每个客户端由独立 daemon（WBSWITCH_PROFILE 绑定）驱动。旧版未绑定
+// 背景：WorkDaddy 现在支持四个客户端（WorkBuddy CN / WorkBuddy AI / WorkBuddy Code CN /
+// WorkBuddy Code 国际版，即原 CodeBuddy CN / CodeBuddy），每个客户端由独立 daemon（WBSWITCH_PROFILE 绑定）驱动。旧版未绑定
 // profile 的 daemon 会扫描 9222-9232 全部 CDP 端口，仅凭 Browser 标识 + 页面标题判断
 // "这是 WorkBuddy"，容易把兄弟客户端的页面误认成自己的注入目标：
 //   - 对别人的页面执行注入（把组件送错端）；
@@ -110,7 +110,7 @@ function looksLikeWbFamilyTarget(target) {
     APP_CN_WIN.test(u) ||
     APP_AI_LINUX.test(u) ||
     /^vscode-/i.test(url) ||
-    /codebuddy/i.test(haystack) ||
+    /codebuddy|workbuddy\s*code/i.test(haystack) ||
     /^WorkBuddy(?:\s|$)/i.test(title)
   );
 }
@@ -173,8 +173,9 @@ function isTargetForProfile(target, profile) {
   // profile 已由启动器绑定到独立 CDP 端口，因此选第一个普通页面即可覆盖 Agents/Editor。
   if (profile.kind === 'codebuddy') {
     if (/^(devtools|chrome|about):/i.test(url)) return false;
-    if (!/codebuddy/i.test(haystack) && !/^vscode-/i.test(url)) return false;
-    if (profile.id === 'codebuddy-intl' && /codebuddy\s*cn|中文/i.test(haystack)) return false;
+    // WorkBuddy Code 更名后页面标题不再含 CodeBuddy，但 URL 路径仍是 CodeBuddy CN/CodeBuddy。
+    if (!/codebuddy|workbuddy\s*code/i.test(haystack) && !/^vscode-/i.test(url)) return false;
+    if (profile.id === 'codebuddy-intl' && /codebuddy\s*cn|workbuddy\s*code\s*cn|中文/i.test(haystack)) return false;
     return true;
   }
 

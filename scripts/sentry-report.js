@@ -23,8 +23,8 @@ const CLIENT_VARIANT = PROFILE_ID === 'workbuddy-ai' ? 'workbuddy-ai'
   : PROFILE_ID === 'codebuddy-cn' ? 'codebuddy-cn'
     : PROFILE_ID === 'codebuddy-intl' ? 'codebuddy-intl' : 'workbuddy';
 const CLIENT_NAME = CLIENT_VARIANT === 'workbuddy-ai' ? 'WorkBuddy AI'
-  : CLIENT_VARIANT === 'codebuddy-cn' ? 'CodeBuddy CN'
-    : CLIENT_VARIANT === 'codebuddy-intl' ? 'CodeBuddy' : 'WorkBuddy';
+  : CLIENT_VARIANT === 'codebuddy-cn' ? 'WorkBuddy Code CN'
+    : CLIENT_VARIANT === 'codebuddy-intl' ? 'WorkBuddy Code' : 'WorkBuddy';
 // 平台路径统一由 platform.js 推导（同目录、零 npm 依赖，不违反本文件的「不依赖 npm」约束）。
 // 语义与原先的内联写法逐平台一致：Windows %APPDATA% / macOS ~/Library/Application Support。
 // Linux 原先落在「非 Windows 即 macOS」分支，会在用户家目录下凭空创建

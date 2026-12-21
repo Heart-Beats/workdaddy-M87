@@ -174,3 +174,14 @@ test('积分明细 webkit 滚动条常驻显色，去掉 is-scrolling 临时显�
   assert.doesNotMatch(rule, /--wb-icon-secondary/,
     '不再用旧的图标次级色');
 });
+
+test('客户端积分图标保持四芒星线条矢量（不要替换成品牌标识）', () => {
+  const start = injectSource.indexOf('  var CREDIT_ICON =');
+  const end = injectSource.indexOf('  // 签到标签图标', start);
+  assert.ok(start > 0 && end > start, '找不到 CREDIT_ICON 定义');
+  const block = injectSource.slice(start, end);
+  assert.match(block, /stroke="currentColor"/, '四芒星线条随主题文字色着色');
+  assert.match(block, /fill="none"/, '保持线条矢量，不要改成实心填充');
+  assert.match(block, /M12 3l1\.9 5\.1L19 10l-5\.1 1\.9L12 17l-1\.9-5\.1L5 10l5\.1-1\.9z/, '保留原四芒星星形路径');
+  assert.doesNotMatch(block, /M20\.9906 0\.749905/, '不要把积分图标替换成品牌机器人轮廓');
+});

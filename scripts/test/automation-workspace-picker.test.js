@@ -496,7 +496,7 @@ test('能力协议按传入 profileId 动态生成 session.create 说明与示�
   assert.match(wbAiZh, /WorkBuddy AI 默认目录/, '跨 profile 时客户端名必须跟随传入 profileId');
   assert.match(wbAiZh, /"cwd": "\/Users\/me\/project"/);
   const cnZh = automation.capabilityText('zh', 'codebuddy-cn');
-  assert.match(cnZh, /CodeBuddy CN 默认目录/);
+  assert.match(cnZh, /WorkBuddy Code CN 默认目录/);
   assert.doesNotMatch(cnZh, /"cwd": "\/Users\/me\/project"/, '没有工作区选择器的产品示例不能带 cwd');
   const wbAiEn = automation.capabilityText('en', 'workbuddy-ai');
   assert.match(wbAiEn, /WorkBuddy AI default directory/);

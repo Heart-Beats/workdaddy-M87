@@ -1671,8 +1671,11 @@ function findWorkBuddyNative() {
   for (const candidate of regAppPathCandidates(appPathNames)) add(candidate, 'registered');
   const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ Join-Path $_.InstallLocation " + powershellLiteral(expectedName) + " } }";
   for (const candidate of bestEffortPowerShellLines(uninstallCommand, '卸载注册表')) add(candidate, 'registered');
+  // 官方客户端更名 WorkBuddy Code 后安装目录名未变（仍为 CodeBuddy CN / CodeBuddy），
+  // 这里的目录名取自已解析的 appPath 父目录，不能用可能改过的显示名。
+  const installDirName = path.basename(path.dirname(PROFILE.appPath));
   if (PROFILE.kind === 'codebuddy') {
-    for(const root of [path.join(local,'Programs'),programFiles,programFilesX86]) add(path.join(root,PROFILE.name,'CodeBuddy.exe'),'portable');
+    for(const root of [path.join(local,'Programs'),programFiles,programFilesX86]) add(path.join(root,installDirName,'CodeBuddy.exe'),'portable');
   } else if (PROFILE.id === 'workbuddy-ai') {
     add(path.join(local, 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
     add(path.join(local, 'Programs', 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
@@ -1694,7 +1697,7 @@ function findWorkBuddyNative() {
     add(path.join(root, PROFILE.id === 'workbuddy-ai' ? 'WorkBuddyAI' : 'WorkBuddy', expectedName), 'portable');
   }
   const scanDirs = PROFILE.kind === 'codebuddy'
-    ? [path.join(local,'Programs',PROFILE.name),path.join(local,PROFILE.name),path.join(programFiles,PROFILE.name)]
+    ? [path.join(local,'Programs',installDirName),path.join(local,installDirName),path.join(programFiles,installDirName)]
     : PROFILE.id === 'workbuddy-ai'
     ? [path.join(local, 'Programs', 'WorkBuddyAI'), path.join(local, 'Programs', 'WorkBuddy AI'), path.join(local, 'WorkBuddyAI')]
     : [path.join(local, 'Programs', 'WorkBuddy'), path.join(local, 'WorkBuddy'), path.join(process.env.APPDATA || '', 'WorkBuddy')];

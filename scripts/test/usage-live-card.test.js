@@ -176,8 +176,12 @@ test('消息完成后立即刷新当前账号积分与限流徽标', () => {
     '账号面板必须补一次官方积分查询，不能只读旧缓存');
   assert.match(injectSource, /function refreshCurrentAccountCredits\(\)[\s\S]{0,2200}updateCreditSummaryFromAccounts\(\);/,
     '刷新单账号积分后必须同步顶部汇总');
-  assert.match(injectSource, /updateCheckinCells\(data\.accounts \|\| \[\]\);\n          return refreshCurrentAccountCredits\(\);/,
-    '账号更新事件先刷新限流徽标，再刷新当前账号积分');
+  assert.match(injectSource, /render\(data\);\n          return refreshCurrentAccountCredits\(\);/,
+    '账号更新事件按最新快照重建状态（含身份恢复后的切换按钮），再刷新当前账号积分');
+  assert.match(injectSource, /function accountCardLayoutKey\(\)[\s\S]{0,900}a\.authRejected === true, a\.creditExpired === true/,
+    '布局键必须包含身份拒绝/积分过期状态，否则健康徽标刷新后按钮仍停在复制上');
+  assert.match(injectSource, /listen\(window, 'focus', function \(\) \{\n      if \(!alive \|\| !state\.open \|\| !CAPS\.accounts\) return;[\s\S]{0,220}refresh\(\);/,
+    '从其它产品切回并重新聚焦窗口时要补一次账号快照');
 });
 
 test('进行中只落在机器人那一整块上，小窗里不再重复一条提示', () => {

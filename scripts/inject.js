@@ -5510,15 +5510,19 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   var WBS_VERSION = '__WBS_VERSION__';
   function wbsClientVersion(userAgent) {
     // Electron UA 带宿主版本；不能把 Chrome/Electron 版本当作宿主版本。
-    // 产品名从 CAPS.clientName 派生：CodeDaddy 的 UA 是「CodeBuddy CN/…」「CodeBuddy/…」，
-    // 写死 WorkBuddy 会让关于页的官方客户端版本在这些产品永远为空。
-    // 空白处允许「空格 / 连字符 / 直接相连」，兼容 WorkBuddy AI 的两种 UA 写法。
+    // WorkBuddy Code 升级后的 UA 形如「CodeBuddyCN/1.122.1 … codebuddy/5.1.0 WorkBuddy/5.1.0」，
+    // 旧版是「CodeBuddy CN/1.x」「CodeBuddy/1.x」「WorkBuddy AI/1.x」。
+    // 直接扫描 UA 里所有 WorkBuddy / CodeBuddy 产品段并取最靠前的一个（客户端自身版本在前），
+    // 不再只按 CAPS.clientName 拼死一个产品名，避免更名后关于页版本为空。
+    var ua = String(userAgent || '');
+    var match = /(?:^|\s)(?:WorkBuddy|CodeBuddy)(?:[\s-]?(?:AI|Code|CN))*\/(\d+(?:\.\d+){1,3})(?=\s|$)/i.exec(ua);
+    if (match) return match[1];
+    // 兜底：自定义产品名仍按 CAPS.clientName 派生匹配规则。
     var productName = String((typeof CAPS !== 'undefined' && CAPS.clientName) || (WBS_PROFILE_IS_AI ? 'WorkBuddy AI' : 'WorkBuddy'));
     var namePattern = productName.split(/\s+/).map(function (part) {
       return part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     }).join('[- ]?');
-    var ua = String(userAgent || '');
-    var match = new RegExp('(?:^|\\s)' + namePattern + '\\/(\\d+(?:\\.\\d+){1,3})(?=\\s|$)', 'i').exec(ua);
+    match = new RegExp('(?:^|\\s)' + namePattern + '\\/(\\d+(?:\\.\\d+){1,3})(?=\\s|$)', 'i').exec(ua);
     // 一些国际版仍使用 WorkBuddy 作为 UA 产品名。
     if (!match && WBS_PROFILE_IS_AI) match = /(?:^|\s)WorkBuddy\/(\d+(?:\.\d+){1,3})(?=\s|$)/i.exec(ua);
     return match ? match[1] : '';
@@ -6108,6 +6112,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     initWbsUsagePrefs();
     var lifecycle = createBuildLifecycle();
     var registerDisposer = lifecycle.registerDisposer;
+    // 灵感「填入输入框后手动发送」的自动删除依赖两个 document 级捕获监听，必须在注入时
+    // 无条件接线：灵感图标常驻输入框、任意页签都能填入并发送，而默认激活的是账号页，
+    // 用户可能从不切到会话页；若只在 buildSessionsPane 里接线，这类用户填入灵感后手动
+    // 点发送不会触发 deleteInspirationAfterSend，灵感残留在暂存里。guard 变量放这里，
+    // 保证先于调用初始化，且接线全程只做一次。
+    var inspGlobalListenersWired = false;
+    wireInspGlobalListeners();
     var nativePanelMount = null;
     function mountPersistentOverlay(node) {
       node.setAttribute('data-wbs-panel-overlay', '');
@@ -24553,7 +24564,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       noteInspNewSessionSend();
       noteInspSendAttempt();
     }
-    var inspGlobalListenersWired = false;
     function wireInspGlobalListeners() {
       if (inspGlobalListenersWired) return;
       inspGlobalListenersWired = true;
@@ -24809,7 +24819,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '</div>' +
         '</div>';
       wireSessionsPane();
-      wireInspGlobalListeners();
       loadSessionAccounts();
       loadSessions();
       // 进入会话页就读一次同步设置：首次进入的三选一卡片不能等用户打开同步设置弹窗。
@@ -40494,8 +40503,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function accountCardLayoutKey() {
       // 积分/签到刷新不应重建切换按钮，保留焦点和两击确认状态。
+      // 但身份失效/恢复会改变操作按钮形态（复制账号 ↔ 切换），必须进键：
+      // 另一产品重新登录并镜像新凭据后，只刷新徽标会把卡片显示成「健康」却仍停在复制按钮上。
       var rows = state.accounts.map(function (a) {
-        return [a.uid, a.nickname, a.phone, a.uin, a.type, a.enterpriseName, a.tokenExpiresAt, a.authValid, isIdentityExpired(a)];
+        return [a.uid, a.nickname, a.phone, a.uin, a.type, a.enterpriseName, a.tokenExpiresAt, a.authValid,
+          isIdentityExpired(a), a.authRejected === true, a.creditExpired === true];
       }).sort(function (a, b) { return String(a[0]).localeCompare(String(b[0])); });
       return JSON.stringify([state.current && state.current.uid, rows]);
     }
@@ -41637,10 +41649,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!state.open) return;
         api('/api/accounts').then(function (data) {
           if (!alive || !state.open) return;
-          updateCheckinCells(data.accounts || []);
+          // 状态变化（如另一产品重新登录后 authRejected 恢复）必须和布局键一起走 render：
+          // 只调 updateCheckinCells 会把徽标刷新成「健康」，但卡片仍停在旧的复制按钮上。
+          render(data);
           return refreshCurrentAccountCredits();
         }).catch(function () {});
       }, 150);
+    });
+    // 面板保持展开时从其它产品切回（例如在 WorkDaddy 重新登录后回到 CodeDaddy）：
+    // 窗口重新获得焦点补一次快照，及时恢复身份状态与切换按钮，不必手动重新打开面板。
+    var accountFocusRefreshAt = 0;
+    listen(window, 'focus', function () {
+      if (!alive || !state.open || !CAPS.accounts) return;
+      var now = Date.now();
+      if (now - accountFocusRefreshAt < 2000) return;
+      accountFocusRefreshAt = now;
+      refresh();
     });
 
     var activityBatchPromise = null;

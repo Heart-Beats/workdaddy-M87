@@ -19,7 +19,8 @@ function currentAppName(profileId) {
   return profile.appName;
 }
 
-// 宿主官方名（WorkBuddy / WorkBuddy AI / CodeBuddy CN / CodeBuddy）只有一份事实源：
+// 宿主官方名（WorkBuddy / WorkBuddy AI / WorkBuddy Code CN / WorkBuddy Code，
+// 后两个是原 CodeBuddy CN / CodeBuddy 升级后的官方名称）只有一份事实源：
 // PROFILES[id].name。文案里让用户去操作宿主客户端时用它，产品自称仍用 appName，
 // 两者解析规则相同：显式 profileId → WBSWITCH_PROFILE → workbuddy-cn。
 function currentClientName(profileId) {

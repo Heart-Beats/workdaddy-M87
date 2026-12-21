@@ -201,8 +201,8 @@ test('宿主名白名单条目必须仍然命中且不得整词放行', () => {
 test('currentClientName 取宿主官方名，与产品名共用同一条解析规则', () => {
   assert.equal(automation.currentClientName('workbuddy-cn'), 'WorkBuddy');
   assert.equal(automation.currentClientName('workbuddy-ai'), 'WorkBuddy AI');
-  assert.equal(automation.currentClientName('codebuddy-cn'), 'CodeBuddy CN');
-  assert.equal(automation.currentClientName('codebuddy-intl'), 'CodeBuddy');
+  assert.equal(automation.currentClientName('codebuddy-cn'), 'WorkBuddy Code CN');
+  assert.equal(automation.currentClientName('codebuddy-intl'), 'WorkBuddy Code');
   assert.equal(automation.currentClientName('unknown-profile'), PROFILES['workbuddy-cn'].name);
 });
 

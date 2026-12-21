@@ -344,6 +344,19 @@ test('用户手动发送后自动删除灵感；未发送的编辑或清空不�
   assert.match(injectSource, /var INSP_PENDING_KEY = 'wbs_insp_pending_v1';/, '待发送标记持久化到会话存储');
 });
 
+test('手动发送自动删的全局监听在注入时无条件接线，不依赖先打开会话页', () => {
+  // 回归：wireInspGlobalListeners 曾只在 buildSessionsPane 内调用；默认激活账号页，
+  // 用户填入灵感后直接手动发送时监听器从未注册，灵感不会随发送自动删除。
+  const pane = slice(injectSource, 'function buildSessionsPane() {', '// 会话面板', 'buildSessionsPane');
+  assert.doesNotMatch(pane, /wireInspGlobalListeners\(\)/, '会话页构建不再承担接线职责');
+  // build() 顶部无条件接线，且 guard 先于调用声明（只接一次）。
+  const boot = slice(injectSource, 'var registerDisposer = lifecycle.registerDisposer;', 'var nativePanelMount = null;', 'build boot');
+  assert.match(boot, /var inspGlobalListenersWired = false;[\s\S]*?wireInspGlobalListeners\(\);/, '注入时无条件接线且 guard 先初始化');
+  assert.equal((injectSource.match(/wireInspGlobalListeners\(\);/g) || []).length, 1, '全文件只有一处接线调用');
+  assert.match(injectSource, /document\.addEventListener\('click', onInspSendClickCapture, true\)/, '点击发送捕获已注册');
+  assert.match(injectSource, /document\.addEventListener\('keydown', onInspSendKeydownCapture, true\)/, '回车发送捕获已注册');
+});
+
 test('Q5 增强前记住输入框原草稿 成功失败后都恢复且结果只写回灵感条目', () => {
   const fn = slice(daemonSource, 'async function enhanceInspiration(key) {', 'function fetchResource(', 'enhanceInspiration');
   assert.match(fn, /const savedDraft = await readComposerTextNow\(\);/, '增强前记录原草稿');
