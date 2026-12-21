@@ -41,6 +41,7 @@ const {
   parseRepo,
   runSync,
   verifyAnonymous,
+  enableSystemCertificates,
   describeError,
   redact,
 } = require('./gitee-release-sync.js');
@@ -681,6 +682,7 @@ function readLocalReleaseNotes(version, rootDir = ROOT) {
 }
 
 async function main(argv = process.argv.slice(2), deps = {}) {
+  enableSystemCertificates();
   const log = deps.log || ((line) => console.log(line));
   const errorLog = deps.errorLog || ((line) => console.error(line));
   const fetchImpl = deps.fetchImpl || fetch;

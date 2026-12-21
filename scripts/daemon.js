@@ -4262,8 +4262,9 @@ function readCodeBuddyOfficialSharedAuth() {
   try {
     names = fs.readdirSync(dir).filter((name) => /^Tencent-Cloud\.genie-ide-.+\.info$/.test(name));
   } catch (_) { return null; }
-  let expectedHost = '';
-  try { expectedHost = new URL(PROFILE.apiHost).host.toLowerCase(); } catch (_) {}
+  const expectedHosts = [PROFILE.apiHost, PROFILE.authApiHost]
+    .map((value) => String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase())
+    .filter(Boolean);
   let best = null;
   let bestMtime = -1;
   for (const name of names) {
@@ -4280,7 +4281,7 @@ function readCodeBuddyOfficialSharedAuth() {
       if (!wdCompatAuthToken(parsed.auth)) continue;
       const rawDomain = String(parsed.auth.domain || parsed.domain || '').toLowerCase();
       const host = rawDomain ? rawDomain.replace(/^https?:\/\//, '').split('/')[0] : '';
-      if (expectedHost && host && host !== expectedHost) continue;
+      if (expectedHosts.length && host && !expectedHosts.includes(host)) continue;
       best = { session: parsed, file, content };
       bestMtime = stat.mtimeMs;
     } catch (_) {}
@@ -8978,14 +8979,24 @@ function liveHolderAppName(profileId) {
   if (profileId === CODEBUDDY_CLI_PROFILE_ID) return CODEBUDDY_CLI_APP_NAME;
   try { return (getProfile(profileId) || {}).appName || profileId; } catch (_) { return profileId; }
 }
+/** 当前产品认可的登录签发域名：API host 与官方认证 host 都算（WorkDaddy 国内版含
+ * 旧 codebuddy.cn 备份与官方 workbuddy.cn 登录态），跨区域依然拒绝。 */
+function profileAuthHosts(profile = PROFILE) {
+  const hosts = [];
+  for (const value of [profile && profile.apiHost, profile && profile.authApiHost]) {
+    const host = String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+    if (host && !hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
 /** 登录文件的签发域是否属于当前产品所在区域（避免把国际版/国内版登录文件当成同一条链）。 */
 function sessionDomainMatchesProfile(session) {
   try {
-    const expected = String(PROFILE.apiHost || '').replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+    const expectedHosts = profileAuthHosts();
     const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : {};
     const raw = String(auth.domain || session.domain || '').toLowerCase();
     const host = raw ? raw.replace(/^https?:\/\//i, '').split('/')[0] : '';
-    return !expected || !host || host === expected;
+    return !expectedHosts.length || !host || expectedHosts.includes(host);
   } catch (_) { return true; }
 }
 /** 顶层扁平凭据副本（官方 CLI / 宿主 hosted-CLI 转换格式）使用的字段名。 */
@@ -10079,7 +10090,7 @@ async function performAccountTokenRefresh(uid, options) {
       try { adoptedNewer = adoptNewerPeerSessionIntoBackup(uid); } catch (_) { adoptedNewer = false; }
       if (adoptedNewer) return { root, skipped: true, live: true, adopted: true, reason: 'peer-newer' };
     }
-    const result = await refreshAuthToken(auth, { apiHost: PROFILE.apiHost, fetchImpl: globalThis.fetch, now, userAgent: 'WorkDaddy/' + DAEMON_VERSION });
+    const result = await refreshAuthToken(auth, { apiHost: PROFILE.tokenRefreshApiHost || PROFILE.apiHost, fetchImpl: globalThis.fetch, now, userAgent: 'WorkDaddy/' + DAEMON_VERSION });
     if (!result.ok) {
       log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
       if (isAuthRejectedError(result.error)) {

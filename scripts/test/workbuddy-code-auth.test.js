@@ -45,6 +45,23 @@ test('官方更名只改宿主显示名，产品包名与安装目录保持不�
   assert.deepEqual(PROFILES['codebuddy-intl'].targetHints.includes('workbuddy code'), true);
 });
 
+test('WorkDaddy 国内版无感登录与换发走官方 workbuddy.cn 登录域', () => {
+  const cn = PROFILES['workbuddy-cn'];
+  assert.equal(cn.authApiHost, 'https://www.workbuddy.cn', '无感登录认证接口必须发往 workbuddy.cn');
+  assert.equal(cn.tokenRefreshApiHost, 'https://www.workbuddy.cn', 'token 换发必须发往 workbuddy.cn');
+  assert.equal(cn.apiHost, 'https://www.codebuddy.cn', '计费与成长接口仍走原 host');
+  assert.equal(PROFILES['workbuddy-ai'].tokenRefreshApiHost, undefined, '国际版仍走 workbuddy.ai');
+  assert.ok(
+    daemonSource.indexOf("const WB_API_ENDPOINT = PROFILE.authApiHost || PROFILE.apiHost") > 0,
+    '无感登录端点必须优先使用 authApiHost',
+  );
+  assert.match(
+    daemonSource,
+    /refreshAuthToken\(auth, \{\s*apiHost: PROFILE\.tokenRefreshApiHost \|\| PROFILE\.apiHost/,
+    'token 换发必须优先使用 tokenRefreshApiHost',
+  );
+});
+
 test('新版刷新请求带来源与域标识，域缺省时由 apiHost 推导', async () => {
   const calls = [];
   const fetchImpl = async (url, options) => {

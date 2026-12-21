@@ -35,6 +35,8 @@ function profileTable(root) {
     'workbuddy-cn': {
       id: 'workbuddy-cn', region: 'cn', appName: 'WorkDaddy', kind: 'workbuddy',
       apiHost: 'https://www.codebuddy.cn',
+      authApiHost: 'https://www.workbuddy.cn',
+      tokenRefreshApiHost: 'https://www.workbuddy.cn',
       authFile: path.join(root, 'workbuddy-cn', 'native-current.info'),
       binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     },
@@ -175,6 +177,18 @@ test('同步不允许倒退：本产品刚换发过的凭据优先', (t) => {
   assert.equal(sandbox.adoptLiveAccountSession(UID, holder), false, '更旧的登录态不能覆盖刚换发的备份');
   const mine = JSON.parse(fs.readFileSync(path.join(root, 'workbuddy-cn', 'accounts', UID + '.info'), 'utf8'));
   assert.equal(mine.auth.refreshToken, 'refresh-fresh');
+});
+
+test('WorkDaddy 国内版登录签发域同时接受官方 workbuddy.cn 与旧 codebuddy.cn，跨区仍拒绝', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-live-domain-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { sandbox } = createSandbox(root, { profileId: 'workbuddy-cn' });
+  assert.equal(sandbox.sessionDomainMatchesProfile({ auth: { domain: 'www.workbuddy.cn' } }), true,
+    '官方宿主 workbuddy.cn 登录态必须算本产品');
+  assert.equal(sandbox.sessionDomainMatchesProfile({ auth: { domain: 'www.codebuddy.cn' } }), true,
+    '旧 codebuddy.cn 备份仍要兼容');
+  assert.equal(sandbox.sessionDomainMatchesProfile({ auth: { domain: 'www.workbuddy.ai' } }), false,
+    '国际版登录态不能算国内产品');
 });
 
 test('跨区登录态不算持有者；accessToken 过期但 refreshToken 未过期仍算持有者', (t) => {

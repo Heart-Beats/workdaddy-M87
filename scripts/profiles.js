@@ -80,8 +80,12 @@ const PROFILES = {
     authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy'), path.join(extensionAuth, 'workbuddy-desktop.info')),
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
-    // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
+    // billing/积分/签到 API host（国际版为 www.workbuddy.ai）
     apiHost: 'https://www.codebuddy.cn',
+    // 无感登录与 token 换发必须走官方 WorkBuddy 登录域：宿主只刷新 workbuddy.cn
+    // 签发的 auth.domain，拿 codebuddy.cn 的凭据写入宿主后几分钟就会判失效退出。
+    authApiHost: 'https://www.workbuddy.cn',
+    tokenRefreshApiHost: 'https://www.workbuddy.cn',
     targetHints: ['workbuddy'],
   },
   'workbuddy-ai': {

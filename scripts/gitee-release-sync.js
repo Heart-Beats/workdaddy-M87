@@ -33,6 +33,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
+const tls = require('node:tls');
 const crypto = require('node:crypto');
 
 const DEFAULT_API = 'https://gitee.com/api/v5';
@@ -110,6 +111,23 @@ function giteeDownloadRoot(fullName, tag) {
 
 function expectedAssetUrl(fullName, tag, name) {
   return giteeDownloadRoot(fullName, tag) + '/' + name;
+}
+
+// 本机装有系统级根证书时（公司代理、杀软 HTTPS 扫描、加速器），Node 默认只信任
+// 内置 Mozilla 证书，访问 GitHub/Gitee 会报 UNABLE_TO_VERIFY_LEAF_SIGNATURE。
+// Node 24+ 提供 tls.getCACertificates / setDefaultCACertificates，把系统证书并入
+// 默认信任列表，内置 fetch 与 https 流式上传都会同时信任系统根证书。
+function enableSystemCertificates(tlsImpl = tls) {
+  if (typeof tlsImpl.getCACertificates !== 'function' || typeof tlsImpl.setDefaultCACertificates !== 'function') {
+    return false;
+  }
+  try {
+    const merged = tlsImpl.getCACertificates('default').concat(tlsImpl.getCACertificates('system') || []);
+    tlsImpl.setDefaultCACertificates(Array.from(new Set(merged)));
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 function redact(text, token) {
@@ -813,6 +831,7 @@ function listAssetFiles(assetDir, version, platforms) {
 }
 
 async function main(argv = process.argv.slice(2)) {
+  enableSystemCertificates();
   const options = parseArgs(argv);
   if (options.help) {
     console.log('用法: node scripts/gitee-release-sync.js --tag v1.0.0 --version 1.0.0 --asset-dir <目录> [--platforms windows,macos] [--keep 1] [--dry-run]');
@@ -876,6 +895,7 @@ module.exports = {
   parseRepo,
   giteeDownloadRoot,
   expectedAssetUrl,
+  enableSystemCertificates,
   redact,
   describeError,
   selectAssets,

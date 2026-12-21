@@ -23,6 +23,7 @@ const {
   expectedAssetUrl,
   redact,
   describeError,
+  enableSystemCertificates,
   uploadAttachment,
   checkSyncNeeded,
   expectedAssetsFromJson,
@@ -616,6 +617,27 @@ test('真实上传走流式 multipart，不受内置 fetch 5 分钟超时限制'
   assert.match(text, /name="access_token"\r\n\r\ntest-token/);
   assert.match(text, /name="file"; filename="workdaddy-Portable-5\.2\.0\.10\.zip"/);
   assert.ok(received.body.includes(payload), '文件内容必须完整流式写入');
+});
+
+test('本机系统根证书并入默认信任列表，旧版 Node 或接口异常时静默跳过', () => {
+  let applied = null;
+  const fakeTls = {
+    getCACertificates: (type) => (type === 'system' ? ['SYSTEM-CA', 'DUP'] : ['DEFAULT-CA', 'DUP']),
+    setDefaultCACertificates: (certs) => { applied = certs; },
+  };
+  assert.equal(enableSystemCertificates(fakeTls), true);
+  assert.deepEqual(applied, ['DEFAULT-CA', 'DUP', 'SYSTEM-CA']);
+
+  assert.equal(enableSystemCertificates({}), false, '缺少系统证书 API 的 Node 不能报错');
+  assert.equal(enableSystemCertificates({
+    getCACertificates: () => [],
+    setDefaultCACertificates: () => { throw new Error('unsupported'); },
+  }), false, '设置失败时保持内置证书列表不变');
+
+  const local = readSource('scripts/gitee-publish-local.js');
+  const sync = readSource('scripts/gitee-release-sync.js');
+  assert.match(local, /enableSystemCertificates\(\)/, '本地发布入口必须启用系统根证书');
+  assert.match(sync, /enableSystemCertificates\(\)/, '同步脚本独立运行时必须启用系统根证书');
 });
 
 test('describeError 展开 fetch failed 的底层原因', () => {
