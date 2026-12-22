@@ -190,3 +190,19 @@ test('枚举途中退出的进程行不再把整次枚举判成不完整，其�
   assert.equal(stillBroken.complete, false, '真正的不可读行必须继续失败关闭');
   assert.equal(stillBroken.errors.length, 1);
 });
+
+// 进程所有者查询曾用 Invoke-CimMethod GetOwner：每个进程一次 DCOM 方法调用，本机 13 个
+// WorkBuddy 进程实测要 13 到 19 秒，超过进程枚举 10 秒超时；客户端安装目录解析失败后
+// 注入安装根退回默认路径，页面 URL 不在该目录下，国际版注入被整轮拒绝。原生进程令牌
+// 查询把这一步降到毫秒级，语义仍是 Domain\User，进程退出（OpenProcess 错误 87）按已消失处理。
+test('进程所有者走原生令牌查询，枚举不会因逐进程 DCOM 调用超时', () => {
+  const helper = fs.readFileSync(path.join(__dirname, '..', 'windows-process-boundary.ps1'), 'utf8');
+  assert.match(helper, /WorkDaddyNativeProcessOwner/, '必须定义原生进程所有者查询类型');
+  assert.match(helper, /OpenProcessToken/, '必须通过进程令牌读取所有者');
+  assert.match(helper, /WORKDADDY_PROCESS_GONE/, '进程已退出必须给出可识别的消失标记');
+  assert.doesNotMatch(helper, /Invoke-CimMethod\s+-InputObject\s+\$Process\s+-MethodName\s+GetOwner/,
+    '禁止恢复逐进程 GetOwner DCOM 调用');
+  assert.match(helper, /WORKDADDY_PROCESS_GONE/, '消失标记必须接入消失判定');
+  assert.ok(/Test-CimProcessDisappearedError[\s\S]*WORKDADDY_PROCESS_GONE/.test(helper),
+    'Test-CimProcessDisappearedError 必须识别原生查询的进程消失标记');
+});

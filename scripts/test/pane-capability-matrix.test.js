@@ -220,11 +220,14 @@ const EXPECTATIONS = [
   // 关于页（Windows）
   { pane: 'about', platform: 'win32', selector: '#wbs-software-rendering', expected: ['workbuddy-ai'], cap: 'softwareRendering' },
   { pane: 'about', platform: 'win32', selector: '.wbs-rendering-card', expected: ['workbuddy-ai'], cap: 'softwareRendering' },
+  { pane: 'about', platform: 'win32', selector: '#wbs-background-throttling', expected: PRODUCTS },
+  { pane: 'about', platform: 'win32', selector: '.wbs-throttling-card', expected: PRODUCTS },
   { pane: 'about', platform: 'win32', selector: '#wbs-update-check-card', expected: PRODUCTS },
   { pane: 'about', platform: 'win32', selector: '.wbs-language-card', expected: PRODUCTS },
   { pane: 'about', platform: 'win32', selector: '#wbs-about-badge', expected: PRODUCTS },
   // 关于页（非 Windows）：设置卡连宿主门禁都过不了，四产品一致缺席
   { pane: 'about', platform: 'darwin', selector: '#wbs-software-rendering', expected: [] },
+  { pane: 'about', platform: 'darwin', selector: '#wbs-background-throttling', expected: [] },
   { pane: 'about', platform: 'win32', selector: '#wbs-storage-card', expected: [] },
   { pane: 'about', platform: 'darwin', selector: '#wbs-storage-card', expected: [] },
   { pane: 'about', platform: 'win32', selector: '#wbs-storage-cleanrows', expected: [] },

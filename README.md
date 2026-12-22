@@ -1,26 +1,30 @@
 # WorkDaddy-M87
 
-**WorkDaddy-M87** 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版，基于本机安装版 1.2.23 源码重建，原上游已停止维护。一套面板为 WorkBuddy、WorkBuddy AI、WorkBuddy Code CN、WorkBuddy Code 四种客户端提供多账号切换、账号池互通、会话同步、自动化任务、主题外观与会话指标。
+**WorkDaddy-M87** 是 WorkDaddy / CodeDaddy 桌面端增强工具的社区维护版，基于本机安装版 1.2.23 源码重建，原上游已停止维护。一个面板支持 WorkBuddy、WorkBuddy AI、WorkBuddy Code CN、WorkBuddy Code 四个客户端。
 
 **非官方开源项目**：与 WorkBuddy / WorkBuddy Code 官方无隶属关系。工具通过本机回环 CDP 注入面板，不修改官方安装包；账号、会话与配置全部保存在本机。
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.15`，`DAEMON_BUILD_ID = release-5.2.0.15-official-space-groups`
-- **产品**：WorkDaddy、WorkDaddy AI、CodeDaddy CN、CodeDaddy，对应 `workbuddy-cn`、`workbuddy-ai`、`codebuddy-cn`、`codebuddy-intl`
-- **适配客户端**：WorkBuddy Code CN，IDE 1.122.1 / genie 5.1.0；WorkBuddy Code
-- **平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
-- **源码**：`scripts/` 为唯一运行时，后台与面板逻辑使用 Node.js 和浏览器端 JavaScript
+- 当前版本：`5.2.0.16`，`DAEMON_BUILD_ID = release-5.2.0.16-official-space-groups`
+- **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
+- **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
+- **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
+- **运行源码**：`scripts/`
 
-## 功能简介
+## 主要功能
 
-- **多账号管理**：直接切换、账号总览、扫码登录、加密备份、积分不足自动切换、账号池互通
-- **会话同步**：关闭、同步会话、共享会话池三种方式，支持连接图、定时任务同步、删除即同步与跨账号复制
-- **自动化**：内置静默签到、连续登录奖励、派猫猫旅行、关闭首页弹窗四个模板，支持自建任务
-- **增强功能**：免打扰、会话续写与暂存、消息索引、快捷短语、自定义图标与悬浮机器人
-- **主题与界面**：主题接管、壁纸、六套主题样式、低负载模式、中英文切换
-- **指标与模型**：daddy 小窗液面计、本轮与会话指标、额度灯与重置倒计时、模型额度估算、模型配置导入
-- **运维能力**：电脑睡眠策略、存储占用清理、GitHub 与 Gitee 双源自动更新
+| 模块 | 能力 |
+| --- | --- |
+| **多账号管理** | 直接切换、账号总览、扫码登录、加密备份、账号健康与签到状态、积分不足自动切换；各产品账号池独立，同一官方账号需在每个产品分别登录一次 |
+| **会话同步** | 关闭、同步会话、共享会话池三种方式；支持连接图、定时同步、删除即同步、跨账号复制与会话搜索迁移 |
+| **自动化** | 内置静默签到、连续登录奖励、派猫猫旅行、关闭首页弹窗四个模板，WorkBuddy AI 国际版提供静默签到；支持自建任务、全局账号范围、元素拾取、中断恢复与公开任务导入 |
+| **增强功能** | 免打扰五开关、会话续写、灵感暂存、消息索引、快捷短语、自定义图标与悬浮机器人 |
+| **主题与界面** | WorkDaddy 支持主题接管、壁纸、六套主题样式与低负载模式，CodeDaddy 跟随宿主主题；Windows 客户端支持关闭后台节流，WorkBuddy AI 支持软件渲染开关；支持中英文切换 |
+| **会话指标与 daddy 小窗** | 展示本轮 Token、积分、速度与耗时，展开可看会话汇总与模型明细；液面计展示上下文占用，并支持滑条调节与模型选择 |
+| **模型管理** | 支持手动导入模型配置、从 CC Switch 读取导入与批量管理，导入模型可在模型选择处使用 |
+| **睡眠与存储** | 支持允许睡眠、持续禁止睡眠、会话结束后自动睡眠；存储占用统计临时文件、日志、备份与客户端数据，清理前先预览确认 |
+| **自动更新** | GitHub 与 Gitee 双源检查更新，按发布清单选择对应产品的安装包并校验 SHA-256；任意版本号递增（含补丁号）都会触发更新，启动时自动检查，也可在关于页手动检查 |
 
 ## 下载与安装
 
@@ -29,11 +33,17 @@
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10/11 | Setup 安装版、Portable 便携版 |
-| macOS 11+ | dmg |
-| Linux amd64 / arm64 | deb，仅 GitHub 发布 |
+| Windows 10/11 | Setup 安装版与 Portable 便携版，4 个产品，共 8 个文件 |
+| macOS 11+ | dmg，4 个产品，共 4 个文件 |
+| Linux amd64 / arm64 | deb，仅 GitHub 发布，4 个产品共 8 个文件 |
 
-发布页附带 `SHA256SUMS.txt`，下载后可先校验完整性。**Windows 与 macOS 安装包未签名**，首次运行可能被 SmartScreen 或系统拦截，确认文件来自发布页并核对摘要后继续即可。macOS 若提示应用已损坏，可执行 `xattr -dr com.apple.quarantine /Applications/WorkDaddy.app`。
+三平台安装包统一按「产品 + 区域后缀」命名：国内版加 `-CN`，国际版加 `-AI`。Windows 为 `WorkDaddy-CN-*`、`WorkDaddy-AI-*`、`CodeDaddy-CN-*`、`CodeDaddy-AI-*`（每个产品一份 Setup 与一份 Portable），Linux 为 `WorkDaddy-CN_*`、`WorkDaddy-AI_*`、`CodeDaddy-CN_*`、`CodeDaddy-AI_*` 的 `.deb`，macOS 为 `workdaddy-cn-*`、`workdaddy-ai-*`、`codedaddy-cn-*`、`codedaddy-ai-*` 的 `.dmg`；每个产品只有一套文件名，不发布别名副本。三平台共 20 个安装包，加上 `SHA256SUMS.txt` 与 `update-manifest.json`，Release 共 22 个资产。
+
+每个 Release 附带固定文件名 `update-manifest.json`，按产品、平台与打包方式列出对应的资产名、体积与 SHA-256。客户端更新时优先按清单取包，不再依赖写死的资产名正则：以后产品改名或调整资产命名规则，只需发布端更新清单，支持清单的客户端照常自动更新。历史 Release 没有清单、清单损坏或版本不一致时，回退到产品前缀白名单（大小写不敏感，兼容现行命名与历史命名）；Gitee 镜像的清单按实际镜像文件重新生成。
+
+客户端内部按产品前缀白名单（大小写不敏感）同时识别现行命名与历史命名；安装包沿用原产品身份（Windows 同一 AppId 与安装目录、Linux deb 声明 `Conflicts/Replaces/Provides` 旧包名、macOS 覆盖 `/Applications` 下同名应用），直接下载对应产品的包安装即可覆盖旧版并保留数据。`WorkDaddy AI` 与 `CodeDaddy CN` 的资产名未变，旧版客户端可继续自动更新；5.2.0.16 之前的老客户端只认旧名，遇到 `WorkDaddy-CN-*` 或 `CodeDaddy-AI-*` 时应用内检测更新会提示没有适用安装包，从发布页手动下载对应产品的包安装即可完成覆盖升级。
+
+下载后可先校验 `SHA256SUMS.txt`。**Windows 与 macOS 安装包未签名**，首次运行可能被 SmartScreen 或系统拦截，确认文件来自发布页并核对摘要后继续即可。macOS 若提示应用已损坏，可执行 `xattr -dr com.apple.quarantine /Applications/WorkDaddy.app`。
 
 数据目录按产品独立保存，位于系统应用数据根目录下：WorkDaddy 为 `WorkDaddy/`，WorkDaddy AI 为 `WorkDaddy/profiles/workbuddy-ai/`，CodeDaddy CN 为 `WorkDaddy/profiles/codebuddy-cn/`，CodeDaddy 为 `WorkDaddy/profiles/codebuddy-intl/`。守护进程支持通过环境变量 `WBSWITCH_DATA_DIR` 指定自定义数据目录。
 
@@ -46,7 +56,7 @@
 
 ## 官方 CodeBuddy CLI 插件
 
-官方独立命令行 `codebuddy` 支持插件扩展。本工具随包提供插件与桥接脚本，安装后可在 `codebuddy` 交互界面使用以下命令，并**自带每日自动签到**，无需打开 CodeDaddy 客户端。**仅支持国内版官方 CLI**。
+官方独立命令行 `codebuddy` 支持插件扩展。本工具随包提供插件与桥接脚本，安装后可在 `codebuddy` 交互界面使用以下命令，并自带每日自动签到，无需打开 CodeDaddy 客户端。**仅支持国内版官方 CLI**。
 
 | 命令 | 说明 |
 | --- | --- |
@@ -56,9 +66,9 @@
 | `/history` | 查看近 7、30、90 天积分消耗图表 |
 | `/wdd` | 查看插件命令用法 |
 
-命令输出中的积分使用四芒星标记 `✦ 积分`。
+命令输出中的积分使用四芒星标记 **✦ 积分**。
 
-无需克隆仓库，下载 Release 安装包或便携包即可**一键安装**。需要 Node.js 18+，并已安装且登录过 WorkDaddy 或 CodeDaddy CN。
+下载 Release 安装包或便携包即可**一键安装**，无需克隆仓库。需要 Node.js 18+，并已安装且登录过 WorkDaddy 或 CodeDaddy CN。
 
 **Windows PowerShell**：
 
@@ -72,48 +82,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubus
 curl -fsSL https://raw.githubusercontent.com/M87shaonv/workdaddy-M87/master/scripts/install-codebuddy-cli-plugin.sh | bash
 ```
 
-GitHub 访问不畅时，可把上述地址中的 `raw.githubusercontent.com` 换成 `gitee.com/M87monster/workdaddy-M87/raw/master` 镜像源。
+GitHub 访问不畅时，可将地址中的 `raw.githubusercontent.com` 换成 `gitee.com/M87monster/workdaddy-M87/raw/master`。
 
-在便携包或客户端安装目录内运行命令时，会自动使用包内桥接脚本；也可以设置环境变量 `WDD_BRIDGE` 指定 `scripts/codebuddy-cli-bridge.js` 路径。卸载时设置 `WDD_UNINSTALL=1` 后重新执行安装命令，或运行 `bash scripts/install-codebuddy-cli-plugin.sh --uninstall`。
+在便携包或客户端安装目录内运行命令时，会自动使用包内桥接脚本；也可设置环境变量 `WDD_BRIDGE` 指定 `scripts/codebuddy-cli-bridge.js` 路径。卸载时设置 `WDD_UNINSTALL=1` 后重新执行安装命令，或运行 `bash scripts/install-codebuddy-cli-plugin.sh --uninstall`。
 
 源码用户可双击根目录 `Install-CodeBuddy-Plugin.cmd`，或执行 `node scripts/codebuddy-cli-plugin-install.js`。插件随客户端更新**自动升级**，设置 `WDD_AUTO_UPDATE=0` 可关闭自动更新。
 
 ## WorkBuddy Code 升级说明
 
-官方已将 CodeBuddy CN 升级更名为 **WorkBuddy Code CN**，国际版更名为 **WorkBuddy Code**。升级只调整品牌与产品名，安装目录、可执行文件名与本工具的包名保持不变。本版本已适配新版客户端的登录文件、刷新请求头、版本识别与页面归属，账号切换、备份与识别均可正常使用。
+官方已将 CodeBuddy CN 更名为 **WorkBuddy Code CN**，国际版更名为 **WorkBuddy Code**，安装目录与本工具包名保持不变，可执行文件名仍为 `CodeBuddy CN.exe`、`CodeBuddy.exe`。WorkBuddy 新版客户端的实际进程名可能是 `WorkBuddy-app.exe` 或 `WorkBuddyAI-app.exe`，本工具会按产品识别进程并固定使用对应数据目录。
+
+本版本已适配新版客户端的登录文件、刷新请求头、版本识别与页面归属，账号切换、备份与识别均可正常使用。
 
 ## 界面预览
 
-深色外观下的 daddy 小窗与六套主题样式：
+daddy 小窗（深色 / 浅色）：
 
-![深色外观下的 daddy 小窗与六套主题样式](docs/screenshots/daddy-window-dark.png)
+![daddy 小窗深色](docs/screenshots/daddy-window-dark.png)
+![daddy 小窗浅色](docs/screenshots/daddy-window-light.png)
 
-浅色外观：
+会话指标（深色 / 浅色）：
 
-![浅色外观下的 daddy 小窗与六套主题样式](docs/screenshots/daddy-window-light.png)
-
-深色外观下的会话指标：
-
-![深色外观下的会话指标与六套主题样式](docs/screenshots/metrics-dark.png)
-
-浅色外观：
-
-![浅色外观下的会话指标与六套主题样式](docs/screenshots/metrics-light.png)
-
-## 功能说明
-
-| 模块 | 简要说明 |
-| --- | --- |
-| **多账号管理** | 已保存账号直接切换；账号页展示积分、签到状态与健康状态；支持扫码登录、加密备份、积分不足自动切换与同区域账号池互通 |
-| **会话同步** | 关闭、同步会话、共享会话池三种方式；支持连接图、同步定时任务、会话搜索迁移、删除即同步与跨账号复制 |
-| **自动化** | 内置静默签到、连续登录奖励、派猫猫旅行、关闭首页弹窗四个模板；任务中心支持自建任务、元素拾取与中断恢复 |
-| **增强功能** | 免打扰五开关；会话续写、灵感暂存、消息索引、快捷短语；自定义图标与悬浮机器人 |
-| **主题与界面** | WorkDaddy 支持主题接管、壁纸、六套主题样式与低负载模式；CodeDaddy 跟随宿主主题；支持中英文切换 |
-| **会话指标与 daddy 小窗** | 展示本轮 Token、积分、速度与耗时，展开可看会话汇总与模型明细；液面计展示上下文占用；滑条调节与模型选择 |
-| **模型额度估算** | 免费模型展示官方百分比与重置时间；命中限额的模型按近 24 小时用量反推估算，仅供参考 |
-| **模型管理** | 支持手动导入模型配置、从 CC Switch 读取导入与批量管理，导入模型可在模型选择处使用 |
-| **电脑睡眠与存储** | 支持允许睡眠、持续禁止睡眠、会话结束后自动睡眠；存储占用统计临时文件、日志、备份与客户端数据，清理前先预览确认 |
-| **自动更新** | GitHub 与 Gitee 双源检查更新，安装包校验 SHA-256，启动时自动检查并可在关于页手动检查 |
+![会话指标深色](docs/screenshots/metrics-dark.png)
+![会话指标浅色](docs/screenshots/metrics-light.png)
 
 ## 安全与隐私
 
@@ -125,11 +116,11 @@ GitHub 访问不畅时，可把上述地址中的 `raw.githubusercontent.com` �
 ## 常见问题
 
 - **Windows 提示已保护你的电脑或安全软件报毒**：安装包未签名，确认来自发布页并核对 `SHA256SUMS.txt` 后继续运行，或自行构建
-- **macOS 提示应用已损坏**：按上方安装说明执行 `xattr` 命令
-- **出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，在账号页切换到其它有效账号，或点击登录新账号重新授权；同一账号避免在两个同区产品同时登录
-- **账号显示身份过期**：在账号页点击登录新账号，用该账号重新授权一次
-- **换电脑怎么迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或导出并导入加密账号备份
-- **四个产品可以同时安装吗**：可以，数据目录相互独立；国内版与国际版登录互不通用，账号池互通仅在同类区域之间可用
+- **macOS 提示应用已损坏**：按安装说明执行 `xattr` 命令
+- **账号显示身份过期或出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，在账号页切换到其它有效账号，或点击登录新账号重新授权；同一账号请在每个产品分别登录一次，不要跨产品复制登录文件
+- **换电脑如何迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或导出并导入加密账号备份
+- **四个产品可以同时安装吗**：可以，数据目录相互独立；国内版与国际版登录互不通用，各产品账号池独立，同一官方账号需在每个产品分别登录一次
+- **WorkBuddy AI 国际版能自动领每日积分吗**：可以。国际版已上线每日签到领积分
 - **会与其它注入插件冲突吗**：agy-capsule 面向 Antigravity，可以同时安装；不建议与 wb-capsule 同装，它会接管 `.cr-model-selector` 导致自动选模型失效
 - **为什么界面看不到账户积分**：界面不显示账户积分；模型剩余额度未耗尽时展示官方百分比与重置时间，命中限额后按用量反推估算，仅供参考
 - **命令行如何使用账号积分**：全局安装的 `codebuddy` 可直接运行；复用 CodeDaddy 登录态时，设置 `CODEBUDDY_AUTH_FILE_PATH=%APPDATA%\WorkDaddy\profiles\codebuddy-cn\native-current.info` 后再启动 `codebuddy`；需要长期并行使用时请在 CLI 内执行 `/login` 独立登录
@@ -172,7 +163,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.15
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.16
 ```
 
 **单产品与其它平台构建**：

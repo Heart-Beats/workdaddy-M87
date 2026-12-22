@@ -23,6 +23,8 @@ const {
   isUpdateAttemptActive,
   parseUpdateAttemptReceipts,
   selectReleaseAsset,
+  releaseAssetPrefixesFor,
+  linuxDebPrefixesFor,
 } = require('../update-service.js');
 
 const root = path.join(__dirname, '..');
@@ -151,39 +153,168 @@ test('offline update cache accepts both old and new SHA-256 field names', () => 
   assert.match(updateService, /hostname\.endsWith\('\.gitee\.com'\)/);
 });
 
-test('Windows release assets accept both current and legacy product names', () => {
-  const legacyRelease = {
+test('三平台发布资产统一用区域后缀，新客户端按内部前缀表兼容新旧命名且不串包', () => {
+  const base = 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.16/';
+  const asset = (name) => ({ name, browser_download_url: base + name });
+  // 现行发布只产出一套文件名：国内版 -CN（WorkDaddy-CN / CodeDaddy-CN），国际版 -AI
+  // （WorkDaddy-AI / CodeDaddy-AI）。
+  const release = {
+    tag_name: 'v5.2.0.16',
+    assets: [
+      asset('WorkDaddy-CN-Setup-5.2.0.16.exe'), asset('WorkDaddy-CN-Portable-5.2.0.16.zip'),
+      asset('WorkDaddy-AI-Setup-5.2.0.16.exe'), asset('WorkDaddy-AI-Portable-5.2.0.16.zip'),
+      asset('CodeDaddy-CN-Setup-5.2.0.16.exe'), asset('CodeDaddy-CN-Portable-5.2.0.16.zip'),
+      asset('CodeDaddy-AI-Setup-5.2.0.16.exe'), asset('CodeDaddy-AI-Portable-5.2.0.16.zip'),
+    ],
+  };
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-cn' }).name, 'WorkDaddy-CN-Setup-5.2.0.16.exe');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-cn', portable: true }).name, 'WorkDaddy-CN-Portable-5.2.0.16.zip');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-ai' }).name, 'WorkDaddy-AI-Setup-5.2.0.16.exe');
+  assert.equal(selectReleaseAsset(release, { profileId: 'workbuddy-ai', portable: true }).name, 'WorkDaddy-AI-Portable-5.2.0.16.zip');
+  assert.equal(selectReleaseAsset(release, { profileId: 'codebuddy-cn' }).name, 'CodeDaddy-CN-Setup-5.2.0.16.exe');
+  assert.equal(selectReleaseAsset(release, { profileId: 'codebuddy-cn', portable: true }).name, 'CodeDaddy-CN-Portable-5.2.0.16.zip');
+  assert.equal(selectReleaseAsset(release, { profileId: 'codebuddy-intl' }).name, 'CodeDaddy-AI-Setup-5.2.0.16.exe');
+  assert.equal(selectReleaseAsset(release, { profileId: 'codebuddy-intl', portable: true }).name, 'CodeDaddy-AI-Portable-5.2.0.16.zip');
+
+  // 前缀必须整段匹配：WorkDaddy-CN 不能抢 WorkDaddy-AI 的包，CodeDaddy-AI 不能抢 CodeDaddy-CN 的包。
+  const partial = {
+    tag_name: 'v5.2.0.16',
+    assets: [asset('WorkDaddy-AI-Setup-5.2.0.16.exe'), asset('CodeDaddy-CN-Setup-5.2.0.16.exe')],
+  };
+  assert.equal(selectReleaseAsset(partial, { profileId: 'workbuddy-cn' }), null, 'WorkDaddy-CN 不能误选 WorkDaddy-AI');
+  assert.equal(selectReleaseAsset(partial, { profileId: 'codebuddy-intl' }), null, 'CodeDaddy-AI 不能误选 CodeDaddy-CN');
+  assert.equal(selectReleaseAsset(partial, { profileId: 'workbuddy-ai' }).name, 'WorkDaddy-AI-Setup-5.2.0.16.exe');
+  assert.equal(selectReleaseAsset(partial, { profileId: 'codebuddy-cn' }).name, 'CodeDaddy-CN-Setup-5.2.0.16.exe');
+
+  // 5.2.0.7–5.2.0.15 的历史 Release 用小写包名与旧别名，仍必须能选到。
+  const historical = {
+    tag_name: 'v5.2.0.15',
+    assets: [
+      asset('workdaddy-Setup-5.2.0.15.exe'), asset('workdaddyai-Portable-5.2.0.15.zip'),
+      asset('codedaddycn-Setup-5.2.0.15.exe'), asset('codedaddy-Portable-5.2.0.15.zip'),
+      asset('WorkDaddy-AI-Setup-5.2.0.15.exe'),
+    ],
+  };
+  assert.equal(selectReleaseAsset(historical, { profileId: 'workbuddy-cn' }).name, 'workdaddy-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset(historical, { profileId: 'workbuddy-ai', portable: true }).name, 'workdaddyai-Portable-5.2.0.15.zip');
+  assert.equal(selectReleaseAsset(historical, { profileId: 'codebuddy-cn' }).name, 'codedaddycn-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset(historical, { profileId: 'codebuddy-intl', portable: true }).name, 'codedaddy-Portable-5.2.0.15.zip');
+  assert.equal(selectReleaseAsset(historical, { profileId: 'workbuddy-ai' }).name, 'WorkDaddy-AI-Setup-5.2.0.15.exe');
+  // 大小写不同的同一产品前缀都能识别（历史 Release 里可能混用大小写）。
+  const mixedCase = {
+    tag_name: 'v5.2.0.15',
+    assets: [asset('codedaddycn-Setup-5.2.0.15.exe')],
+  };
+  assert.equal(selectReleaseAsset(mixedCase, { profileId: 'codebuddy-cn' }).name, 'codedaddycn-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset({ tag_name: 'v5.2.0.15', assets: [asset('CodeDaddy-CN-Setup-5.2.0.15.exe')] }, { profileId: 'codebuddy-cn' }).name, 'CodeDaddy-CN-Setup-5.2.0.15.exe');
+
+  // 5.2.0.7 之前的历史 Release 用旧式产品名（不带后缀），同样必须能选到。
+  const legacy = {
     tag_name: 'v5.2.0.5',
     assets: [
-      { name: 'WorkDaddy-AI-Setup-5.2.0.5.exe', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/WorkDaddy-AI-Setup-5.2.0.5.exe' },
-      { name: 'WorkDaddy-AI-Portable-5.2.0.5.zip', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/WorkDaddy-AI-Portable-5.2.0.5.zip' },
-      { name: 'CodeDaddy-CN-Setup-5.2.0.5.exe', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/CodeDaddy-CN-Setup-5.2.0.5.exe' },
-      { name: 'CodeDaddy-CN-Portable-5.2.0.5.zip', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/CodeDaddy-CN-Portable-5.2.0.5.zip' },
+      asset('WorkDaddy-Setup-5.2.0.5.exe'), asset('WorkDaddy-AI-Portable-5.2.0.5.zip'),
+      asset('CodeDaddy-CN-Setup-5.2.0.5.exe'), asset('CodeDaddy-Portable-5.2.0.5.zip'),
     ],
   };
-  assert.equal(selectReleaseAsset(legacyRelease, { profileId: 'workbuddy-ai' }).name, 'WorkDaddy-AI-Setup-5.2.0.5.exe');
-  assert.equal(selectReleaseAsset(legacyRelease, { profileId: 'workbuddy-ai', portable: true }).name, 'WorkDaddy-AI-Portable-5.2.0.5.zip');
-  assert.equal(selectReleaseAsset(legacyRelease, { profileId: 'codebuddy-cn' }).name, 'CodeDaddy-CN-Setup-5.2.0.5.exe');
-  assert.equal(selectReleaseAsset(legacyRelease, { profileId: 'codebuddy-cn', portable: true }).name, 'CodeDaddy-CN-Portable-5.2.0.5.zip');
+  assert.equal(selectReleaseAsset(legacy, { profileId: 'workbuddy-cn' }).name, 'WorkDaddy-Setup-5.2.0.5.exe');
+  assert.equal(selectReleaseAsset(legacy, { profileId: 'workbuddy-ai', portable: true }).name, 'WorkDaddy-AI-Portable-5.2.0.5.zip');
+  assert.equal(selectReleaseAsset(legacy, { profileId: 'codebuddy-cn' }).name, 'CodeDaddy-CN-Setup-5.2.0.5.exe');
+  assert.equal(selectReleaseAsset(legacy, { profileId: 'codebuddy-intl', portable: true }).name, 'CodeDaddy-Portable-5.2.0.5.zip');
 
-  const currentRelease = {
-    tag_name: 'v5.2.0.8',
-    assets: [
-      { name: 'workdaddyai-Setup-5.2.0.8.exe', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.8/workdaddyai-Setup-5.2.0.8.exe' },
-      { name: 'codedaddycn-Portable-5.2.0.8.zip', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.8/codedaddycn-Portable-5.2.0.8.zip' },
-    ],
-  };
-  assert.equal(selectReleaseAsset(currentRelease, { profileId: 'workbuddy-ai' }).name, 'workdaddyai-Setup-5.2.0.8.exe');
-  assert.equal(selectReleaseAsset(currentRelease, { profileId: 'codebuddy-cn', portable: true }).name, 'codedaddycn-Portable-5.2.0.8.zip');
-
+  // macOS dmg 用小写 packageName：现行带后缀，历史 Release 不带后缀。
   const dmgRelease = {
-    tag_name: 'v5.2.0.5',
+    tag_name: 'v5.2.0.16',
     assets: [
-      { name: 'workdaddyai-5.2.0.5.dmg', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/workdaddyai-5.2.0.5.dmg' },
-      { name: 'WorkDaddy-AI-5.2.0.5.dmg', browser_download_url: 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.5/WorkDaddy-AI-5.2.0.5.dmg' },
+      asset('workdaddy-cn-5.2.0.16.dmg'), asset('workdaddy-ai-5.2.0.16.dmg'),
+      asset('codedaddy-cn-5.2.0.16.dmg'), asset('codedaddy-ai-5.2.0.16.dmg'),
     ],
   };
-  assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'workbuddy-ai', dmg: true }).name, 'workdaddyai-5.2.0.5.dmg');
+  assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'workbuddy-cn', dmg: true }).name, 'workdaddy-cn-5.2.0.16.dmg');
+  assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'workbuddy-ai', dmg: true }).name, 'workdaddy-ai-5.2.0.16.dmg');
+  assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'codebuddy-cn', dmg: true }).name, 'codedaddy-cn-5.2.0.16.dmg');
+  assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'codebuddy-intl', dmg: true }).name, 'codedaddy-ai-5.2.0.16.dmg');
+  const oldDmg = {
+    tag_name: 'v5.2.0.15',
+    assets: [asset('workdaddy-5.2.0.15.dmg'), asset('workdaddyai-5.2.0.15.dmg'), asset('codedaddy-5.2.0.15.dmg')],
+  };
+  assert.equal(selectReleaseAsset(oldDmg, { profileId: 'workbuddy-cn', dmg: true }).name, 'workdaddy-5.2.0.15.dmg');
+  assert.equal(selectReleaseAsset(oldDmg, { profileId: 'workbuddy-ai', dmg: true }).name, 'workdaddyai-5.2.0.15.dmg');
+  assert.equal(selectReleaseAsset(oldDmg, { profileId: 'codebuddy-intl', dmg: true }).name, 'codedaddy-5.2.0.15.dmg');
+
+  // Linux deb：现行带后缀，历史 Release 不带后缀，按产品与架构精确匹配。
+  const debRelease = {
+    tag_name: 'v5.2.0.16',
+    assets: [
+      asset('WorkDaddy-CN_5.2.0.16_amd64.deb'), asset('WorkDaddy-AI_5.2.0.16_amd64.deb'),
+      asset('CodeDaddy-CN_5.2.0.16_arm64.deb'), asset('CodeDaddy-AI_5.2.0.16_arm64.deb'),
+    ],
+  };
+  assert.equal(selectReleaseAsset(debRelease, { profileId: 'workbuddy-cn', deb: true, arch: 'x64' }).name, 'WorkDaddy-CN_5.2.0.16_amd64.deb');
+  assert.equal(selectReleaseAsset(debRelease, { profileId: 'workbuddy-ai', deb: true, arch: 'x64' }).name, 'WorkDaddy-AI_5.2.0.16_amd64.deb');
+  assert.equal(selectReleaseAsset(debRelease, { profileId: 'codebuddy-cn', deb: true, arch: 'arm64' }).name, 'CodeDaddy-CN_5.2.0.16_arm64.deb');
+  assert.equal(selectReleaseAsset(debRelease, { profileId: 'codebuddy-intl', deb: true, arch: 'arm64' }).name, 'CodeDaddy-AI_5.2.0.16_arm64.deb');
+  assert.equal(selectReleaseAsset(debRelease, { profileId: 'workbuddy-cn', deb: true, arch: 'arm64' }), null, '缺少对应架构的 deb 不能乱选');
+
+  // 每个产品的前缀表必须同时覆盖现行统一后缀名与历史旧名（大小写不敏感去重）。
+  assert.deepEqual(releaseAssetPrefixesFor('workbuddy-cn'), ['WorkDaddy-CN', 'WorkDaddy']);
+  assert.deepEqual(releaseAssetPrefixesFor('workbuddy-ai'), ['WorkDaddy-AI', 'workdaddyai']);
+  assert.deepEqual(releaseAssetPrefixesFor('codebuddy-cn'), ['CodeDaddy-CN', 'codedaddycn']);
+  assert.deepEqual(releaseAssetPrefixesFor('codebuddy-intl'), ['CodeDaddy-AI', 'CodeDaddy']);
+  assert.deepEqual(releaseAssetPrefixesFor('unknown'), []);
+  // Linux deb 前缀同样覆盖现行与历史命名。
+  assert.deepEqual(linuxDebPrefixesFor('workbuddy-cn'), ['WorkDaddy-CN', 'WorkDaddy']);
+  assert.deepEqual(linuxDebPrefixesFor('workbuddy-ai'), ['WorkDaddy-AI', 'WorkDaddyAI']);
+  assert.deepEqual(linuxDebPrefixesFor('codebuddy-cn'), ['CodeDaddy-CN', 'CodeDaddyCN']);
+  assert.deepEqual(linuxDebPrefixesFor('codebuddy-intl'), ['CodeDaddy-AI', 'CodeDaddy']);
+  assert.deepEqual(linuxDebPrefixesFor('unknown'), []);
+});
+
+test('5.2.0.7–5.2.0.15 旧版本命名的三平台资产都能被新客户端识别且不串包', () => {
+  const base = 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.15/';
+  const asset = (name) => ({ name, browser_download_url: base + name });
+  // 7–15 的实际发布命名：Windows 用小写 packageName（另带 WorkDaddy-AI / CodeDaddy-CN 旧别名），
+  // Linux deb 用旧产品名，macOS dmg 用小写 packageName。
+  const release = {
+    tag_name: 'v5.2.0.15',
+    assets: [
+      asset('workdaddy-Setup-5.2.0.15.exe'), asset('workdaddy-Portable-5.2.0.15.zip'),
+      asset('workdaddyai-Setup-5.2.0.15.exe'), asset('workdaddyai-Portable-5.2.0.15.zip'),
+      asset('codedaddycn-Setup-5.2.0.15.exe'), asset('codedaddycn-Portable-5.2.0.15.zip'),
+      asset('codedaddy-Setup-5.2.0.15.exe'), asset('codedaddy-Portable-5.2.0.15.zip'),
+      asset('WorkDaddy-AI-Setup-5.2.0.15.exe'), asset('CodeDaddy-CN-Portable-5.2.0.15.zip'),
+      asset('WorkDaddy_5.2.0.15_amd64.deb'), asset('WorkDaddy_5.2.0.15_arm64.deb'),
+      asset('WorkDaddy-AI_5.2.0.15_amd64.deb'), asset('WorkDaddy-AI_5.2.0.15_arm64.deb'),
+      asset('CodeDaddy-CN_5.2.0.15_amd64.deb'), asset('CodeDaddy-CN_5.2.0.15_arm64.deb'),
+      asset('CodeDaddy_5.2.0.15_amd64.deb'), asset('CodeDaddy_5.2.0.15_arm64.deb'),
+      asset('workdaddy-5.2.0.15.dmg'), asset('workdaddyai-5.2.0.15.dmg'),
+      asset('codedaddycn-5.2.0.15.dmg'), asset('codedaddy-5.2.0.15.dmg'),
+    ],
+  };
+  const cases = [
+    ['workbuddy-cn', {}, 'workdaddy-Setup-5.2.0.15.exe'],
+    ['workbuddy-cn', { portable: true }, 'workdaddy-Portable-5.2.0.15.zip'],
+    ['workbuddy-ai', {}, 'workdaddyai-Setup-5.2.0.15.exe'],
+    ['workbuddy-ai', { portable: true }, 'workdaddyai-Portable-5.2.0.15.zip'],
+    ['codebuddy-cn', {}, 'codedaddycn-Setup-5.2.0.15.exe'],
+    ['codebuddy-cn', { portable: true }, 'codedaddycn-Portable-5.2.0.15.zip'],
+    ['codebuddy-intl', {}, 'codedaddy-Setup-5.2.0.15.exe'],
+    ['codebuddy-intl', { portable: true }, 'codedaddy-Portable-5.2.0.15.zip'],
+    ['workbuddy-cn', { deb: true, arch: 'amd64' }, 'WorkDaddy_5.2.0.15_amd64.deb'],
+    ['workbuddy-ai', { deb: true, arch: 'arm64' }, 'WorkDaddy-AI_5.2.0.15_arm64.deb'],
+    ['codebuddy-cn', { deb: true, arch: 'amd64' }, 'CodeDaddy-CN_5.2.0.15_amd64.deb'],
+    ['codebuddy-intl', { deb: true, arch: 'arm64' }, 'CodeDaddy_5.2.0.15_arm64.deb'],
+    ['workbuddy-cn', { dmg: true }, 'workdaddy-5.2.0.15.dmg'],
+    ['workbuddy-ai', { dmg: true }, 'workdaddyai-5.2.0.15.dmg'],
+    ['codebuddy-cn', { dmg: true }, 'codedaddycn-5.2.0.15.dmg'],
+    ['codebuddy-intl', { dmg: true }, 'codedaddy-5.2.0.15.dmg'],
+  ];
+  for (const [profileId, opts, expected] of cases) {
+    const picked = selectReleaseAsset(release, { profileId, ...opts });
+    assert.equal(picked && picked.name, expected, `${profileId} ${JSON.stringify(opts)} 应选中 ${expected}`);
+  }
+  // 旧别名（5.2.0.7–15 额外上传的 WorkDaddy-AI / CodeDaddy-CN 副本）同样能选中。
+  assert.equal(selectReleaseAsset({ tag_name: 'v5.2.0.15', assets: [asset('WorkDaddy-AI-Setup-5.2.0.15.exe')] }, { profileId: 'workbuddy-ai' }).name, 'WorkDaddy-AI-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset({ tag_name: 'v5.2.0.15', assets: [asset('CodeDaddy-CN-Portable-5.2.0.15.zip')] }, { profileId: 'codebuddy-cn', portable: true }).name, 'CodeDaddy-CN-Portable-5.2.0.15.zip');
 });
 
 test('Linux release assets select the matching product and Debian architecture', () => {
@@ -760,6 +891,12 @@ test('daemon 重启后从磁盘恢复已下载并校验的更新包', () => {
   assert.match(daemon, /function restoreDownloadedUpdateState\(\)/, '必须有磁盘恢复入口');
   assert.match(daemon, /已从磁盘恢复已校验更新包/, '恢复成功必须写日志');
   assert.match(daemon, /try \{ restoreDownloadedUpdateState\(\); \} catch \(_\) \{\}/, '启动时必须尝试恢复');
+  // 远端资产名是旧式产品名（WorkDaddy-AI-Setup-…），恢复校验与安装前身份核对
+  // 都必须走 update-service 的前缀表，不能写死小写 packageName。
+  assert.match(daemon, /const matchesProfile = releaseAssetPrefixesFor\(PROFILE\.id\)/, '恢复缓存必须按前缀表识别产品');
+  assert.match(daemon, /const matchesProfileAsset = releaseAssetPrefixesFor\(PROFILE\.id\)/, '安装前资产名核对必须按前缀表识别产品');
+  assert.doesNotMatch(daemon, /updatePrefix \+ `Setup-/, '安装前核对不能写死小写 packageName 前缀');
+  assert.match(daemon, /const derived = \(packageNameFor\(PROFILE\.id\)\) \+ '-' \+ cachedLatest \+ ext;/, 'Windows 也要按下载落盘名找恢复候选');
   const applyBlock = daemon.slice(daemon.indexOf('async function applyUpdateWindowsInternal'));
   assert.match(
     applyBlock,
@@ -796,8 +933,9 @@ test('复审加固：失败退避、检查单飞、404 清缓存、watchdog 对�
   const watchdogIndex = daemon.indexOf('armInstallingWatchdog(attempt.id');
   assert.ok(spawnIndex >= 0 && watchdogIndex > spawnIndex, 'watchdog 必须在 spawn 回调内、对齐真实启动时刻');
   assert.match(daemon, /updateState\.scriptStillRunning = \{ attemptId, since: Date\.now\(\), graceMs: APPLY_SCRIPT_GRACE_MS \};/, '快速失败也要保留并发安装拦截');
-  assert.match(daemon, /assetName\.startsWith\(packageNameFor\(PROFILE\.id\) \+ '-'\)/, '恢复 Windows/macOS 安装包前必须校验产品前缀');
-  assert.match(daemon, /linuxDebPrefixesFor\(PROFILE\.id\)\.some\(\(prefix\) => assetName\.startsWith\(prefix \+ '_'\)\)/, '恢复 Linux deb 前必须按产品前缀校验');
+  assert.match(daemon, /const matchesProfile = releaseAssetPrefixesFor\(PROFILE\.id\)[\s\S]{0,120}\.some\(\(prefix\) => lowerAssetName\.startsWith\(prefix\.toLowerCase\(\) \+ '-'\)\)/, '恢复 Windows/macOS 安装包前必须按产品前缀白名单校验');
+  assert.match(daemon, /const matchesProfileAsset = releaseAssetPrefixesFor\(PROFILE\.id\)[\s\S]{0,120}\.some\(\(prefix\) => assetNameLower === \(prefix \+ '-' \+ expectedSuffix\)\.toLowerCase\(\)\)/, '安装包身份校验必须按产品前缀白名单核对旧式产品名与历史小写包名');
+  assert.match(daemon, /linuxDebPrefixesFor\(PROFILE\.id\)\.some\(\(prefix\) => lowerAssetName\.startsWith\(prefix\.toLowerCase\(\) \+ '_'\)\)/, '恢复 Linux deb 前必须按产品前缀校验');
   assert.match(daemon, /semverCompare\(cachedLatest, DAEMON_VERSION\) <= 0\) return false;/, '恢复安装包必须要求版本高于当前版本');
   const inject = readSource('inject.js');
   assert.match(inject, /applyRequestedAt > 30 \* 60 \* 1000/, '前端必须有 30 分钟安装兜底，不能永久转圈');

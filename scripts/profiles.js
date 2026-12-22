@@ -3,7 +3,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { readWorkBuddyTarget } = require('./workbuddy-target.js');
+const {
+  readWorkBuddyTarget,
+  officialBinaryNames,
+  officialProfileDefaults,
+  officialProfilePaths,
+  resolveWorkBuddyAuthFile,
+} = require('./workbuddy-target.js');
 
 // 注意：此处用 plat 而非 platform，避免与 getProfile 内部的 platform 字符串参数混淆
 const plat = require('./platform.js');
@@ -57,51 +63,59 @@ function sharedDataDir() {
   return path.join(appSupport, 'WorkDaddy');
 }
 
-// WorkBuddy 5.13 起把登录凭据从 CodeBuddyExtension 目录迁移到数据根的 auth/ 下
-// （迁移时留下 <文件名>.migrated 标记），之后官方只读写新位置。继续写旧文件会出现
-// 「面板显示切换成功、客户端账号没变」，而会话归属已迁到目标账号，用户看到会话全部消失。
-// 新位置有文件或迁移标记时优先新位置；未迁移的旧版客户端继续使用旧路径。
-function resolveWorkBuddyAuthFile(dataRoot, legacyFile) {
-  const candidate = path.join(dataRoot, 'auth', path.basename(legacyFile));
-  try {
-    if (fs.existsSync(candidate) || fs.existsSync(candidate + '.migrated')) return candidate;
-  } catch (_) { /* 目录不可读时按旧路径处理 */ }
-  return legacyFile;
-}
+// WorkBuddy 官方 profile 的进程名、数据根、认证文件与 API host 统一来自
+// workbuddy-target.js，安装器与运行时共用同一份定义，避免两处路径规则漂移。
+const officialPathOptions = {
+  platform: process.platform,
+  home,
+  localAppData: localSupport,
+  xdgDataHome: localSupport,
+};
+const workbuddyCnPaths = officialProfilePaths('workbuddy-cn', officialPathOptions);
+const workbuddyAiPaths = officialProfilePaths('workbuddy-ai', officialPathOptions);
+const workbuddyCnDefaults = officialProfileDefaults('workbuddy-cn');
+const workbuddyAiDefaults = officialProfileDefaults('workbuddy-ai');
 
 const PROFILES = {
   'workbuddy-cn': {
-    id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
-    appPath: appPath('WorkBuddy'),
+    id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy-cn', assetPrefix: 'WorkDaddy-CN', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
+    appPath: appPath('WorkBuddy', officialBinaryNames('workbuddy-cn')[0]),
     // Electron 真正的进程是可执行目录里的 WorkBuddy-app.exe（启动桩不响应 CDP）；
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
-    binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
-    dataRoot: path.join(home, '.workbuddy'),
-    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy'), path.join(extensionAuth, 'workbuddy-desktop.info')),
-    sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
-    modelsFile: path.join(home, '.workbuddy', 'models.json'),
-    // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
-    apiHost: 'https://www.codebuddy.cn',
-    targetHints: ['workbuddy'],
+    binaryNames: officialBinaryNames('workbuddy-cn'),
+    dataRoot: workbuddyCnPaths.dataRoot,
+    authFile: workbuddyCnPaths.authFile,
+    sessionDb: workbuddyCnPaths.sessionDb,
+    modelsFile: workbuddyCnPaths.modelsFile,
+    // billing/积分/签到 API host（国际版为 www.workbuddy.ai）
+    apiHost: workbuddyCnDefaults.apiHost,
+    // 无感登录与 token 换发必须走官方 WorkBuddy 登录域：宿主只刷新 workbuddy.cn
+    // 签发的 auth.domain，拿 codebuddy.cn 的凭据写入宿主后几分钟就会判失效退出。
+    authApiHost: 'https://www.workbuddy.cn',
+    tokenRefreshApiHost: 'https://www.workbuddy.cn',
+    // 宿主只刷新自身登录域签发的凭据；同区域旧 codebuddy.cn 凭据继续兼容。
+    hostAuthHosts: ['www.workbuddy.cn', 'www.codebuddy.cn', 'copilot.tencent.com'],
+    targetHints: workbuddyCnDefaults.targetHints,
   },
   'workbuddy-ai': {
-    id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddyai', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
+    id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddy-ai', assetPrefix: 'WorkDaddy-AI', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
-    appPath: appPath('WorkBuddy AI', 'WorkBuddyAI.exe', 'WorkBuddyAI'),
+    appPath: appPath('WorkBuddy AI', officialBinaryNames('workbuddy-ai')[0], 'WorkBuddyAI'),
     // 国际版安装器进程名可能是 WorkBuddyAI.exe，Electron 实体进程是 WorkBuddyAI-app.exe；
     // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
-    binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe'],
-    dataRoot: path.join(home, '.workbuddy-ai'),
-    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy-ai'), path.join(extensionAuth, 'workbuddy-desktop-ai.info')),
-    sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),
+    binaryNames: officialBinaryNames('workbuddy-ai'),
+    dataRoot: workbuddyAiPaths.dataRoot,
+    authFile: workbuddyAiPaths.authFile,
+    sessionDb: workbuddyAiPaths.sessionDb,
     // 模型配置文件：国际版用 ~/.workbuddy-ai/models.json，国内版用 ~/.workbuddy/models.json，
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
-    modelsFile: path.join(home, '.workbuddy-ai', 'models.json'),
-    apiHost: 'https://www.workbuddy.ai',
-    targetHints: ['workbuddy ai', 'workbuddy'],
+    modelsFile: workbuddyAiPaths.modelsFile,
+    apiHost: workbuddyAiDefaults.apiHost,
+    hostAuthHosts: ['www.workbuddy.ai', 'www.codebuddy.ai'],
+    targetHints: workbuddyAiDefaults.targetHints,
   },
   'codebuddy-cn': {
-    id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddycn', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddy-cn', assetPrefix: 'CodeDaddy-CN', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy CN', 'CodeBuddy CN.exe'),
     binaryNames: ['CodeBuddy CN.exe', 'CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -116,10 +130,11 @@ const PROFILES = {
     // User/globalStorage/state.vscdb 只保存 VS Code 状态，不是模型配置。
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.cn',
+    hostAuthHosts: ['www.workbuddy.cn', 'www.codebuddy.cn', 'copilot.tencent.com'],
     targetHints: ['codebuddy cn', 'workbuddy code cn'],
   },
   'codebuddy-intl': {
-    id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy-ai', assetPrefix: 'CodeDaddy-AI', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy'),
     binaryNames: ['CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -130,6 +145,7 @@ const PROFILES = {
     automationsDb: path.join(appSupport, 'CodeBuddy', 'automations', 'automations.db'),
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.ai',
+    hostAuthHosts: ['www.workbuddy.ai', 'www.codebuddy.ai'],
     targetHints: ['codebuddy', 'workbuddy code'],
   },
 };
@@ -194,8 +210,8 @@ const CAPABILITY_MATRIX = {
     },
     checkin: {
       defaultValue: true,
-      overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供签到活动 不能伪造签到入口或成功状态',
+      overrides: { 'codebuddy-intl': false },
+      reason: 'WorkBuddy AI 国际版已上线每日签到领积分 与国内版共用同一签到接口；WorkBuddy Code 国际版官方未提供签到活动 不能伪造签到入口或成功状态',
     },
     modelRateLimitSource: {
       defaultValue: 'renderer',
@@ -205,7 +221,7 @@ const CAPABILITY_MATRIX = {
     growthDaily: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供每日成长任务 国内版保留该能力',
+      reason: '两个国际版官方未提供完整的每日成长计划：WorkBuddy AI 只返回旧版入门任务清单 没有进度与奖励字段 也没有 Buddy 旅行 国内版保留该能力',
     },
     officialWebsite: {
       defaultValue: 'https://www.workbuddy.cn',
@@ -215,7 +231,7 @@ const CAPABILITY_MATRIX = {
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '内置自动化模板只在国产版安装 国际版没有对应官方签到与成长服务 安装后只会反复失败',
+      reason: '通用内置自动化模板只在国产版安装 国际版没有对应官方成长服务 安装后只会反复失败 每日签到模板由 checkin 能力单独分发 不受本项影响',
     },
     poolDbName: {
       defaultValue: 'workbuddy.db',
@@ -286,6 +302,7 @@ const BUILD_PRODUCTS = Object.fromEntries(Object.entries(PROFILES).map(([id, pro
   productName: profile.appName,
   fileBase: profile.fileBase,
   packageName: profile.packageName,
+  assetPrefix: profile.assetPrefix,
   windowsInstallDir: profile.appName,
   macBundleId: profile.macBundleId,
   dmgLayout: DMG_LAYOUTS[id],
@@ -294,6 +311,8 @@ const BUILD_PRODUCTS = Object.fromEntries(Object.entries(PROFILES).map(([id, pro
 // 包名唯一来源：update-service、daemon 的下载/回退前缀、构建脚本都从这里取。
 // 以前 daemon 有三处 `PROFILE.id === 'workbuddy-ai' ? ... : 'workdaddy'` 的局部回退，
 // 一旦 profile 缺 packageName，CodeDaddy 会去匹配 workdaddy-* 资产。
+// 命名统一为「产品 + 区域后缀」：国内版 -CN（workdaddy-cn / codedaddy-cn），
+// 国际版 -AI（workdaddy-ai / codedaddy-ai）；macOS dmg 与 Windows 包内文件名沿用该值。
 const PACKAGE_NAMES = Object.freeze(Object.fromEntries(
   Object.entries(PROFILES).map(([id, profile]) => [id, profile.packageName])
 ));
@@ -301,6 +320,20 @@ const PACKAGE_NAMES = Object.freeze(Object.fromEntries(
 function packageNameFor(profileId) {
   const id = String(profileId || '').trim();
   return PACKAGE_NAMES[id] || '';
+}
+
+// 发布资产前缀（Windows Setup/Portable、Linux deb 文件名）与 packageName 一一对应，
+// 只是换成大写展示形式：WorkDaddy-CN / WorkDaddy-AI / CodeDaddy-CN / CodeDaddy-AI。
+// 5.2.0.16 之前的客户端只认旧名字（WorkDaddy / WorkDaddy-AI / CodeDaddy-CN / CodeDaddy
+// 与小写包名），由 update-service.js 的前缀白名单（大小写不敏感）兼容历史 Release；
+// 旧安装覆盖由同 AppId 的安装器与同安装根的 deb（Conflicts/Replaces 接管旧包名）保证。
+const ASSET_PREFIXES = Object.freeze(Object.fromEntries(
+  Object.entries(PROFILES).map(([id, profile]) => [id, profile.assetPrefix])
+));
+
+function assetPrefixFor(profileId) {
+  const id = String(profileId || '').trim();
+  return ASSET_PREFIXES[id] || '';
 }
 
 // 包内文件基名（Launcher.exe / Start-*.cmd / *.portable 的前缀）必须跟随产品，
@@ -319,7 +352,7 @@ const BUILD_RUNTIME_FILES = [
   'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
   'shared-session-pool.js', 'shared-pool-journal.js', 'shared-pool-row-restore.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'transcript-file-index.js', 'account-identity.js', 'session-copy-error.js',
-  'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
+  'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
   'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
   'account-credit-cache.js', 'completion-report.js', 'automation-runtime.js',
@@ -561,7 +594,7 @@ function profileDataDir(profile, configured) {
 module.exports = {
   isCodeBuddyBinary, PROFILES, CAPABILITY_MATRIX, BUILD_PRODUCTS, BUILD_RUNTIME_FILES,
   BUILD_PLUGIN_DIR, BUILD_PLUGIN_FILES,
-  PACKAGE_NAMES, packageNameFor, productFileBaseFor,
+  PACKAGE_NAMES, packageNameFor, ASSET_PREFIXES, assetPrefixFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
   applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,
   resolveWorkBuddyAuthFile,

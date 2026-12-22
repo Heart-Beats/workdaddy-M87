@@ -1,6 +1,8 @@
 'use strict';
 
-const INACTIVE_MESSAGE = /未开启|未开始|未开放|已过期|无.*活动|活动.*(?:结束|关闭|暂停)/i;
+// 国内版与国际版共用签到接口：活动未开启/结束时文案可能是中文或英文
+// （WorkBuddy AI 国际版界面语言为英文，活动结束后可能返回 Event ended 之类提示）。
+const INACTIVE_MESSAGE = /未开启|未开始|未开放|已过期|无.*活动|活动.*(?:结束|关闭|暂停)|\bnot\s+(?:started|open|available|eligible)\b|\bended\b|\bexpired\b|\binactive\b|\bdisabled\b/i;
 const ALREADY_MESSAGE = /已签到|已领取|已经.*(?:签到|领取)|重复签到|already\s*(?:checked[- ]?in|claimed)|already/i;
 const CHECKIN_PATHS = ['/billing/meter/daily-checkin', '/v2/billing/meter/daily-checkin'];
 const ISSUER_HOST_MAP = new Map([
@@ -20,7 +22,9 @@ function numericCode(value) {
  * Accept only an explicit successful response from the official check-in API.
  * A successful HTTP status alone is insufficient because gateways can return
  * an empty or non-JSON 200 response. Code 10001 is accepted only when its
- * message proves that today's check-in was already completed.
+ * message proves that today's check-in was already completed. WorkBuddy AI
+ * returns HTTP 400 with code 10001 and 今天已签到，请明天再来 for a repeat claim,
+ * which is the same shape as the CN endpoint.
  */
 function classifyCheckinResult({ httpOk, code, message }) {
   const normalizedCode = numericCode(code);

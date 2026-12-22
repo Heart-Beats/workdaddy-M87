@@ -79,10 +79,10 @@ if [ "$syntax_failed" -ne 0 ]; then
   exit 1
 fi
 
-# 四产品产物/别名/运行时依赖的静态一致性，CI verify 也会跑，本地提前拦。
+# 四产品产物命名/运行时依赖的静态一致性，CI verify 也会跑，本地提前拦。
 echo '[pre-push] 构建矩阵检查…'
 if ! node scripts/check-build-matrix.js; then
-  echo '[pre-push] 构建矩阵检查失败（四产品产物或别名不一致），已阻止推送。' >&2
+  echo '[pre-push] 构建矩阵检查失败（四产品产物或发布资产命名不一致），已阻止推送。' >&2
   exit 1
 fi
 

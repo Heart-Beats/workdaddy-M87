@@ -1,35 +1,77 @@
 'use strict';
 
-// 构建矩阵：四个产品 → 8 个主产物 + 4 个旧名别名。任何一次改名都必须
-// 同时更新客户端识别、安装器复制与发布校验，否则老用户会断更。
+// 构建矩阵：四个产品 → 8 个 Windows 发布资产（每产品 Setup + Portable 各一个）。
+// 四个产品统一命名：国内版 -CN（WorkDaddy-CN / CodeDaddy-CN），国际版 -AI
+// （WorkDaddy-AI / CodeDaddy-AI）；Windows、Linux deb 与 macOS dmg 共用同一套后缀，
+// 每个产品只发布一套文件，不产出别名副本。5.2.0.16 之前的旧名字由 update-service
+// 的前缀白名单兼容，历史 Release 仍可选中。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES, LEGACY_ALIASES } = require('../check-build-matrix.js');
+const {
+  checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES, EXPECTED_PACKAGE_NAMES, EXPECTED_ASSET_PREFIXES,
+} = require('../check-build-matrix.js');
 const profiles = require('../profiles.js');
 
 const repoRoot = path.join(__dirname, '..', '..');
 
-test('四个产品与 12 个发布资产完全匹配', () => {
+test('四个产品与 8 个发布资产完全匹配', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));
   assert.deepEqual(result.profiles.sort(), [...EXPECTED_PROFILES].sort());
-  assert.equal(result.assets.length, 12);
+  assert.equal(result.assets.length, 8, 'Windows 发布资产：4 产品 × Setup/Portable，无别名副本');
   assert.equal(result.linuxAssets.length, 8);
   assert.equal(result.macAssets.length, 4);
-  assert.equal(result.allAssets.length, 24);
-  assert.equal(new Set(result.allAssets).size, 24, '资产名不能重复');
+  assert.equal(result.allAssets.length, 20);
+  assert.equal(new Set(result.allAssets).size, 20, '资产名不能重复');
 });
 
-test('AI/CN 必须同时产出新旧两套名字', () => {
+test('三平台资产统一用区域后缀命名，不再产出旧名或别名副本', () => {
   const result = checkBuildMatrix({ version: '9.9.9.9' });
-  for (const alias of Object.values(LEGACY_ALIASES)) {
-    assert.ok(result.assets.includes(`${alias}-Setup-9.9.9.9.exe`), `${alias} Setup 别名缺失`);
-    assert.ok(result.assets.includes(`${alias}-Portable-9.9.9.9.zip`), `${alias} Portable 别名缺失`);
+  assert.deepEqual(result.assets, [
+    'WorkDaddy-CN-Setup-9.9.9.9.exe',
+    'WorkDaddy-CN-Portable-9.9.9.9.zip',
+    'WorkDaddy-AI-Setup-9.9.9.9.exe',
+    'WorkDaddy-AI-Portable-9.9.9.9.zip',
+    'CodeDaddy-CN-Setup-9.9.9.9.exe',
+    'CodeDaddy-CN-Portable-9.9.9.9.zip',
+    'CodeDaddy-AI-Setup-9.9.9.9.exe',
+    'CodeDaddy-AI-Portable-9.9.9.9.zip',
+  ]);
+  assert.deepEqual(result.linuxAssets, [
+    'WorkDaddy-CN_9.9.9.9_amd64.deb', 'WorkDaddy-CN_9.9.9.9_arm64.deb',
+    'WorkDaddy-AI_9.9.9.9_amd64.deb', 'WorkDaddy-AI_9.9.9.9_arm64.deb',
+    'CodeDaddy-CN_9.9.9.9_amd64.deb', 'CodeDaddy-CN_9.9.9.9_arm64.deb',
+    'CodeDaddy-AI_9.9.9.9_amd64.deb', 'CodeDaddy-AI_9.9.9.9_arm64.deb',
+  ]);
+  assert.deepEqual(result.macAssets, [
+    'workdaddy-cn-9.9.9.9.dmg', 'workdaddy-ai-9.9.9.9.dmg',
+    'codedaddy-cn-9.9.9.9.dmg', 'codedaddy-ai-9.9.9.9.dmg',
+  ]);
+  // 国内版统一 -CN，国际版统一 -AI。
+  assert.deepEqual(EXPECTED_PACKAGE_NAMES, {
+    'workbuddy-cn': 'workdaddy-cn',
+    'workbuddy-ai': 'workdaddy-ai',
+    'codebuddy-cn': 'codedaddy-cn',
+    'codebuddy-intl': 'codedaddy-ai',
+  });
+  assert.deepEqual(EXPECTED_ASSET_PREFIXES, {
+    'workbuddy-cn': 'WorkDaddy-CN',
+    'workbuddy-ai': 'WorkDaddy-AI',
+    'codebuddy-cn': 'CodeDaddy-CN',
+    'codebuddy-intl': 'CodeDaddy-AI',
+  });
+  // 5.2.0.16 之前的旧资产名与小写包名、品牌别名都不应再出现。
+  const legacy = [
+    'WorkDaddy-Setup-', 'WorkDaddy-Portable-', 'CodeDaddy-Setup-', 'CodeDaddy-Portable-',
+    'workdaddy-Setup-', 'workdaddyai-', 'codedaddycn-', 'codedaddy-Setup-', 'codedaddy-Portable-',
+    'WorkDaddy-Code',
+  ];
+  for (const prefix of legacy) {
+    assert.ok(!result.allAssets.some((name) => name.startsWith(prefix)), `不应再产出历史命名或别名: ${prefix}`);
   }
-  assert.deepEqual(Object.keys(LEGACY_ALIASES).sort(), ['codedaddycn', 'workdaddyai']);
 });
 
 test('资产清单与 BUILD_PRODUCTS/packageNameFor 同源', () => {
@@ -37,10 +79,14 @@ test('资产清单与 BUILD_PRODUCTS/packageNameFor 同源', () => {
   const names = buildAssetNames(products, '1.2.3');
   for (const id of EXPECTED_PROFILES) {
     assert.equal(products[id].packageName, profiles.packageNameFor(id), `${id}: 包名必须只有一个来源`);
-    assert.ok(names.includes(`${products[id].packageName}-Setup-1.2.3.exe`), `${id}: 缺少 Setup`);
-    assert.ok(names.includes(`${products[id].packageName}-Portable-1.2.3.zip`), `${id}: 缺少 Portable`);
+    assert.equal(products[id].assetPrefix, profiles.assetPrefixFor(id), `${id}: 资产前缀必须只有一个来源`);
+    assert.equal(products[id].packageName, EXPECTED_PACKAGE_NAMES[id], `${id}: 包名必须是统一后缀`);
+    assert.equal(products[id].assetPrefix, EXPECTED_ASSET_PREFIXES[id], `${id}: 资产前缀必须是统一后缀`);
+    assert.equal(products[id].assetPrefix.toLowerCase(), products[id].packageName, `${id}: 资产前缀与包名必须同源`);
+    assert.ok(names.includes(`${products[id].assetPrefix}-Setup-1.2.3.exe`), `${id}: 缺少 Setup`);
+    assert.ok(names.includes(`${products[id].assetPrefix}-Portable-1.2.3.zip`), `${id}: 缺少 Portable`);
   }
-  assert.equal(names.length, 12);
+  assert.equal(names.length, 8);
 });
 
 test('非法版本直接判定失败，而不是产出半套资产', () => {
@@ -109,6 +155,7 @@ test('四产品三端图标进入构建，面板内嵌图标与源文件同步',
   const iss = fs.readFileSync(path.join(repoRoot, 'scripts/win/workdaddy.iss'), 'utf8');
   assert.ok(iss.includes('SetupIconFile={#StageRoot}\\scripts\\{#IconFile}'), '安装器必须使用产品图标');
   assert.ok(iss.includes('UninstallDisplayIcon={app}\\scripts\\{#PackageName}-{#AppVersion}.ico'), '卸载项必须显示产品图标');
+  assert.ok(iss.includes('OutputBaseFilename={#AssetPrefix}-Setup-{#AppVersion}'), '安装包文件名必须使用统一区域后缀的资产前缀');
   const installer = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-installer.ps1'), 'utf8');
   assert.match(installer, /\$iconBase = \$launcherFileName -replace/, '安装器必须按产品选择同名图标');
   const ps1 = fs.readFileSync(path.join(repoRoot, 'scripts/install-win.ps1'), 'utf8');
@@ -131,6 +178,32 @@ test('四产品三端图标进入构建，面板内嵌图标与源文件同步',
   assert.ok(embedded, '面板关于页缺少内嵌图标');
   const iconSource = fs.readFileSync(path.join(repoRoot, 'scripts/assets/workdaddy-app-icon-source.svg'));
   assert.equal(Buffer.from(embedded[1], 'base64').toString(), iconSource.toString(), '面板内嵌图标必须与图标源一致');
+});
+
+test('包名统一改名后仍能识别并覆盖旧包，不丢数据', () => {
+  // Windows：四产品沿用固定 AppId 与安装目录，安装器按同一身份识别旧安装并原地覆盖。
+  const iss = fs.readFileSync(path.join(repoRoot, 'scripts/win/workdaddy.iss'), 'utf8');
+  assert.ok(iss.includes('AppId={#AppGuid}'), '安装器必须使用固定 AppId 识别旧安装');
+  assert.ok(iss.includes('DefaultDirName={localappdata}\\Programs\\{#ProductName}'), '安装目录不能随包名改名');
+  assert.ok(iss.includes('Type: files; Name: "{app}\\scripts\\*.ico"'), '升级时必须清理旧包名图标');
+  const installer = fs.readFileSync(path.join(repoRoot, 'scripts/build-win-installer.ps1'), 'utf8');
+  for (const guid of [
+    '4B857D52-8C5A-4A9A-A17D-0EE8A34A12C7', // workbuddy-cn
+    'D1A8A90C-1F55-4E56-8BB2-7F12A39B9D12', // workbuddy-ai
+    '563ABF72-E1F4-4C60-8C6A-B485CC4C5561', // codebuddy-cn
+    '399D058D-D944-4333-9935-0CD38C12B44C', // codebuddy-intl
+  ]) {
+    assert.ok(installer.includes(guid), `AppId 不能变化: ${guid}`);
+  }
+  // Linux：安装根不变；改名的两个包声明 Conflicts/Replaces/Provides 接管旧 Debian 包名。
+  const linux = fs.readFileSync(path.join(repoRoot, 'scripts/build-linux-deb.sh'), 'utf8');
+  assert.match(linux, /Conflicts: \$old_list/);
+  assert.match(linux, /Replaces: \$old_list/);
+  assert.match(linux, /Provides: \$old_list/);
+  assert.match(linux, /build_package cn workdaddy-cn \/opt\/workdaddy 'WorkDaddy' "WorkDaddy-CN_\$\{VERSION\}_\$\{DEB_ARCH\}\.deb" workdaddy/);
+  assert.match(linux, /build_package codebuddy-intl codedaddy-ai \/opt\/codedaddy 'CodeDaddy' "CodeDaddy-AI_\$\{VERSION\}_\$\{DEB_ARCH\}\.deb" codedaddy/);
+  assert.match(linux, /build_package ai workdaddy-ai \/opt\/workdaddy-ai 'WorkDaddy AI' "WorkDaddy-AI_\$\{VERSION\}_\$\{DEB_ARCH\}\.deb"$/m);
+  assert.match(linux, /build_package codebuddy-cn codedaddy-cn \/opt\/codedaddy-cn 'CodeDaddy CN' "CodeDaddy-CN_\$\{VERSION\}_\$\{DEB_ARCH\}\.deb"$/m);
 });
 
 test('macOS 无预置壳时用模板生成可构建应用', () => {

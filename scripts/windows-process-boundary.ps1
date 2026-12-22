@@ -99,6 +99,65 @@ function Test-StrictCommandTokenPath {
   return Test-SameWindowsPath -Left $Token -Right $ExpectedPath -PathResolver $PathResolver
 }
 
+# 进程所有者查询不能走 Invoke-CimMethod GetOwner：每个进程一次 DCOM 方法调用，
+# 本机 13 个 WorkBuddy 进程实测要 13 到 19 秒，超过进程枚举 10 秒超时，导致客户端
+# 安装目录解析失败、注入安装根退回默认路径，页面 URL 不在该目录下后被拒绝注入。
+# 改为进程令牌查询，返回格式与原先的 Domain\User 一致。
+if (-not ('WorkDaddyNativeProcessOwner' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class WorkDaddyNativeProcessOwner {
+  private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+  private const uint TOKEN_QUERY = 0x0008;
+  private const int TokenUser = 1;
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool CloseHandle(IntPtr handle);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+  [DllImport("advapi32.dll", SetLastError = true)]
+  private static extern bool GetTokenInformation(IntPtr token, int infoClass, IntPtr buffer, int length, out int returned);
+
+  public static string GetOwner(int pid) {
+    IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (process == IntPtr.Zero) {
+      int error = Marshal.GetLastWin32Error();
+      if (error == 87) throw new InvalidOperationException("WORKDADDY_PROCESS_GONE");
+      throw new Win32Exception(error);
+    }
+    try {
+      IntPtr token;
+      if (!OpenProcessToken(process, TOKEN_QUERY, out token)) throw new Win32Exception(Marshal.GetLastWin32Error());
+      try {
+        int needed = 0;
+        GetTokenInformation(token, TokenUser, IntPtr.Zero, 0, out needed);
+        if (needed <= 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        IntPtr buffer = Marshal.AllocHGlobal(needed);
+        try {
+          int returned;
+          if (!GetTokenInformation(token, TokenUser, buffer, needed, out returned)) throw new Win32Exception(Marshal.GetLastWin32Error());
+          IntPtr sid = Marshal.ReadIntPtr(buffer);
+          return new SecurityIdentifier(sid).Translate(typeof(NTAccount)).Value;
+        } finally {
+          Marshal.FreeHGlobal(buffer);
+        }
+      } finally {
+        CloseHandle(token);
+      }
+    } finally {
+      CloseHandle(process);
+    }
+  }
+}
+'@
+}
+
 function ConvertTo-WorkDaddyProcessRecord {
   param([Parameter(Mandatory = $true)]$Process)
   $processId = 0
@@ -107,17 +166,14 @@ function ConvertTo-WorkDaddyProcessRecord {
       [string]::IsNullOrWhiteSpace([string]$Process.ExecutablePath) -or
       [string]::IsNullOrWhiteSpace([string]$Process.CommandLine)) { throw 'CIM 进程身份字段不完整' }
   try {
-    $ownerResult = Invoke-CimMethod -InputObject $Process -MethodName GetOwner -ErrorAction Stop
+    $owner = [WorkDaddyNativeProcessOwner]::GetOwner($processId)
   } catch {
     if (Test-CimProcessDisappearedError $_) { return $null }
     throw
   }
-  if ($ownerResult.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace([string]$ownerResult.User)) {
+  if ([string]::IsNullOrWhiteSpace([string]$owner)) {
     throw "无法确认 PID $processId 的进程所有者"
   }
-  $owner = if ([string]::IsNullOrWhiteSpace([string]$ownerResult.Domain)) {
-    [string]$ownerResult.User
-  } else { ([string]$ownerResult.Domain + '\' + [string]$ownerResult.User) }
   $arguments = [string[]]@(ConvertTo-WindowsCommandLineArgs -CommandLine ([string]$Process.CommandLine))
   if ($arguments.Count -eq 0 -or @($arguments | Where-Object { $null -eq $_ }).Count -ne 0) {
     throw "PID $processId 的原生 Arguments 无效"
@@ -139,7 +195,7 @@ function ConvertTo-WorkDaddyProcessRecord {
 function Test-CimProcessDisappearedError {
   param([Parameter(Mandatory = $true)]$ErrorRecord)
   $text = ([string]$ErrorRecord.Exception + ' ' + [string]$ErrorRecord).Trim()
-  if ($text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在)') { return $true }
+  if ($text -match '(?i)(0x80041002|ObjectNotFound|not found|不存在|WORKDADDY_PROCESS_GONE)') { return $true }
   # 中文 Windows 的 WMI ObjectNotFound 文本只有「找不到」，既没有 HRESULT 也没有
   # not found。按英文匹配会把它当成「进程行无法验证」，于是退出客户端、恢复备份
   # 永远失败关闭在「无法确认客户端进程状态」，而进程其实已经退掉。

@@ -10,6 +10,11 @@
 #ifndef PackageName
   #error PackageName must be supplied by build-win-installer.ps1
 #endif
+; 发布资产文件名前缀（统一后缀产品名 WorkDaddy-CN / WorkDaddy-AI / CodeDaddy-CN /
+; CodeDaddy-AI），与内部包名 PackageName 同源：PackageName 继续决定图标等包内文件名。
+#ifndef AssetPrefix
+  #error AssetPrefix must be supplied by build-win-installer.ps1
+#endif
 #ifndef AppGuid
   #error AppGuid must be supplied by build-win-installer.ps1
 #endif
@@ -56,7 +61,7 @@ UninstallStyle=modern
 Compression=lzma2/ultra64
 SolidCompression=yes
 OutputDir={#OutputDir}
-OutputBaseFilename={#PackageName}-Setup-{#AppVersion}
+OutputBaseFilename={#AssetPrefix}-Setup-{#AppVersion}
 SetupLogging=yes
 ; 安装器自身与「应用和功能」卸载项必须显示产品图标；缺省时 Inno 用自带默认图标。
 SetupIconFile={#StageRoot}\scripts\{#IconFile}
@@ -82,8 +87,9 @@ Source: "{#StageRoot}\scripts\*"; DestDir: "{app}\scripts"; Excludes: "runtime\n
 Source: "{#StageRoot}\scripts\runtime\node\*"; DestDir: "{app}\scripts\runtime\node"; Flags: ignoreversion recursesubdirs createallsubdirs; Check: ShouldReplaceRuntime
 
 [InstallDelete]
-Type: files; Name: "{app}\scripts\{#IconFile}"
-Type: files; Name: "{app}\scripts\WorkDaddy-*.ico"
+; 包名统一后图标文件名从 workdaddy-*.ico 变成 workdaddy-cn-*.ico 等；升级覆盖时把旧图标
+; 一并清掉，避免 scripts 目录残留旧版本图标（脚本目录里只有产品图标一种 .ico）。
+Type: files; Name: "{app}\scripts\*.ico"
 
 [Icons]
 Name: "{group}\{#ProductName}"; Filename: "{app}\{#LauncherFile}"; WorkingDir: "{app}"; IconFilename: "{app}\scripts\{#PackageName}-{#AppVersion}.ico"

@@ -2,9 +2,9 @@
 'use strict';
 
 // 一次完整 Release 应包含：Windows 4 产品 × Setup/Portable 共 8 个包、
-// AI/CN 的 4 个旧名兼容别名包、Linux 4 产品 × amd64/arm64 共 8 个 deb、
-// macOS 4 个 dmg，再加 SHA256SUMS.txt。
-const EXPECTED_ASSETS = 25;
+// Linux 4 产品 × amd64/arm64 共 8 个 deb、macOS 4 个 dmg，再加 SHA256SUMS.txt
+// 与 update-manifest.json（客户端更新清单），共 22 个资产；Windows 不发布别名副本。
+const EXPECTED_ASSETS = 22;
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 
 // 发布判定：

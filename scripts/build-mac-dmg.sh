@@ -8,7 +8,8 @@
 # 本脚本每次打包前自检并恢复 launcher 可执行位，避免产物因权限或 profile
 # 元数据不一致而无法启动。
 # 用法: bash scripts/build-mac-dmg.sh
-# 产出: release/macos/WorkDaddy-<ver>.dmg（ver 取自 daemon.js 的 DAEMON_VERSION）
+# 产出: release/macos/<packageName>-<ver>.dmg（ver 取自 daemon.js 的 DAEMON_VERSION；
+#       packageName 统一为 workdaddy-cn / workdaddy-ai / codedaddy-cn / codedaddy-ai）
 # ============================================================
 set -euo pipefail
 

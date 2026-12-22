@@ -16,7 +16,6 @@ function readSource(...segments) {
 const daemonSource = readSource('daemon.js');
 const injectSource = readSource('inject.js');
 const bridgeSource = readSource('renderer-api-bridge.js');
-const accountBridgeSource = readSource('account-bridge.js');
 const updateServiceSource = readSource('update-service.js');
 const zipScript = readSource('build-win-zip.sh');
 const nativeScript = readSource('build-windows-native.ps1');
@@ -34,14 +33,16 @@ test('构建清单覆盖 daemon 加载的全部运行时模块', () => {
 });
 
 test('包名映射只有一个来源', () => {
-  assert.equal(profiles.packageNameFor('workbuddy-cn'), 'workdaddy');
-  assert.equal(profiles.packageNameFor('workbuddy-ai'), 'workdaddyai');
-  assert.equal(profiles.packageNameFor('codebuddy-cn'), 'codedaddycn');
-  assert.equal(profiles.packageNameFor('codebuddy-intl'), 'codedaddy');
+  // 统一后缀：国内版 -CN，国际版 -AI。
+  assert.equal(profiles.packageNameFor('workbuddy-cn'), 'workdaddy-cn');
+  assert.equal(profiles.packageNameFor('workbuddy-ai'), 'workdaddy-ai');
+  assert.equal(profiles.packageNameFor('codebuddy-cn'), 'codedaddy-cn');
+  assert.equal(profiles.packageNameFor('codebuddy-intl'), 'codedaddy-ai');
   assert.equal(profiles.packageNameFor('unknown-profile'), '', '未知 profile 返回空串，由调用方决定拒绝');
-  // update-service 不能再维护一份自己的映射表。
-  assert.match(updateServiceSource, /const \{ PACKAGE_NAMES, packageNameFor \} = require\('\.\/profiles\.js'\);/);
-  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'workdaddy'/, '更新服务不得复制包名表');
+  // update-service 不能再维护一份自己的映射表：包名与发布资产前缀都从 profiles.js 取。
+  assert.match(updateServiceSource, /const \{ PACKAGE_NAMES, packageNameFor, assetPrefixFor \} = require\('\.\/profiles\.js'\);/);
+  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'workdaddy-cn'/, '更新服务不得复制包名表');
+  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'WorkDaddy-CN'/, '更新服务不得复制发布资产前缀表');
   // daemon 的三处下载/回退前缀必须统一取 packageNameFor。
   assert.doesNotMatch(daemonSource, /PROFILE\.id === 'workbuddy-ai' \? 'workdaddyai' : 'workdaddy'/, '禁止恢复不完整的包名回退');
   const prefixes = daemonSource.match(/const updatePrefix = \(packageNameFor\(PROFILE\.id\)\) \+ '-';/g) || [];
@@ -107,36 +108,15 @@ test('共享池 reclaim 的 409 结构化信息会被面板消费', () => {
   assert.match(body, /#wbs-sess-restore-backup/, '恢复按钮应复用工具栏已有的恢复备份入口');
 });
 
-test('账号互通支持一键全量导入，且单个失败不中断', () => {
-  // 批量导入必须是「顺序复制 + 顺序刷新」：并发刷新会给官方接口制造瞬时压力，
-  // 而单个备份损坏/过期不应该让整次点击失败。
-  assert.match(accountBridgeSource, /async function importAllBridgeAccounts\(/);
-  assert.match(accountBridgeSource, /for \(const item of pending\) \{[\s\S]{0,400}await importBridgeAccount\(/);
-  assert.match(accountBridgeSource, /if \(pending\.length > limit\)/, '批量导入必须有数量上限');
-  assert.match(accountBridgeSource, /importAllBridgeAccounts/, '必须导出批量导入');
-  assert.match(daemonSource, /p === '\/api\/accounts\/bridge\/import-all'/, 'daemon 必须提供批量导入接口');
-  assert.match(daemonSource, /accountBridge\.importAllBridgeAccounts\(\{/, '接口必须走 account-bridge，不能另写扫描');
-  assert.match(injectSource, /data-bridge-all/, '面板必须有「全部导入」按钮');
-  assert.match(injectSource, /\/api\/accounts\/bridge\/import-all/, '按钮必须调用批量导入接口');
-  assert.match(injectSource, /需重新登录/, '批量结果必须逐类标注，不能只报成功数');
+test('跨产品账号导入已移除：不再提供账号互通入口、接口与自动同步', () => {
+  assert.equal(fs.existsSync(path.join(root, 'account-bridge.js')), false, 'account-bridge 模块必须删除');
+  assert.doesNotMatch(profiles.BUILD_RUNTIME_FILES.join(','), /account-bridge/, '构建清单不得再打包 account-bridge');
+  assert.doesNotMatch(daemonSource, /\/api\/accounts\/bridge/, 'daemon 不得再提供账号互通接口');
+  assert.doesNotMatch(daemonSource, /accountBridge\.|mirrorAccountToPeers|reseedAccountFromBridge|syncSeamlessAccountToPeers|liveAccountHolderElsewhere/, 'daemon 不得保留跨产品复制或接回逻辑');
+  assert.doesNotMatch(injectSource, /openAccountBridgeModal|data-act="bridge"|\/api\/accounts\/bridge/, '面板不得保留从其他产品导入入口');
 });
 
-test('新功能界面文案不带解释句、括号与句末标点', () => {
-  // 低负载卡片与账号导入弹窗是本轮新增的界面：只写是什么、值多少、下一步做什么。
-  // 机制解释、引号包裹的分类名、括号补充、省略号、句末句号都不进界面。
-  const start = injectSource.indexOf('function openAccountBridgeModal()');
-  const end = injectSource.indexOf('function openAccountOrderModal()');
-  assert.ok(start > 0 && end > start, '找不到 openAccountBridgeModal');
-  const body = injectSource
-    .slice(start, end)
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/^\s*\/\/.*$/gm, '');
-  assert.doesNotMatch(body, /[。！？]/, '界面文案不带句末标点');
-  assert.doesNotMatch(body, /[「」“”‘’]/, '界面文案不用引号');
-  assert.doesNotMatch(body, /：/, '界面文案不用解释性冒号');
-  assert.doesNotMatch(body, /…/, '界面文案不用省略号');
-  assert.doesNotMatch(body, /（[^）]*）/, '界面文案不用括号补充');
-  assert.doesNotMatch(injectSource, /全部导入（/, '按钮不带括号计数，数量放状态行');
+test('低负载说明不带解释句、括号与句末标点', () => {
   assert.match(
     injectSource,
     /id="wbs-lite-help">关闭毛玻璃 动画与视频壁纸 后台轮询降低频率</,

@@ -64,16 +64,16 @@ test('面板外观必须跟随主题，不能固定为浅色', () => {
   assert.match(injectSource, /body\.cb-dark/, 'CodeDaddy 深色选择器必须覆盖 CodeBuddy 的 body.cb-dark');
 });
 
-test('四产品发行包名固定为小写标识', () => {
+test('四产品发行包名统一带区域后缀', () => {
   assert.deepEqual(
     Object.fromEntries(Object.entries(BUILD_PRODUCTS).map(([id, product]) => [id, product.packageName])),
     {
-      'workbuddy-cn': 'workdaddy',
-      'workbuddy-ai': 'workdaddyai',
-      'codebuddy-cn': 'codedaddycn',
-      'codebuddy-intl': 'codedaddy',
+      'workbuddy-cn': 'workdaddy-cn',
+      'workbuddy-ai': 'workdaddy-ai',
+      'codebuddy-cn': 'codedaddy-cn',
+      'codebuddy-intl': 'codedaddy-ai',
     },
-    '构建产物前缀必须与四产品矩阵一致，不能退回 WorkDaddy/CodeDaddy-CN 这类旧包名'
+    '构建产物前缀必须与四产品矩阵一致：国内版 -CN、国际版 -AI'
   );
 });
 
@@ -225,9 +225,9 @@ test('CodeDaddy 开启共享池必须先备份再写开关', () => {
 
 test('签到能力按四产品登记，面板不再按 AI 身份硬编码隐藏', () => {
   assert.equal(PROFILES['workbuddy-cn'].capabilities.checkin, true, '国内 WorkBuddy 必须保留签到');
-  assert.equal(PROFILES['workbuddy-ai'].capabilities.checkin, false, '国际版 WorkBuddy 官方未提供签到');
+  assert.equal(PROFILES['workbuddy-ai'].capabilities.checkin, true, '国际版 WorkBuddy AI 已上线每日签到领积分');
   assert.equal(PROFILES['codebuddy-cn'].capabilities.checkin, true, '国内 CodeBuddy 必须保留签到');
-  assert.equal(PROFILES['codebuddy-intl'].capabilities.checkin, false, '国际版 CodeBuddy 官方未提供签到');
+  assert.equal(PROFILES['codebuddy-intl'].capabilities.checkin, false, '国际版 WorkBuddy Code 官方未提供签到');
   assert.match(
     injectSource,
     /function checkinHtml\(a\) \{\n    if \(CAPS\.checkin === false\) return '';/,
@@ -242,11 +242,18 @@ test('签到能力按四产品登记，面板不再按 AI 身份硬编码隐藏'
   assert.doesNotMatch(injectSource, /!WBS_PROFILE_IS_AI && CAPS\.checkin/, '签到同步不能再用 AI 身份门禁');
 });
 
-test('内置自动化只安装到两个国产产品', () => {
+test('通用内置自动化只安装到两个国产产品，国际版只单独分发每日签到模板', () => {
   assert.equal(PROFILES['workbuddy-cn'].capabilities.builtinAutomations, true, 'WorkDaddy 必须安装内置任务');
   assert.equal(PROFILES['codebuddy-cn'].capabilities.builtinAutomations, true, 'CodeDaddy CN 必须安装内置任务');
-  assert.equal(PROFILES['workbuddy-ai'].capabilities.builtinAutomations, false, 'WorkDaddy AI 不安装内置成长任务');
-  assert.equal(PROFILES['codebuddy-intl'].capabilities.builtinAutomations, false, 'CodeDaddy 国际版不安装内置成长任务');
+  assert.equal(PROFILES['workbuddy-ai'].capabilities.builtinAutomations, false, 'WorkDaddy AI 不安装通用内置模板，每日签到模板由 checkin 能力单独分发');
+  assert.equal(PROFILES['codebuddy-intl'].capabilities.builtinAutomations, false, 'CodeDaddy 国际版不安装内置任务');
+});
+
+test('成长计划只对两个国产产品开启', () => {
+  assert.equal(PROFILES['workbuddy-cn'].capabilities.growthDaily, true, 'WorkDaddy 保留成长计划');
+  assert.equal(PROFILES['codebuddy-cn'].capabilities.growthDaily, true, 'CodeDaddy CN 保留成长计划');
+  assert.equal(PROFILES['workbuddy-ai'].capabilities.growthDaily, false, 'WorkBuddy AI 国际版只有旧版入门任务清单，成长计划保持关闭');
+  assert.equal(PROFILES['codebuddy-intl'].capabilities.growthDaily, false, 'CodeDaddy 国际版未提供成长服务');
 });
 
 test('README 单产品构建示例必须写 profile id，不能写包名', () => {

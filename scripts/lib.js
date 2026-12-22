@@ -698,8 +698,26 @@ function tokenIssuerOrigin(accessToken) {
   }
 }
 
+function profileHostAuthHosts(profile = ACTIVE_PROFILE) {
+  const explicit = profile && Array.isArray(profile.hostAuthHosts) ? profile.hostAuthHosts : [];
+  const values = explicit.length ? explicit : [profile && profile.authApiHost, profile && profile.apiHost];
+  const hosts = [];
+  for (const value of values) {
+    const host = authOriginHost(value);
+    if (host && !hosts.includes(host)) hosts.push(host);
+  }
+  return hosts;
+}
+
 function allowedAuthOrigins(profile = ACTIVE_PROFILE) {
   const origins = new Set();
+  const explicitHosts = Array.isArray(profile.hostAuthHosts) && profile.hostAuthHosts.length
+    ? profileHostAuthHosts(profile)
+    : [];
+  if (explicitHosts.length) {
+    for (const host of explicitHosts) origins.add(`https://${host}`);
+    return origins;
+  }
   const profileOrigin = normalizeAuthDomain(profile.apiHost);
   if (profileOrigin) origins.add(profileOrigin);
   if (profile.region === 'cn') {
@@ -715,8 +733,8 @@ function allowedAuthOrigins(profile = ACTIVE_PROFILE) {
 }
 
 // 官方不同版本写进 auth.domain 的域名并不统一（www./不带 www/子域/区域域名），
-// 精确 origin 相等会把同一客户端的登录文件判成「外来文件」。这里按区域域名做
-// 后缀匹配：只接受该区域自己的根域及其子域，跨区域（cn 读 .ai）依然拒绝。
+// 精确 origin 相等会把同一客户端的登录文件判成「外来文件」。这里按当前产品声明的
+// 登录域根做后缀匹配：只接受该产品自己的根域及其子域，跨产品与跨区域一律拒绝。
 const AUTH_ORIGIN_REGION_DOMAINS = {
   cn: ['workbuddy.cn', 'codebuddy.cn', 'copilot.tencent.com'],
   intl: ['workbuddy.ai', 'codebuddy.ai'],
@@ -729,6 +747,14 @@ function authOriginHost(origin) {
 }
 
 function authOriginSuffixDomains(profile = ACTIVE_PROFILE) {
+  if (profile && Array.isArray(profile.hostAuthHosts) && profile.hostAuthHosts.length) {
+    const roots = [];
+    for (const host of profileHostAuthHosts(profile)) {
+      const bare = host.replace(/^www\./, '');
+      if (bare && !roots.includes(bare)) roots.push(bare);
+    }
+    return roots;
+  }
   return AUTH_ORIGIN_REGION_DOMAINS[profile.region === 'intl' ? 'intl' : 'cn'];
 }
 

@@ -3,14 +3,14 @@
 
 // 本机发布 Gitee 发行版（CI 不再同步 Gitee）。
 //
-// 背景：GitHub 托管 runner 跨境直传 Gitee 实测只有约 50KB/s，741MB 资产
+// 背景：GitHub 托管 runner 跨境直传 Gitee 实测只有约 50KB/s，604MB 资产
 // 需要一个多小时且会撞上作业超时，所以 `.github/workflows/release-windows.yml`
 // 只负责构建并发布 GitHub Release；版本在 GitHub 发布完成后，在本机执行：
 //
 //   node scripts/gitee-publish-local.js --version 5.2.0.13
 //
 // 脚本依次完成：
-//   1. 读取 GitHub Release 元数据，核对 16 个 Windows/macOS 资产齐全（Linux deb 不上 Gitee）；
+//   1. 读取 GitHub Release 元数据，核对 12 个 Windows/macOS 资产齐全（Linux deb 不上 Gitee）；
 //   2. 优先复用本机 release/windows、release/macos 下与 GitHub 资产摘要一致的文件，
 //      缺失或摘要不一致时从 GitHub Release 下载到 release/.cache/gitee-publish/<tag>/；
 //   3. 按实际上传文件重新生成 SHA256SUMS.txt（Gitee 附件没有 digest，必须随包上传）；
@@ -41,11 +41,13 @@ const {
   parseRepo,
   runSync,
   verifyAnonymous,
+  enableSystemCertificates,
   describeError,
   redact,
 } = require('./gitee-release-sync.js');
 const { releaseVersion, compareVersions } = require('./update-service.js');
 const { checkBuildMatrix } = require('./check-build-matrix.js');
+const { MANIFEST_ASSET, buildUpdateManifest } = require('./update-manifest.js');
 
 const ROOT = path.join(__dirname, '..');
 const GITHUB_REPO = 'M87shaonv/workdaddy-M87';
@@ -178,17 +180,22 @@ function planGiteeAssets({ release, version, platforms, tag = 'v' + version }) {
     throw new Error('版本 ' + version + ' 未通过构建矩阵校验: ' + (matrix.errors || []).join('；'));
   }
   const selected = selectAssets(matrix.allAssets, { version, platforms });
-  const names = selected.uploads.filter((name) => name !== CHECKSUM_ASSET).sort();
+  const names = selected.uploads
+    .filter((name) => name !== CHECKSUM_ASSET && name !== MANIFEST_ASSET)
+    .sort();
   if (!names.length) throw new Error('构建矩阵没有匹配的平台资产: ' + platforms);
   const assets = Array.isArray(release.assets) ? release.assets.filter((asset) => asset && asset.name) : [];
   const assetsByName = new Map(assets.map((asset) => [asset.name, asset]));
-  const expected = names.concat(CHECKSUM_ASSET);
+  // GitHub Release 必须同时带校验文件与更新清单（清单由 Gitee 按实际上传文件重新生成，
+  // 这里只核对 GitHub 侧产物齐全，确保发布链路完整）。
+  const expected = names.concat(CHECKSUM_ASSET, MANIFEST_ASSET);
   const missing = expected.filter((name) => !assetsByName.has(name));
   if (missing.length) {
     throw new Error('GitHub Release ' + tag + ' 资产不完整，缺少: ' + missing.slice(0, 8).join(', ') +
       (missing.length > 8 ? ' 等 ' + missing.length + ' 个' : ''));
   }
   return {
+    version,
     names,
     assetsByName,
     body: String(release.body || ''),
@@ -532,18 +539,48 @@ async function resolvePublishAssets({ options, plan, tag, assetDirs, cacheDir, l
 
   entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   if (dryRun) {
-    return { files: [], entries, localUsed, cachedUsed, downloaded, pendingDownloads, checksumPath: '' };
+    return { files: [], entries, localUsed, cachedUsed, downloaded, pendingDownloads, checksumPath: '', manifestPath: '' };
   }
   const checksumLines = await buildChecksumLines(entries, hashFile);
   const checksumPath = path.join(cacheDir, CHECKSUM_ASSET);
   fs.writeFileSync(checksumPath, formatChecksumFile(checksumLines), 'utf8');
+  // Gitee 镜像的更新清单按「实际要上传的文件」重新生成：镜像不含 Linux deb，
+  // 本地重建包与 GitHub 字节不同时也要让清单摘要与 Gitee 附件一致。
+  const sizeByName = new Map(entries.map((entry) => [entry.name, entry.size]));
+  const manifestFiles = checksumLines
+    .map((line) => {
+      const match = line.match(/^([a-f0-9]{64})\s+\*?(.+?)\s*$/);
+      if (!match) return null;
+      return { name: match[2], size: sizeByName.get(match[2]) || 0, sha256: match[1] };
+    })
+    .filter(Boolean);
+  let manifest = null;
+  let manifestPath = '';
+  try {
+    manifest = buildUpdateManifest({
+      version: plan.version || String(options.version || '').replace(/^v/i, '') || releaseVersion(tag),
+      files: manifestFiles,
+    });
+    manifestPath = path.join(cacheDir, MANIFEST_ASSET);
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+  } catch (error) {
+    // 目录里不是本版本的标准命名（例如测试夹具或非标准构建）时不产出清单，
+    // 客户端会回退到旧的资产名前缀白名单。
+    manifest = null;
+    manifestPath = '';
+    if (log) log('[gitee] 未生成 ' + MANIFEST_ASSET + ': ' + (error && error.message ? error.message : String(error)));
+  }
   // SHA256SUMS.txt 放在最后上传：附件列表出现校验文件时，所有安装包都已就位。
-  const files = entries.concat([{
+  const files = entries.concat(manifest ? [{
+    name: MANIFEST_ASSET,
+    path: manifestPath,
+    size: fs.statSync(manifestPath).size,
+  }] : []).concat([{
     name: CHECKSUM_ASSET,
     path: checksumPath,
     size: fs.statSync(checksumPath).size,
   }]);
-  return { files, entries, localUsed, cachedUsed, downloaded, pendingDownloads, checksumPath };
+  return { files, entries, localUsed, cachedUsed, downloaded, pendingDownloads, checksumPath, manifestPath };
 }
 
 function runGit(args, { cwd = ROOT, env = process.env } = {}) {
@@ -681,6 +718,7 @@ function readLocalReleaseNotes(version, rootDir = ROOT) {
 }
 
 async function main(argv = process.argv.slice(2), deps = {}) {
+  enableSystemCertificates();
   const log = deps.log || ((line) => console.log(line));
   const errorLog = deps.errorLog || ((line) => console.error(line));
   const fetchImpl = deps.fetchImpl || fetch;

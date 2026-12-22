@@ -123,6 +123,28 @@ test('401 自愈：续期失败保留需要重新登录标记，非 401 错误�
   assert.equal(other.isTokenRejected('u3'), false);
 });
 
+test('401 自愈：已持久化吊销（同签名）的备份绝不再重放刷新请求', async () => {
+  let refreshCalls = 0;
+  const box = retrySandbox({ root: { auth: { accessToken: 'fresh-token' } } }, {
+    persistedAccountRejection: () => ({ authRejected: true, rejectedAt: Date.now() }),
+    accountBackupFile: () => 'fixture.info',
+    accountBackupSignature: () => 'sig:1',
+    refreshAccountBackupToken: async () => {
+      refreshCalls += 1;
+      return { root: { auth: { accessToken: 'fresh-token' } } };
+    },
+  });
+  let calls = 0;
+  const error = await box.withAccountAuthRetry('u4', 'dead-token', async () => {
+    calls += 1;
+    throw expiredError();
+  }).then(() => null, (thrown) => thrown);
+  assert.ok(error && error.expired);
+  assert.equal(calls, 1, '吊销后不能拿死 token 反复打官方接口');
+  assert.equal(refreshCalls, 0, '已吊销备份绝不能重放刷新请求（会触发账号级连坐吊销）');
+  assert.equal(box.isTokenRejected('u4'), true, '保留需要重新登录标记');
+});
+
 test('另一产品重新登录并镜像新备份后，内存里的 401 拒绝立即失效', async () => {
   let signature = 't1:100';
   const box = retrySandbox({ error: 'refresh-rejected' }, {

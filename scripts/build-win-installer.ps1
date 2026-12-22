@@ -32,6 +32,10 @@ $buildProduct = $buildProducts.PSObject.Properties[$Profile].Value
 if (-not $buildProduct) { throw "Unknown build profile: $Profile" }
 $productName = $buildProduct.productName
 $packageName = $buildProduct.packageName
+# 发布资产文件名用统一后缀的产品名（WorkDaddy-CN / WorkDaddy-AI / CodeDaddy-CN /
+# CodeDaddy-AI）：与 packageName 同源，只是大写展示；包内身份与图标文件名继续用 packageName。
+$assetPrefix = $buildProduct.assetPrefix
+if (-not $assetPrefix) { throw 'BUILD_PRODUCTS is missing assetPrefix.' }
 $startDescription = ('立即打开 ' + $productName)
 $appGuid = if ($Profile -eq 'codebuddy-cn') {
   '{{563ABF72-E1F4-4C60-8C6A-B485CC4C5561}'
@@ -117,6 +121,7 @@ try {
     "/DProfileId=$Profile",
     "/DProductName=$productName",
     "/DPackageName=$packageName",
+    "/DAssetPrefix=$assetPrefix",
     "/DStartDescription=$startDescription",
     "/DAppGuid=$appGuid",
     "/DStageRoot=$stageRoot",
@@ -127,28 +132,19 @@ try {
   )
   & $IsccPath @args
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
-  $setup = Join-Path $OutputDirectory ("$packageName-Setup-$version.exe")
+  $setup = Join-Path $OutputDirectory ("$assetPrefix-Setup-$version.exe")
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -le 0) {
     throw "Setup artifact is missing or empty: $setup"
   }
   Write-Host "Created $setup"
   # Setup.exe 只安装 scripts/ 与原生启动器；便携标记和启动/停止脚本留在 ZIP 中。
-  $portable = Join-Path $OutputDirectory ("$packageName-Portable-$version.zip")
+  # 便携包与安装包共用同一资产前缀，不生成小写包名或别名副本。
+  $portable = Join-Path $OutputDirectory ("$assetPrefix-Portable-$version.zip")
   Move-Item -LiteralPath $zipPath -Destination $portable -Force
   if (-not (Test-Path -LiteralPath $portable -PathType Leaf) -or (Get-Item -LiteralPath $portable).Length -le 0) {
     throw "Portable artifact is missing or empty: $portable"
   }
   Write-Host "Created $portable"
-  # 5.2.0.7 起资产名改为小写包名；已安装的旧版 AI/CN 只认带连字符的旧名。
-  # 同时发布旧名别名，保证旧客户端也能自动升级到新版本。
-  $legacyPrefix = @{ 'workdaddyai' = 'WorkDaddy-AI'; 'codedaddycn' = 'CodeDaddy-CN' }[$packageName]
-  if ($legacyPrefix) {
-    $legacySetup = Join-Path $OutputDirectory ("$legacyPrefix-Setup-$version.exe")
-    $legacyPortable = Join-Path $OutputDirectory ("$legacyPrefix-Portable-$version.zip")
-    Copy-Item -LiteralPath $setup -Destination $legacySetup -Force
-    Copy-Item -LiteralPath $portable -Destination $legacyPortable -Force
-    Write-Host "Created legacy aliases $legacySetup / $legacyPortable"
-  }
 } finally {
   if (Test-Path -LiteralPath $stageRoot) {
     Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue

@@ -23,6 +23,7 @@ const {
   expectedAssetUrl,
   redact,
   describeError,
+  enableSystemCertificates,
   uploadAttachment,
   checkSyncNeeded,
   expectedAssetsFromJson,
@@ -49,30 +50,27 @@ const TAG = 'v' + VERSION;
 
 // 与 GitHub Release 实际资产同名，用来验证筛选与配额口径。
 const ALL_ASSETS = [
-  'workdaddy-Setup-5.2.0.10.exe',
-  'workdaddy-Portable-5.2.0.10.zip',
-  'workdaddyai-Setup-5.2.0.10.exe',
-  'workdaddyai-Portable-5.2.0.10.zip',
-  'codedaddycn-Setup-5.2.0.10.exe',
-  'codedaddycn-Portable-5.2.0.10.zip',
-  'codedaddy-Setup-5.2.0.10.exe',
-  'codedaddy-Portable-5.2.0.10.zip',
+  'WorkDaddy-CN-Setup-5.2.0.10.exe',
+  'WorkDaddy-CN-Portable-5.2.0.10.zip',
   'WorkDaddy-AI-Setup-5.2.0.10.exe',
   'WorkDaddy-AI-Portable-5.2.0.10.zip',
   'CodeDaddy-CN-Setup-5.2.0.10.exe',
   'CodeDaddy-CN-Portable-5.2.0.10.zip',
-  'WorkDaddy_5.2.0.10_amd64.deb',
-  'WorkDaddy_5.2.0.10_arm64.deb',
+  'CodeDaddy-AI-Setup-5.2.0.10.exe',
+  'CodeDaddy-AI-Portable-5.2.0.10.zip',
+  'WorkDaddy-CN_5.2.0.10_amd64.deb',
+  'WorkDaddy-CN_5.2.0.10_arm64.deb',
   'WorkDaddy-AI_5.2.0.10_amd64.deb',
   'WorkDaddy-AI_5.2.0.10_arm64.deb',
-  'CodeDaddy_5.2.0.10_amd64.deb',
-  'CodeDaddy_5.2.0.10_arm64.deb',
   'CodeDaddy-CN_5.2.0.10_amd64.deb',
   'CodeDaddy-CN_5.2.0.10_arm64.deb',
-  'workdaddy-5.2.0.10.dmg',
-  'workdaddyai-5.2.0.10.dmg',
-  'codedaddycn-5.2.0.10.dmg',
-  'codedaddy-5.2.0.10.dmg',
+  'CodeDaddy-AI_5.2.0.10_amd64.deb',
+  'CodeDaddy-AI_5.2.0.10_arm64.deb',
+  'workdaddy-cn-5.2.0.10.dmg',
+  'workdaddy-ai-5.2.0.10.dmg',
+  'codedaddy-cn-5.2.0.10.dmg',
+  'codedaddy-ai-5.2.0.10.dmg',
+  'update-manifest.json',
   CHECKSUM_ASSET,
 ];
 
@@ -103,12 +101,14 @@ test('Gitee 下载地址与 daemon 的更新口径逐字一致', () => {
 
 test('Windows 资产筛选只取本版本的 Setup/Portable 与校验文件', () => {
   const selected = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows' });
-  assert.equal(selected.uploads.length, 13, '12 个 Windows 资产加 SHA256SUMS.txt');
-  const windows = selected.uploads.filter((name) => name !== CHECKSUM_ASSET);
-  assert.equal(windows.length, 12);
+  assert.equal(selected.uploads.length, 10, '8 个 Windows 资产加 SHA256SUMS.txt 与 update-manifest.json');
+  const windows = selected.uploads.filter((name) => name !== CHECKSUM_ASSET && name !== 'update-manifest.json');
+  assert.equal(windows.length, 8);
   for (const name of windows) {
     assert.match(name, /-(?:Setup|Portable)-5\.2\.0\.10\.(?:exe|zip)$/i);
   }
+  assert.ok(selected.uploads.includes('update-manifest.json'), '更新清单必须随镜像上传');
+  assert.equal(isManagedAssetName('update-manifest.json', VERSION), true, '更新清单是受管附件，清理旧版本时不能漏删');
   assert.ok(!selected.uploads.some((name) => name.endsWith('.deb') || name.endsWith('.dmg')));
   // 便携包是 zip，Gitee 自动追加的源码包也是 zip，不能靠扩展名区分，
   // 只能靠名字模式；这里确认没有被放进来。
@@ -121,7 +121,7 @@ test('Linux 与 macOS 平台可以单独开启', () => {
   const mac = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'macos' });
   assert.equal(mac.uploads.filter((name) => name.endsWith('.dmg')).length, 4);
   const all = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows,linux,macos' });
-  assert.equal(all.uploads.length, 25);
+  assert.equal(all.uploads.length, 22);
 });
 
 test('其它版本与未知文件不会被误传', () => {
@@ -137,7 +137,7 @@ test('其它版本与未知文件不会被误传', () => {
   assert.ok(selected.ignored.includes('M87shaonv-workdaddy-M87-v5.2.0.10.zip'));
 });
 
-test('全量镜像必然超配额，必须在传之前失败', () => {
+test('配额守卫按实际体积拦截超额上传', () => {
   // 按 GitHub 实际体积估算：Setup 29MB、Portable 41MB、deb 35MB、dmg 79MB。
   const files = ALL_ASSETS.map((name) => ({
     name,
@@ -147,17 +147,19 @@ test('全量镜像必然超配额，必须在传之前失败', () => {
           : name.includes('-Portable-') ? 41 * 1024 * 1024
             : 4096,
   }));
-  assert.throws(() => assertBudget(files), (error) => error.quota === true && /附件预算/.test(error.message));
+  // 三平台 20 个包约 876MB，落在 900MB 默认预算内；预算收紧或旧版本附件叠加时必须拦截。
+  assert.ok(assertBudget(files) < 900 * 1024 * 1024, '三平台全量必须留在 900MB 默认预算内');
+  assert.throws(() => assertBudget(files, 600 * 1024 * 1024), (error) => error.quota === true && /附件预算/.test(error.message));
 
   const windows = files.filter((file) => isManagedAssetName(file.name, VERSION) &&
     (file.name === CHECKSUM_ASSET || !file.name.endsWith('.deb')) && !file.name.endsWith('.dmg'));
-  assert.ok(assertBudget(windows) < 500 * 1024 * 1024, 'Windows 12 个资产必须落在 500MB 以内');
+  assert.ok(assertBudget(windows) < 300 * 1024 * 1024, 'Windows 8 个资产必须落在 300MB 以内');
 
-  // 现在的镜像范围：Windows 12 个加 macOS 4 个 dmg，必须还能通过预算校验。
+  // 现在的镜像范围：Windows 8 个加 macOS 4 个 dmg，必须还能通过预算校验。
   const mirrored = files.filter((file) => isManagedAssetName(file.name, VERSION) && !file.name.endsWith('.deb'));
   const mirroredBytes = assertBudget(mirrored);
-  assert.ok(mirroredBytes > 600 * 1024 * 1024, 'Windows 加 macOS 合计应超过 600MB');
-  assert.ok(mirroredBytes < 800 * 1024 * 1024, 'Windows 加 macOS 合计必须留在 1GB 配额的安全区');
+  assert.ok(mirroredBytes > 550 * 1024 * 1024, 'Windows 加 macOS 合计应超过 550MB');
+  assert.ok(mirroredBytes < 650 * 1024 * 1024, 'Windows 加 macOS 合计必须留在 1GB 配额的安全区');
 
   assert.throws(
     () => assertBudget([{ name: 'workdaddy-Portable-5.2.0.10.zip', size: 120 * 1024 * 1024 }]),
@@ -577,7 +579,7 @@ test('CI 发布链不再同步 Gitee，改由本地脚本上传', () => {
 test('脚本默认值说明配额取舍', () => {
   const source = readSource('scripts/gitee-release-sync.js');
   assert.match(source, /单仓库附件总量 1GB/, '必须写明 Gitee 配额事实');
-  assert.match(source, /1\.02GB/, '必须写明三平台全量超配额');
+  assert.match(source, /0\.89GB/, '必须写明三平台全量体积与配额余量');
   assert.match(source, /GITEE_TOKEN/, '令牌来源必须写明');
 });
 
@@ -616,6 +618,27 @@ test('真实上传走流式 multipart，不受内置 fetch 5 分钟超时限制'
   assert.match(text, /name="access_token"\r\n\r\ntest-token/);
   assert.match(text, /name="file"; filename="workdaddy-Portable-5\.2\.0\.10\.zip"/);
   assert.ok(received.body.includes(payload), '文件内容必须完整流式写入');
+});
+
+test('本机系统根证书并入默认信任列表，旧版 Node 或接口异常时静默跳过', () => {
+  let applied = null;
+  const fakeTls = {
+    getCACertificates: (type) => (type === 'system' ? ['SYSTEM-CA', 'DUP'] : ['DEFAULT-CA', 'DUP']),
+    setDefaultCACertificates: (certs) => { applied = certs; },
+  };
+  assert.equal(enableSystemCertificates(fakeTls), true);
+  assert.deepEqual(applied, ['DEFAULT-CA', 'DUP', 'SYSTEM-CA']);
+
+  assert.equal(enableSystemCertificates({}), false, '缺少系统证书 API 的 Node 不能报错');
+  assert.equal(enableSystemCertificates({
+    getCACertificates: () => [],
+    setDefaultCACertificates: () => { throw new Error('unsupported'); },
+  }), false, '设置失败时保持内置证书列表不变');
+
+  const local = readSource('scripts/gitee-publish-local.js');
+  const sync = readSource('scripts/gitee-release-sync.js');
+  assert.match(local, /enableSystemCertificates\(\)/, '本地发布入口必须启用系统根证书');
+  assert.match(sync, /enableSystemCertificates\(\)/, '同步脚本独立运行时必须启用系统根证书');
 });
 
 test('describeError 展开 fetch failed 的底层原因', () => {

@@ -526,6 +526,16 @@ test('三选一卡片的 session/off 走 POST 路径，不经 setSyncMode', () =
   assert.ok(!body.includes('confirmSyncMode'), '卡片不得重复确认弹窗');
 });
 
+test('首次进入只保留三选一卡片，旧单开关初始化弹窗已移除', () => {
+  const injectSource = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(injectSource, /data-sync-choice="pool"[\s\S]*data-sync-choice="session"[\s\S]*data-sync-choice="off"/, '会话页必须提供共享池/同步会话/暂不开启三选一');
+  // 旧版单开关弹窗会在面板首次打开时盖住三选一卡片，新建 profile（如国际版首次启动）
+  // 因为没有旧 localStorage 标记就会看到它，而老 profile 早已写过标记所以看不见。
+  for (const legacy of ['openInitialAutoCopyAllModal', 'wbs-initial-auto-copy-all-mask', 'wbs-initial-sync-modal', 'WBS_INITIAL_AUTO_COPY_ALL_KEY']) {
+    assert.ok(!injectSource.includes(legacy), '旧初始化弹窗残留必须移除: ' + legacy);
+  }
+});
+
 test('共享池档隐藏目标账号入口，只有同步会话档显示', () => {
   const injectSource = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
   // 真实故障：区块曾经写了 hidden，但容器是 display:flex，压过 UA 的 [hidden]{display:none}，

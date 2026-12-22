@@ -18,6 +18,34 @@ function taskAccountUids(task) {
   return [...new Set(raw.map(cleanUid).filter(Boolean))];
 }
 
+/** legacy：历史任务没有范围字段；global：显式 [] 表示不限账号；scoped：限定账号列表。 */
+function taskAccountScopeKind(task) {
+  const raw = task && task[ACCOUNT_SCOPE_KEY];
+  if (!Array.isArray(raw)) return 'legacy';
+  return taskAccountUids(task).length ? 'scoped' : 'global';
+}
+
+function isExplicitGlobalTask(task) {
+  return taskAccountScopeKind(task) === 'global';
+}
+
+/**
+ * 规范化 API 显式传入的账号范围：未传返回 provided:false；[] 表示全局；
+ * 非空数组逐项清洗去重；非数组或非法 UID 明确报错。
+ */
+function normalizeAccountScopeInput(raw) {
+  if (raw === undefined) return { provided: false, uids: [] };
+  if (!Array.isArray(raw)) throw new Error('适用账号必须是账号 UID 数组');
+  if (raw.length > 200) throw new Error('适用账号数量不能超过 200 个');
+  const uids = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !cleanUid(item)) throw new Error('适用账号 UID 格式无效');
+    const uid = cleanUid(item);
+    if (!uids.includes(uid)) uids.push(uid);
+  }
+  return { provided: true, uids };
+}
+
 function taskVisibleToAccount(task, uid) {
   const scope = taskAccountUids(task);
   // Tasks written before account-aware syncing are intentionally global.
@@ -27,9 +55,34 @@ function taskVisibleToAccount(task, uid) {
 function scopeTaskToAccount(task, uid) {
   const accountUid = cleanUid(uid);
   if (!accountUid) return task;
-  const scope = taskAccountUids(task) || [];
-  if (scope.includes(accountUid)) return task;
-  return { ...task, [ACCOUNT_SCOPE_KEY]: [...scope, accountUid] };
+  const scope = taskAccountUids(task);
+  // 显式 [] 是用户选择的全局任务，不能被同步或默认保存逻辑改成绑定账号。
+  if (scope && !scope.length) return task;
+  if (scope && scope.includes(accountUid)) return task;
+  return { ...task, [ACCOUNT_SCOPE_KEY]: [...(scope || []), accountUid] };
+}
+
+/**
+ * POST /api/automations 保存时的范围决策：
+ * - 显式传入字段：按传入值保存（[] 即全局，非空为清洗后的账号列表）；
+ * - 未传且更新已有任务：保留原任务范围（历史无字段仍保持无字段）；
+ * - 未传且新建任务：沿用旧行为绑定当前账号，账号未知时不写入范围。
+ */
+function applyTaskAccountScopeForSave(task, existingTask, currentUid, scopeInput) {
+  const result = { ...task };
+  if (scopeInput && scopeInput.provided) {
+    result[ACCOUNT_SCOPE_KEY] = scopeInput.uids.slice();
+    return result;
+  }
+  if (existingTask) {
+    if (Array.isArray(existingTask[ACCOUNT_SCOPE_KEY])) {
+      result[ACCOUNT_SCOPE_KEY] = existingTask[ACCOUNT_SCOPE_KEY].slice();
+    } else {
+      delete result[ACCOUNT_SCOPE_KEY];
+    }
+    return result;
+  }
+  return scopeTaskToAccount(result, currentUid);
 }
 
 function isScheduledTask(task) {
@@ -143,11 +196,13 @@ function syncAutomationsToAccount(dataDir, sourceUid, targetUid) {
     if (!isScheduledTask(task) || builtinIds.has(String(task.id || ''))) return task;
     // Tasks created before account-aware syncing had no scope. Treat the first
     // explicit sync as the user's request to bind that legacy task to the
-    // source and destination accounts; built-ins remain global.
-    if (!scope || !scope.length) {
+    // source and destination accounts; built-ins and explicit global [] stay global.
+    if (!scope) {
       copied++;
       return scopeTaskToAccount(scopeTaskToAccount(task, source), target);
     }
+    // Explicit [] means global: visible to every account, never bind or copy it.
+    if (!scope.length) return task;
     if (!scope.includes(source)) return task;
     if (scope.includes(target)) { skipped++; return task; }
     copied++;
@@ -209,6 +264,10 @@ module.exports = {
   ACCOUNT_SCOPE_KEY,
   cleanUid,
   taskAccountUids,
+  taskAccountScopeKind,
+  isExplicitGlobalTask,
+  normalizeAccountScopeInput,
+  applyTaskAccountScopeForSave,
   taskVisibleToAccount,
   isScheduledTask,
   scopeTaskToAccount,
