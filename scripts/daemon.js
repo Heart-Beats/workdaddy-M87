@@ -23589,13 +23589,11 @@ function handleApi(req, res) {
 
   if (req.method === 'POST' && p === '/api/client-launch-settings') {
     return readBody(req).then((body) => {
-      if (process.platform !== 'win32' || !PROFILE.capabilities.softwareRendering || !body || typeof body.softwareRendering !== 'boolean') {
-        return json(res, 400, { ok: false, error: '当前客户端不支持软件渲染设置' });
-      }
       try {
         return json(res, 200, { ok: true, ...setClientLaunchSettings(DATA_DIR, PROFILE.id, body, process.platform) });
-      } catch (_) {
-        return json(res, 500, { ok: false, error: '保存软件渲染设置失败 请重试' });
+      } catch (error) {
+        if (error && error.statusCode === 400) return json(res, 400, { ok: false, error: error.message });
+        return json(res, 500, { ok: false, error: '保存设置失败 请重试' });
       }
     });
   }

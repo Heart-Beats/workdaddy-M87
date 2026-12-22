@@ -33165,6 +33165,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             '<div class="wbs-pcard-sub" id="wbs-rendering-help">关闭硬件加速并使用软件渲染 可能降低性能 保存后请完全退出 ' + esc(CAPS.clientName || 'WorkBuddy AI') + ' 再通过 ' + esc(WBS_BRAND) + ' 启动 关闭此开关可恢复默认</div>' +
             '<div class="wbs-pcard-sub" id="wbs-rendering-status" role="status" aria-live="polite">正在读取设置</div>' +
           '</div>' : '') +
+        (WBS_PLATFORM === 'win32' ?
+          '<div class="wbs-pcard wbs-settings-card wbs-throttling-card">' +
+            '<div class="wbs-settings-row"><label class="wbs-pcard-title" for="wbs-background-throttling">后台保持活跃</label>' +
+              '<label class="wbs-switch wbs-telemetry-switch"><input type="checkbox" id="wbs-background-throttling" aria-label="后台保持活跃" aria-describedby="wbs-throttling-help" disabled><span class="wbs-switch-slider"></span></label>' +
+            '</div>' +
+            '<div class="wbs-pcard-sub" id="wbs-throttling-help">窗口隐藏或屏幕熄灭时仍保持定时器和页面活跃 可能增加耗电 关闭此开关可恢复默认</div>' +
+            '<div class="wbs-pcard-sub" id="wbs-throttling-status" role="status" aria-live="polite">正在读取设置</div>' +
+          '</div>' : '') +
         '<div class="wbs-pcard wbs-monitor-log-card" id="wbs-monitor-log-card"' + (hiddenToolsUnlocked ? '' : ' style="display:none"') + '>' +
           '<div class="wbs-telemetry-head">' +
             '<div class="wbs-telemetry-label"><span class="wbs-pcard-title">会话监听日志</span><span class="wbs-pcard-sub">仅保存在当前页面内存</span></div>' +
@@ -33664,34 +33672,47 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     }
 
     function wireClientLaunchSettings() {
-      var toggle = aboutPane.querySelector('#wbs-software-rendering');
-      var status = aboutPane.querySelector('#wbs-rendering-status');
-      if (!toggle || !status) return;
-      var saved = false;
-      api('/api/client-launch-settings').then(function (data) {
-        saved = data.softwareRendering === true;
-        toggle.checked = saved;
-        toggle.disabled = data.supported !== true;
-        status.textContent = '';
-      }).catch(function () {
-        status.textContent = '设置读取失败 请重新打开面板';
+      var controls = [];
+      var renderingToggle = aboutPane.querySelector('#wbs-software-rendering');
+      var renderingStatus = aboutPane.querySelector('#wbs-rendering-status');
+      if (renderingToggle && renderingStatus) {
+        controls.push({ toggle: renderingToggle, status: renderingStatus, field: 'softwareRendering', supportedField: 'softwareRenderingSupported', saved: false });
+      }
+      var throttlingToggle = aboutPane.querySelector('#wbs-background-throttling');
+      var throttlingStatus = aboutPane.querySelector('#wbs-throttling-status');
+      if (throttlingToggle && throttlingStatus) {
+        controls.push({ toggle: throttlingToggle, status: throttlingStatus, field: 'backgroundThrottling', supportedField: 'backgroundThrottlingSupported', saved: false });
+      }
+      if (!controls.length) return;
+      function applySettings(data) {
+        controls.forEach(function (control) {
+          control.saved = data && data[control.field] === true;
+          control.toggle.checked = control.saved;
+          control.toggle.disabled = !data || data[control.supportedField] !== true;
+          control.status.textContent = '';
+        });
+      }
+      api('/api/client-launch-settings').then(applySettings).catch(function () {
+        controls.forEach(function (control) { control.status.textContent = '设置读取失败 请重新打开面板'; });
       });
-      toggle.addEventListener('change', function () {
-        var next = toggle.checked;
-        toggle.disabled = true;
-        status.textContent = '保存中';
-        api('/api/client-launch-settings', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ softwareRendering: next }),
-        }).then(function (data) {
-          saved = data.softwareRendering === true;
-          toggle.checked = saved;
-          toggle.disabled = data.supported !== true;
-          status.textContent = '已保存 下次通过 ' + WBS_BRAND + ' 启动时生效';
-        }).catch(function () {
-          toggle.checked = saved;
-          toggle.disabled = false;
-          status.textContent = '设置保存失败 请重试';
+      controls.forEach(function (control) {
+        control.toggle.addEventListener('change', function () {
+          var next = control.toggle.checked;
+          control.toggle.disabled = true;
+          control.status.textContent = '保存中';
+          var body = {};
+          body[control.field] = next;
+          api('/api/client-launch-settings', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }).then(function (data) {
+            applySettings(data);
+            control.status.textContent = '已保存 下次通过 ' + WBS_BRAND + ' 启动时生效';
+          }).catch(function () {
+            control.toggle.checked = control.saved === true;
+            control.toggle.disabled = false;
+            control.status.textContent = '设置保存失败 请重试';
+          });
         });
       });
     }
@@ -42718,10 +42739,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 语言切换 Segmented：复用主题/会话页的分段外观（theme-seg 容器 + sess-seg-btn 按钮）
     '.wbs-language-card .wbs-settings-row{justify-content:space-between}',
     '.wbs-language-card .wbs-pcard-title{margin-bottom:0}',
-    '.wbs-rendering-card .wbs-pcard-title{margin-bottom:0;min-width:0}',
+    '.wbs-rendering-card .wbs-pcard-title,.wbs-throttling-card .wbs-pcard-title{margin-bottom:0;min-width:0}',
     '.wbs-storage-card .wbs-settings-row{margin-bottom:0}.wbs-storage-topline{display:flex;align-items:center;justify-content:space-between;gap:8px}.wbs-storage-title{font-size:12px;line-height:1.4;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-storage-card #wbs-storage-manage{min-width:0;padding:2px 10px;font-size:11px}.wbs-storage-barline{display:flex;align-items:center;gap:6px;margin-top:4px}.wbs-storage-refresh{display:inline-flex;align-items:center;justify-content:center;width:18px;height:18px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--wb-color-text-tertiary,#999);cursor:pointer;flex:0 0 auto}.wbs-storage-refresh:hover{color:var(--wb-color-text-secondary,#666);background:var(--wb-bg-hover,#f5f5f5)}.wbs-storage-refresh:disabled{cursor:default;opacity:.6}.wbs-storage-refresh.is-busy svg{animation:wbs-storage-spin .8s linear infinite}@keyframes wbs-storage-spin{to{transform:rotate(360deg)}}.wbs-storage-total{font-size:14px;line-height:1.3;font-weight:700;letter-spacing:-.01em;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums;margin-top:1px}.wbs-storage-breakdown{margin-top:4px}.wbs-storage-pct{font-size:11px;line-height:1.5;color:var(--wb-color-text-secondary,#666)}.wbs-storage-bar{display:flex;height:6px;width:176px;min-width:0;max-width:100%;flex:0 1 auto;border-radius:999px;overflow:hidden;background:var(--wb-bg-tertiary,#eef0f3)}.wbs-storage-seg{display:block;height:100%;width:0;flex:0 0 auto;transition:width .25s ease}.wbs-seg-temp,.wbs-leg-temp .wbs-storage-dot{background:#9cc3f2}.wbs-seg-logs,.wbs-leg-logs .wbs-storage-dot{background:#f3cc8f}.wbs-seg-backups,.wbs-leg-backups .wbs-storage-dot{background:#9fd9b8}.wbs-seg-client,.wbs-leg-client .wbs-storage-dot{background:#c9b8e8}.wbs-storage-legend{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11px;line-height:1.35;color:var(--wb-color-text-secondary,#666)}.wbs-storage-leg{display:inline-flex;align-items:center;gap:5px;white-space:nowrap;font-variant-numeric:tabular-nums;transition:opacity .2s ease}.wbs-storage-dot{width:7px;height:7px;border-radius:50%;flex:0 0 auto}.wbs-storage-leg-val{color:var(--wb-color-text-primary,#1f1f1f);font-weight:600}',
     '.wbs-storage-item{border-top:1px solid var(--wb-border-subtle,#f0f0f0);margin-top:6px;padding-top:6px}.wbs-storage-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:0}.wbs-storage-name{font-size:12px;font-weight:600;color:var(--wb-color-text-primary)}.wbs-storage-tag{font-size:11px;color:var(--wb-color-text-tertiary)}.wbs-storage-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.wbs-storage-actions .wbs-modal-btn{white-space:nowrap}.wbs-storage-item .wbs-pcard-sub{margin-top:2px;line-height:1.5;font-size:12px;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}.wbs-storage-retry{font-size:11px;line-height:1.4;padding:0 4px;border:0;background:none;color:var(--wb-color-text-secondary,#666);cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}.wbs-storage-retry:hover{color:var(--wb-color-text-primary,#222)}.wbs-storage-retry:focus-visible,.wbs-storage-link:focus-visible,.wbs-storage-refresh:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary));outline-offset:2px}.wbs-storage-link{font-size:11px;line-height:1.4;padding:0;border:0;background:none;color:var(--wb-accent-primary,var(--wb-color-text-primary));cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}.wbs-storage-manage-mask{padding:12px;box-sizing:border-box;pointer-events:auto}.wbs-modal.wbs-storage-manage-modal{width:min(420px,100%);max-height:100%;padding:0;display:flex;flex-direction:column;overflow:hidden}.wbs-storage-manage-head{position:relative;display:flex;align-items:center;justify-content:center;padding:13px 44px 8px;flex:0 0 auto}.wbs-storage-manage-title{margin:0;font-size:13px;line-height:1.4;font-weight:700;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-storage-manage-close{position:absolute;right:8px;top:7px;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--wb-color-text-secondary,#666);cursor:pointer;font-size:18px;line-height:1}.wbs-storage-manage-close:hover{background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-primary,#1f1f1f)}.wbs-storage-manage-close:focus-visible,.wbs-storage-manage-actions .wbs-modal-btn:focus-visible{outline:2px solid var(--wb-accent-primary,var(--wb-color-text-primary));outline-offset:2px}.wbs-storage-manage-body{padding:0 16px 4px;overflow-y:auto;min-height:0}.wbs-storage-manage-row{padding:9px 0;border-top:1px solid var(--wb-border-subtle,#f0f0f0)}.wbs-storage-manage-row:first-child{border-top:0;padding-top:3px}.wbs-storage-manage-rowhead{display:flex;align-items:center;justify-content:space-between;gap:10px}.wbs-storage-manage-name{font-size:12px;line-height:1.4;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f)}.wbs-storage-manage-actions{display:flex;align-items:center;gap:8px;flex:0 0 auto}.wbs-storage-manage-actions .wbs-modal-btn{min-width:0;padding:3px 10px;font-size:11px;line-height:1.2}.wbs-storage-manage-actions .wbs-modal-btn:disabled{opacity:.5;cursor:default}.wbs-storage-manage-size{margin-top:1px;font-size:14px;line-height:1.3;font-weight:700;letter-spacing:-.01em;color:var(--wb-color-text-primary,#1f1f1f);font-variant-numeric:tabular-nums}.wbs-storage-manage-row .wbs-pcard-sub{margin-top:2px;line-height:1.5;font-size:12px;color:var(--wb-color-text-secondary,#666);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}',
-    '.wbs-rendering-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}',
+    '.wbs-rendering-card .wbs-pcard-sub,.wbs-throttling-card .wbs-pcard-sub{margin-top:6px;line-height:1.6;color:var(--wb-color-text-secondary);white-space:normal;overflow-wrap:anywhere;text-wrap:pretty}',
     '.wbs-lang-seg{flex:0 0 auto;width:auto;margin-bottom:0}',
     '.wbs-lang-seg .wbs-sess-seg-btn{padding:6px 14px}',
     '.wbs-head{display:flex;flex:0 0 auto;align-items:center;justify-content:space-between;padding:12px 16px 10px;border-bottom:1px solid var(--wb-border-subtle,#f0f0f0);background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 30%,transparent)}',
