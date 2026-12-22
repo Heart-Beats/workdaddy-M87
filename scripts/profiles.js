@@ -3,7 +3,13 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { readWorkBuddyTarget } = require('./workbuddy-target.js');
+const {
+  readWorkBuddyTarget,
+  officialBinaryNames,
+  officialProfileDefaults,
+  officialProfilePaths,
+  resolveWorkBuddyAuthFile,
+} = require('./workbuddy-target.js');
 
 // 注意：此处用 plat 而非 platform，避免与 getProfile 内部的 platform 字符串参数混淆
 const plat = require('./platform.js');
@@ -57,52 +63,56 @@ function sharedDataDir() {
   return path.join(appSupport, 'WorkDaddy');
 }
 
-// WorkBuddy 5.13 起把登录凭据从 CodeBuddyExtension 目录迁移到数据根的 auth/ 下
-// （迁移时留下 <文件名>.migrated 标记），之后官方只读写新位置。继续写旧文件会出现
-// 「面板显示切换成功、客户端账号没变」，而会话归属已迁到目标账号，用户看到会话全部消失。
-// 新位置有文件或迁移标记时优先新位置；未迁移的旧版客户端继续使用旧路径。
-function resolveWorkBuddyAuthFile(dataRoot, legacyFile) {
-  const candidate = path.join(dataRoot, 'auth', path.basename(legacyFile));
-  try {
-    if (fs.existsSync(candidate) || fs.existsSync(candidate + '.migrated')) return candidate;
-  } catch (_) { /* 目录不可读时按旧路径处理 */ }
-  return legacyFile;
-}
+// WorkBuddy 官方 profile 的进程名、数据根、认证文件与 API host 统一来自
+// workbuddy-target.js，安装器与运行时共用同一份定义，避免两处路径规则漂移。
+const officialPathOptions = {
+  platform: process.platform,
+  home,
+  localAppData: localSupport,
+  xdgDataHome: localSupport,
+};
+const workbuddyCnPaths = officialProfilePaths('workbuddy-cn', officialPathOptions);
+const workbuddyAiPaths = officialProfilePaths('workbuddy-ai', officialPathOptions);
+const workbuddyCnDefaults = officialProfileDefaults('workbuddy-cn');
+const workbuddyAiDefaults = officialProfileDefaults('workbuddy-ai');
 
 const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
-    appPath: appPath('WorkBuddy'),
+    appPath: appPath('WorkBuddy', officialBinaryNames('workbuddy-cn')[0]),
     // Electron 真正的进程是可执行目录里的 WorkBuddy-app.exe（启动桩不响应 CDP）；
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
-    binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
-    dataRoot: path.join(home, '.workbuddy'),
-    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy'), path.join(extensionAuth, 'workbuddy-desktop.info')),
-    sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
-    modelsFile: path.join(home, '.workbuddy', 'models.json'),
+    binaryNames: officialBinaryNames('workbuddy-cn'),
+    dataRoot: workbuddyCnPaths.dataRoot,
+    authFile: workbuddyCnPaths.authFile,
+    sessionDb: workbuddyCnPaths.sessionDb,
+    modelsFile: workbuddyCnPaths.modelsFile,
     // billing/积分/签到 API host（国际版为 www.workbuddy.ai）
-    apiHost: 'https://www.codebuddy.cn',
+    apiHost: workbuddyCnDefaults.apiHost,
     // 无感登录与 token 换发必须走官方 WorkBuddy 登录域：宿主只刷新 workbuddy.cn
     // 签发的 auth.domain，拿 codebuddy.cn 的凭据写入宿主后几分钟就会判失效退出。
     authApiHost: 'https://www.workbuddy.cn',
     tokenRefreshApiHost: 'https://www.workbuddy.cn',
-    targetHints: ['workbuddy'],
+    // 宿主只刷新自身登录域签发的凭据；同区域旧 codebuddy.cn 凭据继续兼容。
+    hostAuthHosts: ['www.workbuddy.cn', 'www.codebuddy.cn', 'copilot.tencent.com'],
+    targetHints: workbuddyCnDefaults.targetHints,
   },
   'workbuddy-ai': {
     id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddyai', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
-    appPath: appPath('WorkBuddy AI', 'WorkBuddyAI.exe', 'WorkBuddyAI'),
+    appPath: appPath('WorkBuddy AI', officialBinaryNames('workbuddy-ai')[0], 'WorkBuddyAI'),
     // 国际版安装器进程名可能是 WorkBuddyAI.exe，Electron 实体进程是 WorkBuddyAI-app.exe；
     // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
-    binaryNames: ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe'],
-    dataRoot: path.join(home, '.workbuddy-ai'),
-    authFile: resolveWorkBuddyAuthFile(path.join(home, '.workbuddy-ai'), path.join(extensionAuth, 'workbuddy-desktop-ai.info')),
-    sessionDb: path.join(home, '.workbuddy-ai', 'workbuddy.db'),
+    binaryNames: officialBinaryNames('workbuddy-ai'),
+    dataRoot: workbuddyAiPaths.dataRoot,
+    authFile: workbuddyAiPaths.authFile,
+    sessionDb: workbuddyAiPaths.sessionDb,
     // 模型配置文件：国际版用 ~/.workbuddy-ai/models.json，国内版用 ~/.workbuddy/models.json，
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
-    modelsFile: path.join(home, '.workbuddy-ai', 'models.json'),
-    apiHost: 'https://www.workbuddy.ai',
-    targetHints: ['workbuddy ai', 'workbuddy'],
+    modelsFile: workbuddyAiPaths.modelsFile,
+    apiHost: workbuddyAiDefaults.apiHost,
+    hostAuthHosts: ['www.workbuddy.ai', 'www.codebuddy.ai'],
+    targetHints: workbuddyAiDefaults.targetHints,
   },
   'codebuddy-cn': {
     id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddycn', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',

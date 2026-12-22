@@ -117,9 +117,12 @@ test('daemon 只在 CDP 断开且真实进程探测确认后才自动收尾', ()
     '退出客户端失败必须撤销重启豁免'
   );
   const profiles = readSource('profiles.js');
-  // Electron 实体进程名必须被探测到，否则 client.running 永远是 false
-  assert.match(profiles, /binaryNames: \['WorkBuddy\.exe', 'WorkBuddy-app\.exe'\]/);
-  assert.match(profiles, /WorkBuddyAI-app\.exe/);
+  const targetLib = readSource('workbuddy-target.js');
+  // Electron 实体进程名必须被探测到，否则 client.running 永远是 false；
+  // 官方进程名由 workbuddy-target.js 统一提供，profiles.js 直接消费。
+  assert.match(targetLib, /binaryNames: \['WorkBuddy\.exe', 'WorkBuddy-app\.exe'\]/);
+  assert.match(targetLib, /WorkBuddyAI-app\.exe/);
+  assert.match(profiles, /binaryNames: officialBinaryNames\('workbuddy-cn'\)/);
 });
 
 test('watchdog 按意图决定停止还是重启，不再无条件拉起', () => {

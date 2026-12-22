@@ -68,6 +68,7 @@ const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
 const { getClientLaunchArgs } = require('./client-launch-settings.js');
 const { getCodeBuddyLaunchWorkspaceArgs } = require('./codebuddy-launch-workspace.js');
 const { getWorkBuddyLaunchEnv } = require('./workbuddy-launch-env.js');
+const { officialProfileDefaults } = require('./workbuddy-target.js');
 const { runPendingClientTempCleanup } = require('./client-temp.js');
 
 const SCRIPTS_DIR = __dirname;
@@ -103,8 +104,8 @@ let UI_PORT = REQUESTED_UI_PORT;
 process.env.WBSWITCH_PORT = String(UI_PORT);
 const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
 const PROFILE_CDP_PORTS = {
-  'workbuddy-cn': [9222, 9226, 9227, 9228, 9229, 9230, 9231, 9232],
-  'workbuddy-ai': [9223, 9233, 9234, 9235, 9236, 9237, 9238, 9239],
+  'workbuddy-cn': [officialProfileDefaults('workbuddy-cn').cdp.port, 9226, 9227, 9228, 9229, 9230, 9231, 9232],
+  'workbuddy-ai': [officialProfileDefaults('workbuddy-ai').cdp.port, 9233, 9234, 9235, 9236, 9237, 9238, 9239],
   'codebuddy-cn': [9224],
   'codebuddy-intl': [9225],
 };
