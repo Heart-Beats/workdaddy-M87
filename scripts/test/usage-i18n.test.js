@@ -92,7 +92,7 @@ test('品牌动态句在非 WorkDaddy 客户端也能翻译（含 {brand} 开头
   assert.equal(en('分支副本会保留为独立会话 CodeDaddy 云端可能看到会话在不同账号间转移 属预期行为 如果云端同步异常 可用备份恢复').includes('CodeDaddy cloud'), true,
     '宿主名进入整句模板后仍要整句翻译');
   assert.equal(en('正在恢复备份并重启 CodeDaddy 请稍候'), 'Restoring the backup and restarting CodeDaddy — please wait…');
-  assert.equal(en('还没有备份账号 打开或登录一次 CodeDaddy 后会自动备份 也可以点右上角账号互通导入其他产品已登录的账号').includes('No account backups yet'), true);
+  assert.equal(en('还没有备份账号 打开或登录一次 CodeDaddy 后会自动备份').includes('No account backups yet'), true);
   assert.doesNotMatch(en('已登录 张三 请刷新 CodeDaddy 窗口'), /刷新|窗口/, '账号名保留，固定文案必须翻译');
 });
 

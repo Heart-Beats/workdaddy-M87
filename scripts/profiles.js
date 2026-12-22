@@ -120,6 +120,7 @@ const PROFILES = {
     // User/globalStorage/state.vscdb 只保存 VS Code 状态，不是模型配置。
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.cn',
+    hostAuthHosts: ['www.workbuddy.cn', 'www.codebuddy.cn', 'copilot.tencent.com'],
     targetHints: ['codebuddy cn', 'workbuddy code cn'],
   },
   'codebuddy-intl': {
@@ -134,6 +135,7 @@ const PROFILES = {
     automationsDb: path.join(appSupport, 'CodeBuddy', 'automations', 'automations.db'),
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.ai',
+    hostAuthHosts: ['www.workbuddy.ai', 'www.codebuddy.ai'],
     targetHints: ['codebuddy', 'workbuddy code'],
   },
 };
@@ -323,7 +325,7 @@ const BUILD_RUNTIME_FILES = [
   'daemon.js', 'daemon-exit.js', 'api-host.js', 'auto-copy-audit.js', 'avatar-icon.js', 'rcedit-x64.exe',
   'shared-session-pool.js', 'shared-pool-journal.js', 'shared-pool-row-restore.js', 'ownership-migration.js', 'search-request.js',
   'session-search.js', 'transcript-file-index.js', 'account-identity.js', 'session-copy-error.js',
-  'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js', 'account-bridge.js',
+  'persona.js', 'markdown-preview.js', 'renderer-api-bridge.js',
   'codebuddy-native.js', 'codebuddy-native-recovery.js', 'codebuddy-session-store.js',
   'codebuddy-files.js', 'codebuddy-rate-limit-log.js', 'toast-runtime.js', 'toast-options.js', 'primary-account.js',
   'account-credit-cache.js', 'completion-report.js', 'automation-runtime.js',

@@ -6,6 +6,7 @@
 //   3. 拒绝结论随备份签名变化自动失效，成功刷新会覆盖它。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -129,7 +130,7 @@ test('拒绝标记只在同一份备份上生效，备份被新登录态替换�
   assert.equal(sandbox.persistedAccountRejection('user-a', 'mtime-1:100'), null);
 });
 
-test('daemon 接线：拒绝的凭据不再自动恢复，也不再重复刷新；导入会换发并可自愈', () => {
+test('daemon 接线：拒绝的凭据不再自动恢复，也不再重复刷新；不跨产品接回', () => {
   assert.match(daemonSource, /const accounts = listAccountsWithRuntimeTokenCache\(\);[\s\S]{0,400}recoverNativeSession\(/,
     '自动恢复必须基于带拒绝标记的账号列表');
   assert.match(daemonSource, /lastUid: nativeLoginFileUid\(\)/,
@@ -139,19 +140,217 @@ test('daemon 接线：拒绝的凭据不再自动恢复，也不再重复刷新�
   assert.match(daemonSource, /writeCodeBuddyNativeState\(recovered\.uid, false, recordRecoveryAttempt\(state, recovered\.uid\)\)/,
     '每次恢复都要记账，否则熔断永远不会触发');
   assert.match(daemonSource, /const rejection = persistedAccountRejection\(uid, sourceSignature\);[\s\S]{0,400}reason: 'auth-rejected'/,
-    '已拒绝的账号同一天内不能被保活反复刷新');
+    '已拒绝的账号任何入口都不能再换发重放');
   assert.match(daemonSource, /if \(isAuthRejectedError\(result\.error\)\) \{[\s\S]{0,160}markAccountAuthRejected\(uid, sourceSignature, result\.error\)/,
     '刷新返回 401/revoked 必须持久标记为需要重新登录');
-  assert.match(daemonSource, /markAccountAuthRejected\(uid, sourceSignature, result\.error\);[\s\S]{0,200}reseedAccountFromBridge\(uid, 'auth-rejected'/,
-    '被拒绝后要立刻尝试从其它产品接回可用快照');
-  assert.equal((daemonSource.match(/separate: async \(id\) => \{\s*\n\s*const refreshed = await refreshAccountBackupToken\(id, \{ force: true \}\);/g) || []).length, 2,
-    '单账号导入与批量导入都必须换发本产品凭据，否则四个产品会共用同一条链');
-  assert.doesNotMatch(daemonSource, /verify: async \(id\) => accountBridge\.localCredentialUsable/,
-    '导入不能退化成只做本地检查，那样副本永远不会独立保活');
-  assert.match(daemonSource, /await reseedRejectedAccount\(uid, 'switch', \{ force: true \}\)/,
-    '切到已失效的账号前要先从其它产品接回可用快照');
-  assert.match(daemonSource, /if \(account\.authRejected !== true\) continue;[\s\S]{0,160}reseedAccountFromBridge\(account\.uid, 'keepalive'\)/,
-    '每日保活要顺带修复已被拒绝的账号');
-  assert.match(daemonSource, /overwrite: true,\n\s*allowOlderSource: localRejected,\n\s*separate: async \(target\) => \{/,
-    '自愈覆盖必须换发，不能把别的产品的死快照留在本产品');
+  assert.doesNotMatch(daemonSource, /reseedAccountFromBridge|reseedRejectedAccount|accountBridge|mirrorAccountToPeers/,
+    '各产品账号池独立，被拒绝后不得再从其它产品导入或接回快照');
+  assert.doesNotMatch(daemonSource, /rejectionRetry|rejectedToday/,
+    '已吊销凭据不得按天/按次特例重试保活：服务端吊销是账号级的，重放死 refresh token 会连坐吊销其它产品会话');
+  assert.doesNotMatch(daemonSource, /if \(rejectedNow\) \{[\s\S]{0,400}refreshAccountBackupToken\(uid, \{ force: true \}\)/,
+    '切号复核不得对已吊销凭据再换发');
+  assert.match(daemonSource, /if \(rejectedNow\) \{[\s\S]{0,600}error\.code = 'ACCOUNT_CREDENTIAL_REVOKED'/,
+    '服务端已拒绝过的凭据切号时直接拦下，让用户重新登录新建一条链');
+  assert.match(daemonSource, /function credentialRejectionPersisted\(uid\)[\s\S]{0,200}persistedAccountRejection\(uid, accountBackupSignature\(accountBackupFile\(uid\)\)\)/,
+    '401 自愈只能看同签名的持久化拒绝记录（签名变化即新登录态）');
+  assert.match(daemonSource, /function refreshRejectedAccountToken\(uid\)[\s\S]{0,400}credentialRejectionPersisted\(uid\)\) return ''/,
+    '401 自愈入口必须先拦下已持久化吊销的备份，不能再换发');
+});
+
+function refreshSandbox(initialRejection, extraGlobals) {
+  const start = daemonSource.indexOf('async function performAccountTokenRefresh(uid, options) {');
+  const end = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
+  assert.ok(start > 0 && end > start, '找不到换发函数');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-revoked-refresh-'));
+  const file = path.join(dir, 'account.info');
+  const auth = {
+    accessToken: 'dead-access',
+    refreshToken: 'dead-refresh',
+    expiresAt: Date.now() + 24 * 3600 * 1000,
+    lastRefreshTime: Date.now(),
+  };
+  fs.writeFileSync(file, JSON.stringify({ account: { uid: 'revoked-account' }, auth }, null, 2));
+  const refreshCalls = [];
+  const marked = [];
+  const sandbox = {
+    fs,
+    JSON,
+    String,
+    Object,
+    Date,
+    Map,
+    Promise,
+    DAEMON_VERSION: 'test',
+    PROFILE: { id: 'workbuddy-cn', apiHost: 'https://www.codebuddy.cn', tokenRefreshApiHost: 'https://www.workbuddy.cn' },
+    accountBackupFile: () => file,
+    accountBackupSignature: (target) => {
+      const stat = fs.statSync(target);
+      return `${stat.mtimeMs}:${stat.size}`;
+    },
+    backupAuthRuntimeCache: new Map(),
+    wdCompatContainsEncryptedFields: () => false,
+    wdCompatDecryptAuthJson: (value) => value,
+    wdCompatEncryptAuthJson: () => ({}),
+    persistRefreshedAccount: () => ({ root: null, refreshed: true, persisted: true }),
+    liveAccountHolder: () => null,
+    adoptLiveAccountSession: () => false,
+    adoptNewerPeerSessionIntoBackup: () => false,
+    persistedAccountRejection: (_uid, signature) => {
+      if (!initialRejection) return null;
+      return signature === sandbox.accountBackupSignature(file) ? initialRejection : null;
+    },
+    shouldRefreshAccessToken: () => true,
+    refreshWithinGracePeriod: () => false,
+    refreshAuthToken: async (_auth, opts) => {
+      refreshCalls.push(opts);
+      return { ok: false, error: 'refresh token revoked (http 401)' };
+    },
+    isAuthRejectedError: (error) => /401/.test(String(error || '')),
+    markAccountAuthRejected: (uid, signature, reason) => { marked.push({ uid, signature, reason }); },
+    acquireAccountChainLock: () => 'lock',
+    releaseAccountChainLock: () => {},
+    redactDiagnosticText: (value) => String(value || ''),
+    log: () => {},
+    syncCodeBuddyCliAuthForUid: () => {},
+    syncOfficialSharedPeerSession: () => {},
+    ...(extraGlobals && typeof extraGlobals === 'object' ? extraGlobals : {}),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end), sandbox);
+  return { sandbox, file, refreshCalls, marked, dir };
+}
+
+test('已吊销凭据：每日保活/面板刷新/force/自愈任何入口都绝不再发刷新请求', async (t) => {
+  const yesterday = Date.now() - 36 * 3600 * 1000;
+  for (const options of [{ dailyKeepalive: true }, {}, { force: true }]) {
+    const ctx = refreshSandbox({ authRejected: true, rejectedAt: yesterday });
+    t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+    const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', options);
+    assert.equal(result.rejected, true, `已吊销凭据在 ${JSON.stringify(options)} 下必须标记 rejected`);
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, 'auth-rejected');
+    assert.equal(ctx.refreshCalls.length, 0,
+      `已吊销凭据在 ${JSON.stringify(options)} 下绝不能调用刷新接口（重放死 refresh token 会触发账号级连坐吊销）`);
+  }
+});
+
+test('新登录态（签名变化）解除拒绝：允许刷新一次，返回 401/revoked 时重新持久标记', async (t) => {
+  const ctx = refreshSandbox(null);
+  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { dailyKeepalive: true });
+  assert.equal(ctx.refreshCalls.length, 1, '新签名（新登录链）必须允许正常刷新');
+  assert.equal(result.error, 'refresh token revoked (http 401)');
+  assert.equal(ctx.marked.length, 1, '刷新返回 401/revoked 后必须持久标记为需要重新登录');
+});
+
+test('401 自愈的强制换发也受轮换静默期约束：刚轮换过的 refresh token 不能重放', async (t) => {
+  const ctx = refreshSandbox(null, { refreshWithinGracePeriod: () => true });
+  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, 'rotation-grace');
+  assert.equal(ctx.refreshCalls.length, 0, '静默期内任何入口（含 force 自愈）都不能发刷新请求');
+});
+
+test('宿主登录位写盘瞬间读不出时本轮不换发：不能当作无持有者去抢跑', async (t) => {
+  const ctx = refreshSandbox(null, { ownLiveSessionUnreadable: () => true });
+  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, 'live-unreadable');
+  assert.equal(ctx.refreshCalls.length, 0, '登录位读不出时不能发出刷新请求');
+});
+
+test('同链遗留副本由其它产品优先持有时不发刷新请求', async (t) => {
+  const ctx = refreshSandbox(null, { foreignChainOwner: () => ({ profileId: 'codebuddy-cn' }) });
+  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+  assert.equal(result.skipped, true);
+  assert.equal(result.rejected, false);
+  assert.equal(result.foreignChain, true);
+  assert.equal(result.foreignOwner, 'codebuddy-cn');
+  assert.equal(result.reason, 'foreign-chain');
+  assert.equal(ctx.refreshCalls.length, 0, '落败的同链副本一个刷新请求都不能发');
+});
+
+test('等锁期间备份被宿主改写或出现同链副本归属时放弃本次换发', async (t) => {
+  // 1) 宿主在等锁期间刷新并写回备份：旧的 refresh token 已被轮换，必须放弃。
+  const changed = refreshSandbox(null, {
+    acquireAccountChainLock: () => {
+      fs.appendFileSync(changed.file, ' ');
+      return 'lock';
+    },
+  });
+  t.after(() => fs.rmSync(changed.dir, { recursive: true, force: true }));
+  const changedResult = await changed.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+  assert.equal(changedResult.skipped, true);
+  assert.equal(changedResult.reason, 'source-changed');
+  assert.equal(changed.refreshCalls.length, 0, '备份签名变了就不能再拿手里的旧值换发');
+
+  // 2) 等锁期间宿主切到同链的另一份副本：拿到锁后复查归属，落败同样放弃。
+  let checks = 0;
+  const foreign = refreshSandbox(null, {
+    foreignChainOwner: () => (++checks >= 2 ? { profileId: 'codebuddy-cn' } : null),
+  });
+  t.after(() => fs.rmSync(foreign.dir, { recursive: true, force: true }));
+  const foreignResult = await foreign.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+  assert.equal(foreignResult.skipped, true);
+  assert.equal(foreignResult.reason, 'foreign-chain');
+  assert.equal(foreign.refreshCalls.length, 0, '拿锁后复查发现归属变化也要放弃换发');
+});
+
+function keepaliveSandbox(refreshImpl) {
+  const start = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
+  const end = daemonSource.indexOf('async function dailyCheckin(', start);
+  assert.ok(start > 0 && end > start, '找不到每日保活函数');
+  const timers = [];
+  const logs = [];
+  const sandbox = {
+    Date,
+    Promise,
+    Number,
+    JSON,
+    String,
+    Object,
+    accountTokenRefreshInFlight: null,
+    DATA_DIR: 'C:/data',
+    PROFILE: { capabilities: { accounts: true } },
+    listAccounts: () => [{ uid: 'dead-a' }, { uid: 'dead-b' }],
+    refreshAccountBackupToken: refreshImpl,
+    log: (line) => logs.push(line),
+    setTimeout: (_fn, delay) => { timers.push(delay); return { unref() {} }; },
+    clearTimeout: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end), sandbox);
+  return {
+    sandbox,
+    timers,
+    logs,
+    getState: () => vm.runInContext('accountTokenKeepaliveState', sandbox),
+  };
+}
+
+test('每日保活：已吊销账号计入 skipped，不计 failed、不安排退避重试', async () => {
+  let refreshes = 0;
+  const { sandbox, timers, getState } = keepaliveSandbox(async () => {
+    refreshes += 1;
+    return { skipped: true, rejected: true, reason: 'auth-rejected' };
+  });
+  const result = await sandbox.runAccountTokenKeepalive('startup');
+  assert.equal(refreshes, 2);
+  assert.equal(result.total, 2);
+  assert.equal(result.rejected, 2);
+  assert.equal(result.skipped, 2);
+  assert.equal(result.failed, 0, '已吊销不是失败，不能计入 failed 触发 retry');
+  assert.equal(getState().failures, 0);
+  assert.equal(timers.length, 0, '绝不能为已吊销账号安排退避重试');
+});
+
+test('每日保活：真实失败仍计入 failed 并按退避重试', async () => {
+  const { sandbox, timers, getState } = keepaliveSandbox(async () => ({ error: 'network down' }));
+  const result = await sandbox.runAccountTokenKeepalive('startup');
+  assert.equal(result.failed, 2);
+  assert.ok(getState().failures >= 1);
+  assert.equal(timers.length, 1, '真实失败仍要安排退避重试');
 });

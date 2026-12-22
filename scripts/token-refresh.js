@@ -74,6 +74,20 @@ async function refreshAuthToken(auth, options = {}) {
   if (options.userAgent) headers['user-agent'] = String(options.userAgent);
   if (accessToken) headers.authorization = `Bearer ${accessToken}`;
 
+  // 刷新请求必须有超时：跨进程换发锁只有 20 秒，网络挂起超过锁 TTL 后别的入口会接管锁并
+  // 再发一次换发，同一 refresh token 并发请求会触发服务端复用检测。12 秒内未完成直接放弃。
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 12000;
+  let abortTimer = null;
+  let signal;
+  try {
+    if (typeof AbortController === 'function') {
+      const controller = new AbortController();
+      signal = controller.signal;
+      abortTimer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);
+      if (abortTimer.unref) abortTimer.unref();
+    }
+  } catch (_) { signal = undefined; }
+
   let response;
   let payload;
   try {
@@ -81,6 +95,7 @@ async function refreshAuthToken(auth, options = {}) {
       method: 'POST',
       headers,
       body: '{}',
+      signal,
     });
     try {
       payload = await response.json();
@@ -88,7 +103,10 @@ async function refreshAuthToken(auth, options = {}) {
       payload = {};
     }
   } catch (error) {
-    return { ok: false, auth: original, error: error && error.message ? error.message : '刷新请求失败' };
+    const aborted = !!(error && (error.name === 'AbortError' || error.code === 'ABORT_ERR'));
+    return { ok: false, auth: original, error: aborted ? '刷新请求超时' : (error && error.message ? error.message : '刷新请求失败') };
+  } finally {
+    if (abortTimer) clearTimeout(abortTimer);
   }
 
   const code = payload && typeof payload.code === 'number' ? payload.code : null;

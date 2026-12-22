@@ -256,10 +256,8 @@ const {
 } = require('./sentry-report.js');
 const { createUsageReporter } = require('./usage-report.js');
 const { PROFILES, getProfile, profileDataDir, sharedDataDir, packageNameFor } = require('./profiles.js');
-// 账号池互通：只读扫描其他产品的账号备份，导入时按字节复制，不解析 token。
-const accountBridge = require('./account-bridge.js');
 const plat = require('./platform.js');
-const { readWorkBuddyTarget, writeWorkBuddyTarget, buildOfficialTargetFromBinary } = require('./workbuddy-target.js');
+const { readWorkBuddyTarget, writeWorkBuddyTarget, buildOfficialTargetFromBinary, officialProfileDefaults } = require('./workbuddy-target.js');
 const { BINDING, createRendererApiBridge, rendererBridgeSource } = require('./renderer-api-bridge.js');
 const { createCodeBuddyNative } = require('./codebuddy-native.js');
 const { recoverNativeSession, recoveryBlockedUid, recordRecoveryAttempt } = require('./codebuddy-native-recovery.js');
@@ -922,7 +920,7 @@ const creditHistorySync = createCreditHistorySync({
   apiHost: PROFILE.apiHost,
   getAccessToken: async (uid) => {
     const refreshed = await refreshAccountBackupToken(uid);
-    if (refreshed.error || !refreshed.root) throw new Error('账号凭据不可用');
+    if (refreshed.error || !refreshed.root || refreshed.rejected === true) throw new Error('账号凭据不可用');
     const auth = refreshed.root.auth || {};
     return wdCompatAuthToken(auth);
   },
@@ -3312,7 +3310,31 @@ function httpJson(url, method, body, headers) {
 function buildSeamlessAuthFile(tokenData, accData) {
   const now = Date.now();
   const rawToken = tokenData && typeof tokenData === 'object' ? tokenData : {};
-  const domain = String(rawToken.domain || '');
+  const hostOf = (value) => String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+  const expectedHosts = (() => {
+    if (typeof profileAuthHosts === 'function') return profileAuthHosts(PROFILE);
+    const explicit = PROFILE && Array.isArray(PROFILE.hostAuthHosts) ? PROFILE.hostAuthHosts : [];
+    const values = explicit.length ? explicit : [PROFILE && PROFILE.authApiHost, PROFILE && PROFILE.apiHost];
+    const hosts = [];
+    for (const value of values) {
+      const host = hostOf(value);
+      if (host && !hosts.includes(host)) hosts.push(host);
+    }
+    return hosts;
+  })();
+  let domain = String(rawToken.domain || '').trim();
+  if (!domain) {
+    const endpointHost = hostOf(typeof WB_API_ENDPOINT !== 'undefined' ? WB_API_ENDPOINT : '');
+    if (endpointHost) domain = endpointHost;
+    else if (expectedHosts.length) domain = expectedHosts[0];
+  }
+  const domainHost = hostOf(domain).split(':')[0];
+  const hostAllowed = typeof profileAuthHostMatches === 'function'
+    ? profileAuthHostMatches(domainHost, PROFILE)
+    : (!domainHost || !expectedHosts.length || expectedHosts.includes(domainHost));
+  if (!hostAllowed) {
+    throw new Error('登录凭据签发域与当前客户端不匹配 请重新登录');
+  }
   let expiresAt = normTs(rawToken.expiresAt != null ? rawToken.expiresAt : rawToken.expires_at);
   if (expiresAt == null) {
     const expiresIn = Number(rawToken.expiresIn != null ? rawToken.expiresIn : rawToken.expires_in);
@@ -3381,43 +3403,6 @@ function scheduleOAuthStateCleanup(loginId) {
   if (timer.unref) timer.unref();
 }
 
-/**
- * 无感登录成功的新账号同步到同区域其它产品的账号池：只写快照，不换发。
- *
- * 这里以前会拿刚采集到的 refresh token 逐个调用目标产品的刷新接口，想给每个产品
- * 换一份「独立凭据」。官方刷新接口是会轮换的：换发成功的一瞬间，这份 refresh token
- * 的旧值就被吊销，而刚完成的登录态（宿主自己的登录位、本产品备份）拿的还是旧值，
- * 于是新账号还没用就变成 refresh token revoked（真实事故：CodeDaddy 无感登录七分钟后
- * 全线过期）。所以跨产品同步一律只复制快照，谁能换发由 liveAccountHolder 判断：
- * 登录态正在使用的链只同步不换发，没人使用时才换发一次并镜像给其它产品。
- */
-function syncSeamlessAccountToPeers(uid, session) {
-  const dataDirOf = (id) => accountProfileDataDir(id);
-  const regionOf = (id) => (getProfile(id) || {}).region;
-  return accountBridge.syncBridgeAccountToPeers({
-    uid,
-    sourceSession: session,
-    currentProfileId: PROFILE.id,
-    profileIds: Object.keys(PROFILES),
-    dataDirOf,
-    regionOf,
-    decrypt: wdCompatDecryptAuthJson,
-  }).then((result) => {
-    for (const item of (result && result.results) || []) {
-      const peerName = (getProfile(item.profileId) || {}).appName || item.profileId;
-      if (item.error) {
-        log(`[oauth] 无感登录账号 ${uid} 同步到 ${peerName} 失败: ${redactDiagnosticText(item.error, 160)}`);
-      } else if (item.synced) {
-        log(`[oauth] 无感登录账号 ${uid} 已同步到 ${peerName}`);
-      }
-    }
-    return result;
-  }).catch((error) => {
-    log(`[oauth] 无感登录账号 ${uid} 同步其它产品失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
-    return null;
-  });
-}
-
 // 把无感登录采集到的账号写入 accounts/<uid>.info 备份（不触碰当前登录文件）
 function saveSeamlessAccount(tokenData, accData) {
   if (!String(accData.uid || '')) throw new Error('官方接口未返回 uid 无法保存账号');
@@ -3438,10 +3423,12 @@ function saveSeamlessAccount(tokenData, accData) {
     uin: accData.uin || '',
     phone: accData.phoneNumber || '',
   });
+  // 同一账号重新无感登录会生成一条新链：清掉旧链留下的运行期缓存、内存拒绝与持久化拒绝，
+  // 避免界面与自动入口仍把这份新凭据当成「已失效」跳过。
+  try { if (typeof backupAuthRuntimeCache !== 'undefined' && backupAuthRuntimeCache && backupAuthRuntimeCache.delete) backupAuthRuntimeCache.delete(uid); } catch (_) {}
+  try { if (typeof rememberTokenRefreshSuccess === 'function') rememberTokenRefreshSuccess(uid, dest, session.auth); } catch (_) {}
+  try { if (typeof clearTokenRejected === 'function') clearTokenRejected(uid); } catch (_) {}
   log(`[oauth] 无感登录已入库账号 ${accData.nickname || uid} (${uid}) -> ${dest}`);
-  // 同步函数在第一次 await 之前就完成所有目标产品的快照写入，其它产品列表无需
-  // 等待换发即可看到新账号；换发结果只影响各自后续独立保活。
-  syncSeamlessAccountToPeers(uid, session);
   return { uid, nickname: accData.nickname || '', email: accData.email || '' };
 }
 
@@ -3456,36 +3443,44 @@ async function oauthPollOnce(loginId) {
     scheduleOAuthStateCleanup(loginId);
     return { done: true, error: info.error };
   }
-  const tokenResp = await httpJson(
-    `${WB_API_ENDPOINT}${WB_API_PREFIX}/auth/token?state=${encodeURIComponent(info.state)}`,
-    'GET'
-  );
-  const code = tokenResp && typeof tokenResp.code === 'number' ? tokenResp.code : -1;
-  if (code !== 0 && code !== 200) return { done: false };
-  const data = tokenResp.data || {};
-  const accessToken = data.accessToken || data.access_token || '';
-  if (!accessToken) return { done: false };
-
-  // 已授权：拉取账号信息并入库
-  const accHeaders = { Authorization: `Bearer ${accessToken}` };
-  if (data.domain) accHeaders['X-Domain'] = data.domain;
-  const accResp = await httpJson(
-    `${WB_API_ENDPOINT}${WB_API_PREFIX}/login/account?state=${encodeURIComponent(info.state)}`,
-    'GET',
-    null,
-    accHeaders
-  );
-  const accData = (accResp && accResp.data && typeof accResp.data === 'object') ? accResp.data : {};
-  info.done = true;
+  // 同一个 state 同一时刻只允许一次换票请求：前端重复轮询或面板重挂时会并发打到
+  // /auth/token，第二次换票可能把刚签发的 refresh token 轮换掉，新账号随即 401 失效。
+  if (info.polling) return { done: false };
+  info.polling = true;
   try {
-    info.result = saveSeamlessAccount(data, accData);
-  } catch (e) {
-    const serverMessage = accResp && (accResp.msg || accResp.message);
-    info.error = accData.uid ? e.message : (serverMessage || e.message);
-    log(`[oauth] 无感登录入库失败: ${redactDiagnosticText(info.error, 160)}`);
+    const tokenResp = await httpJson(
+      `${WB_API_ENDPOINT}${WB_API_PREFIX}/auth/token?state=${encodeURIComponent(info.state)}`,
+      'GET'
+    );
+    const code = tokenResp && typeof tokenResp.code === 'number' ? tokenResp.code : -1;
+    if (code !== 0 && code !== 200) return { done: false };
+    const data = tokenResp.data || {};
+    const accessToken = data.accessToken || data.access_token || '';
+    if (!accessToken) return { done: false };
+
+    // 已授权：拉取账号信息并入库
+    const accHeaders = { Authorization: `Bearer ${accessToken}` };
+    if (data.domain) accHeaders['X-Domain'] = data.domain;
+    const accResp = await httpJson(
+      `${WB_API_ENDPOINT}${WB_API_PREFIX}/login/account?state=${encodeURIComponent(info.state)}`,
+      'GET',
+      null,
+      accHeaders
+    );
+    const accData = (accResp && accResp.data && typeof accResp.data === 'object') ? accResp.data : {};
+    info.done = true;
+    try {
+      info.result = saveSeamlessAccount(data, accData);
+    } catch (e) {
+      const serverMessage = accResp && (accResp.msg || accResp.message);
+      info.error = accData.uid ? e.message : (serverMessage || e.message);
+      log(`[oauth] 无感登录入库失败: ${redactDiagnosticText(info.error, 160)}`);
+    }
+    scheduleOAuthStateCleanup(loginId);
+    return { done: true, result: info.result, error: info.error };
+  } finally {
+    info.polling = false;
   }
-  scheduleOAuthStateCleanup(loginId);
-  return { done: true, result: info.result, error: info.error };
 }
 
 // 从 dmg 中解出 WorkDaddy.app 到 UPDATE_DIR（挂载→拷贝→卸载），返回 app 目录
@@ -4074,6 +4069,8 @@ function watchClientExitForShutdown() {
   clientExitWatchStarted = true;
   let state = { sawClient: false, absentSince: 0 };
   let probing = false;
+  // 只有真正连上过客户端之后，CDP 断开时的同名进程探测才可能是「客户端关闭后的残留」；
+  // 启动阶段 CDP 还没起来时不做任何清理，避免误判正在启动的客户端。
 
   const schedule = (delay) => {
     if (daemonStopRequested) return;
@@ -4136,8 +4133,6 @@ function watchClientExitForShutdown() {
 let backupTimer = null;
 let nativeAuthSyncTail = Promise.resolve();
 let nativeAuthUnreadableLoggedAt = 0;
-// 最近一次已把当前登录态镜像给同区产品的登录文件签名，用于避免每轮轮询重复写盘。
-let lastLiveMirrorSignature = '';
 // 最近一次观察到的宿主登录账号，用于识别「用户在登录页直接登录新账号」这种非切号接口的换号。
 let lastSeenLiveUid = '';
 // 最近一次走切号接口的时间：宿主换号检测在切号后 30 秒内不重复做会话归属迁移。
@@ -4201,22 +4196,6 @@ function nativeLoginFileUid() {
 async function recoverCodeBuddyNativeSession() {
   if (!codeBuddyNative) return null;
   const state = readCodeBuddyNativeState();
-  // 这里不能再把别的产品的登录态复制进本产品宿主：同一账号在两个产品各有一份登录态时，
-  // 任一方换发都会让另一方手里的 refresh token 作废，另一方再换发就触发复用检测，
-  // 把整条链（含刚换到的那份）一起吊销（实测四分钟内两边全部掉线）。
-  // 账号正在别的产品使用就保持未登录，由切号入口明确提示，而不是制造第二个持有者。
-  const candidateUid = nativeLoginFileUid();
-  if (candidateUid) {
-    const holder = liveAccountHolderElsewhere(candidateUid);
-    if (holder) {
-      const holderName = liveHolderAppName(holder.profileId);
-      if (!codeBuddyRecoveryNotified.has(candidateUid)) {
-        codeBuddyRecoveryNotified.add(candidateUid);
-        log(`[sync] 账号 ${candidateUid} 正在 ${holderName} 使用 不在本产品恢复登录态`);
-      }
-      return null;
-    }
-  }
   const accounts = listAccountsWithRuntimeTokenCache();
   const recovered = await recoverNativeSession({
     native: codeBuddyNative,
@@ -4252,7 +4231,7 @@ async function recoverCodeBuddyNativeSession() {
   log(`[sync] CodeBuddy 原生登录态已自动恢复 uid=${recovered.uid}`);
   return recovered.session;
 }
-function readCodeBuddyOfficialSharedAuth() {
+function readCodeBuddyOfficialSharedAuth(profile = PROFILE) {
   // 新版 WorkBuddy Code IDE（genie 5.x）把登录态同步写到扩展共享文件：
   // <扩展数据根>/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.genie-ide-*.info
   // 文件名 scope 随安装变体变化，按区域域名匹配。返回解析后的会话、文件路径与原文：
@@ -4262,7 +4241,9 @@ function readCodeBuddyOfficialSharedAuth() {
   try {
     names = fs.readdirSync(dir).filter((name) => /^Tencent-Cloud\.genie-ide-.+\.info$/.test(name));
   } catch (_) { return null; }
-  const expectedHosts = [PROFILE.apiHost, PROFILE.authApiHost]
+  const expectedHosts = (typeof profileAuthHosts === 'function'
+    ? profileAuthHosts(profile)
+    : [profile && profile.apiHost, profile && profile.authApiHost])
     .map((value) => String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase())
     .filter(Boolean);
   let best = null;
@@ -4366,7 +4347,7 @@ async function applyPendingCodeBuddySwitch() {
       return { applied: true, uid: pending.uid };
     } catch (error) {
       const code = error && error.code;
-      if (code === 'ACCOUNT_CREDENTIAL_REVOKED' || code === 'ACCOUNT_IN_USE_ELSEWHERE') {
+      if (code === 'ACCOUNT_CREDENTIAL_REVOKED' || code === 'ACCOUNT_HOST_DOMAIN_MISMATCH' || code === 'ACCOUNT_FOREIGN_CHAIN') {
         clearPendingCodeBuddySwitch();
         log(`[cli] 待生效的账号切换已取消: ${(error && error.message) || error}`);
       } else {
@@ -4385,13 +4366,6 @@ async function writeOfflineCodeBuddySwitch(uid) {
   const id = String(uid || '');
   if (PROFILE.kind !== 'codebuddy') throw new Error('离线切换仅适用于 CodeDaddy');
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) throw new Error('uid 格式无效');
-  const holder = liveAccountHolderElsewhere(id);
-  if (holder) {
-    const peerName = liveHolderAppName(holder.profileId);
-    const error = new Error(`该账号正在 ${peerName} 使用 两边同时登录会把凭据一起作废 请先在 ${peerName} 切换到其它账号`);
-    error.code = 'ACCOUNT_IN_USE_ELSEWHERE';
-    throw error;
-  }
   const file = accountBackupFile(id);
   if (!fs.existsSync(file)) throw new Error('账号备份不存在');
   if (persistedAccountRejection(id, accountBackupSignature(file))) {
@@ -4406,16 +4380,29 @@ async function writeOfflineCodeBuddySwitch(uid) {
     if (typeof adoptNewerPeerSession === 'function') session = adoptNewerPeerSession(session);
     else if (typeof adoptCodeBuddyCliSession === 'function') session = adoptCodeBuddyCliSession(session);
   } catch (_) {}
+  if (!sessionDomainMatchesProfile(session)) {
+    const error = new Error('该账号凭据不是当前客户端登录域签发 请用 登录新账号 按钮重新授权 登录会新建一条链');
+    error.code = 'ACCOUNT_HOST_DOMAIN_MISMATCH';
+    throw error;
+  }
+  // 同一条刷新链的遗留副本若由其它产品优先持有，离线切号同样拦下，避免两个产品抢跑换发。
+  const foreignOfflineOwner = typeof foreignChainOwner === 'function' ? foreignChainOwner(session, id) : null;
+  if (foreignOfflineOwner) {
+    const error = new Error('该账号登录态已在其它产品使用 请点登录新账号在本产品重新授权');
+    error.code = 'ACCOUNT_FOREIGN_CHAIN';
+    throw error;
+  }
   try { backupCurrent(DATA_DIR, log); } catch (_) {}
-  // 写入登录文件前把 lastRefreshTime 刷到当前（同切号/CLI 对齐）：CodeDaddy 下次启动或
-  // 官方 CLI 读到文件时不会立即拿刚写入的 refresh token 抢跑换发。
-  try { if (typeof freshenSessionRefreshTimestamp === 'function') freshenSessionRefreshTimestamp(session); } catch (_) {}
-  writeCodeBuddySessionFile(session);
-  invalidateCurrentAccountCache();
-  clearTokenRejected(id);
-  writeCodeBuddyNativeState(id, false);
-  writePendingCodeBuddySwitch(id);
-  // 离线切号同样要同时切官方 CLI 登录文件：CodeDaddy 与 CLI 不允许停在两个不同账号。
+  // 离线切号也要让 CodeDaddy 原生登录文件与官方 CLI 登录文件成对切换：先快照两边原内容，
+  // 先写 CLI（CLI 可能正在运行），CLI 没写成目标账号就直接取消，不动宿主文件；宿主文件写失败
+  // 则把 CLI 回滚，绝不留下一个账号新一个账号旧的错位登录态。
+  const offlineCliAuthTarget = typeof resolveCodeBuddyCliAuthFile === 'function' ? resolveCodeBuddyCliAuthFile() : '';
+  const offlineHostSnapshot = typeof snapshotFileContent === 'function' ? snapshotFileContent(AUTH_FILE) : null;
+  const offlineCliSnapshot = typeof snapshotFileContent === 'function' ? snapshotFileContent(offlineCliAuthTarget) : null;
+  const offlinePendingSnapshot = typeof snapshotFileContent === 'function' ? snapshotFileContent(PENDING_CODEBUDDY_SWITCH_FILE) : null;
+  // 先落一个待生效标记：万一切换过程中进程意外退出（CLI 已写新账号、宿主文件还没写），
+  // 下次启动会按标记把宿主也收敛到目标账号，不会长期停在两边不同账号的错位状态。
+  try { if (typeof writePendingCodeBuddySwitch === 'function') writePendingCodeBuddySwitch(id); } catch (_) {}
   let cliSync = null;
   try {
     if (typeof reconcileCodeBuddyCliAuth === 'function') cliSync = reconcileCodeBuddyCliAuth(session, { force: true });
@@ -4425,12 +4412,34 @@ async function writeOfflineCodeBuddySwitch(uid) {
   let cliAuthSynced = !!(cliSync && cliSync.synced === true);
   if (!cliAuthSynced) {
     try {
-      const cli = readCodeBuddyCliAuthSession();
+      const cli = typeof readCodeBuddyCliAuthSession === 'function' ? readCodeBuddyCliAuthSession() : null;
       cliAuthSynced = !!(cli && cli.session && cli.session.account
         && accountIdentity(cli.session.account) === id
         && sessionDomainMatchesProfile(cli.session));
     } catch (_) {}
   }
+  if (!cliAuthSynced) {
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(offlineCliSnapshot); } catch (_) {}
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(offlinePendingSnapshot); } catch (_) {}
+    const error = new Error('官方 CLI 登录文件同步失败 已取消离线切号 请重试');
+    error.code = 'CODEBUDDY_CLI_SYNC_FAILED';
+    throw error;
+  }
+  // 写入登录文件前把 lastRefreshTime 刷到当前（同切号/CLI 对齐）：CodeDaddy 下次启动或
+  // 官方 CLI 读到文件时不会立即拿刚写入的 refresh token 抢跑换发。
+  try { if (typeof freshenSessionRefreshTimestamp === 'function') freshenSessionRefreshTimestamp(session); } catch (_) {}
+  try {
+    writeCodeBuddySessionFile(session);
+  } catch (error) {
+    // 原生登录文件没写成：CLI 登录文件回滚到切换前，桌面端与 CLI 仍一起停在原账号。
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(offlineCliSnapshot); } catch (_) {}
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(offlineHostSnapshot); } catch (_) {}
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(offlinePendingSnapshot); } catch (_) {}
+    throw error;
+  }
+  invalidateCurrentAccountCache();
+  clearTokenRejected(id);
+  writeCodeBuddyNativeState(id, false);
   log(`[cli] 离线选择账号 ${id} 已写入登录文件 下次打开 CodeDaddy 自动应用`);
   return {
     ok: true,
@@ -4457,6 +4466,186 @@ function isCodeBuddyOfflineSwitchError(error) {
 }
 /* [cli-offline-switch] end */
 
+/* [codebuddy-switch-guard] begin
+   切号事务保护：CodeDaddy 桌面端与官方 CLI 共用同一套账号体系，两者都能发起切换。
+   切换前先停掉当前账号仍在生成的对话，再把两边的登录文件成对切到目标账号；任一步失败按
+   宿主实际登录态回滚/对齐 CLI，杜绝账号不同步导致的两边各拿一条链刷新、触发复用吊销。 */
+const CODEBUDDY_STOP_INTERVAL_MS = 250;
+const CODEBUDDY_STOP_MAX_ATTEMPTS = 24;
+// 桌面端成对切号事务进行中：pending 标记只做崩溃兜底，不允许 syncCodeBuddyAuth 把事务中的
+// 宿主读取当成离线排队去重写登录文件，否则会掩盖宿主写入失败并留下错位状态。
+let codeBuddyPairedSwitchInProgress = false;
+
+/** 在 CodeDaddy Agents 页面里找可见的停止生成按钮并点击，返回点击前仍在生成的按钮数。 */
+function codeBuddyStopGenerationExpression() {
+  return `(function () {
+  var doc = document;
+  var root = doc.querySelector('#codebuddy-agents-container') || doc;
+  var scopes = Array.prototype.slice.call(root.querySelectorAll('.agents-split-pane[data-conversation-id]'));
+  if (!scopes.length) scopes = [root];
+  function visible(el) {
+    if (!el || !el.getBoundingClientRect) return false;
+    if (el.closest && el.closest('.wbs-root')) return false;
+    var rect = el.getBoundingClientRect();
+    if (!(rect.width > 0 && rect.height > 0)) return false;
+    if (el.disabled === true || el.getAttribute('aria-disabled') === 'true') return false;
+    if (el.closest && el.closest('[hidden],[aria-hidden="true"]')) return false;
+    var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+    if (style && (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none')) return false;
+    return true;
+  }
+  function stopButtons(scope) {
+    var selectors = [
+      '[aria-label*="点击停止"]',
+      '[aria-label*="停止生成"]',
+      'button.cr-send-button--stop',
+      'button[aria-label*="停止"]',
+      '[role="button"][aria-label*="停止"]',
+      'button[aria-label*="Stop generating"]',
+      'button[aria-label="Stop"]',
+      'button[title*="停止生成"]',
+      '[class*="stopGenerate"]',
+      '[class*="StopGenerate"]'
+    ];
+    var list = [];
+    selectors.forEach(function (selector) {
+      Array.prototype.slice.call(scope.querySelectorAll(selector)).forEach(function (el) {
+        if (list.indexOf(el) === -1) list.push(el);
+      });
+    });
+    return list.filter(visible);
+  }
+  var clicked = 0;
+  var busy = 0;
+  scopes.forEach(function (scope) {
+    var buttons = stopButtons(scope);
+    busy += buttons.length;
+    buttons.forEach(function (button) {
+      try { button.click(); clicked += 1; } catch (_) {}
+    });
+  });
+  return { busy: busy, clicked: clicked };
+})()`;
+}
+
+function snapshotFileContent(file) {
+  if (!file) return null;
+  try {
+    const exists = fs.existsSync(file);
+    return { file, exists, text: exists ? fs.readFileSync(file, 'utf8') : '' };
+  } catch (_) {
+    return null;
+  }
+}
+
+function restoreFileContent(snapshot) {
+  if (!snapshot || !snapshot.file) return false;
+  try {
+    if (!snapshot.exists) {
+      try { fs.unlinkSync(snapshot.file); } catch (_) {}
+      return true;
+    }
+    fs.mkdirSync(path.dirname(snapshot.file), { recursive: true, mode: 0o700 });
+    const tmp = snapshot.file + '.wdd-restore.' + process.pid + '.' + Math.random().toString(36).slice(2);
+    fs.writeFileSync(tmp, snapshot.text, { mode: 0o600 });
+    fs.renameSync(tmp, snapshot.file);
+    try { fs.chmodSync(snapshot.file, 0o600); } catch (_) {}
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 切号前停止当前账号所有正在生成的 CodeDaddy 对话并等待停止按钮消失；
+ *  停不下来（超时）直接抛 ACCOUNT_CONVERSATION_RUNNING，不允许在旧账号对话未结束时切走登录态。 */
+async function stopActiveCodeBuddyConversations(reason = 'account-switch', options = {}) {
+  if (!PROFILE || PROFILE.kind !== 'codebuddy') return { stopped: true, pages: 0, clicked: 0 };
+  let pages = [];
+  try { pages = typeof activeIdePages === 'function' ? activeIdePages() : []; } catch (_) { pages = []; }
+  if (!pages || !pages.length) return { stopped: true, pages: 0, clicked: 0 };
+  const expression = codeBuddyStopGenerationExpression();
+  const evaluatePages = async () => {
+    let busy = 0;
+    let clicked = 0;
+    for (const entry of pages) {
+      try {
+        const res = await ideSend(entry, 'Runtime.evaluate', { expression, returnByValue: true });
+        const value = res && res.result && res.result.value;
+        if (value && typeof value === 'object') {
+          busy += Number(value.busy) || 0;
+          clicked += Number(value.clicked) || 0;
+        }
+      } catch (_) {}
+    }
+    return { busy, clicked };
+  };
+  const intervalMs = Number(options.intervalMs) > 0 ? Number(options.intervalMs) : CODEBUDDY_STOP_INTERVAL_MS;
+  const maxAttempts = Number(options.maxAttempts) > 0 ? Number(options.maxAttempts) : CODEBUDDY_STOP_MAX_ATTEMPTS;
+  let totalClicked = 0;
+  let sawBusy = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const state = await evaluatePages();
+    totalClicked += state.clicked;
+    if (state.busy > 0) sawBusy = true;
+    if (state.busy === 0) {
+      if (sawBusy) {
+        try { log(`[switch] ${reason} 切换前已停止当前账号进行中的对话 clicked=${totalClicked}`); } catch (_) {}
+      }
+      return { stopped: true, pages: pages.length, clicked: totalClicked };
+    }
+    if (attempt + 1 < maxAttempts) {
+      if (typeof waitMs === 'function') await waitMs(intervalMs);
+    }
+  }
+  const error = new Error('当前账号还有对话正在生成 请先停止后再切换');
+  error.code = 'ACCOUNT_CONVERSATION_RUNNING';
+  throw error;
+}
+
+/** 宿主切号失败或复核失败后，把 CLI 登录文件对齐到宿主实际状态（绝不改写宿主，避免覆盖
+ *  用户观察窗内自己新登录的账号）：宿主在目标账号→强制对齐目标；宿主退回/变成其它账号→
+ *  用宿主当前会话重写 CLI；读不到宿主→恢复切换前的 CLI 快照。 */
+async function reconcileCodeBuddyCliAfterFailedSwitch(cliSnapshot, targetSession) {
+  const targetUid = targetSession && targetSession.account ? accountIdentity(targetSession.account) : '';
+  const targetAuth = targetSession && targetSession.auth && typeof targetSession.auth === 'object' ? targetSession.auth : null;
+  const targetToken = targetAuth ? String(targetAuth.refreshToken || targetAuth.refresh_token || targetAuth.accessToken || targetAuth.access_token || '') : '';
+  let live = null;
+  try { live = codeBuddyNative && typeof codeBuddyNative.read === 'function' ? await codeBuddyNative.read() : null; } catch (_) { live = null; }
+  const liveUid = live && live.account ? accountIdentity(live.account) : '';
+  const liveOnTarget = (() => {
+    if (!liveUid || liveUid !== targetUid) return false;
+    if (!targetToken) return true;
+    const liveAuth = live && live.auth && typeof live.auth === 'object' ? live.auth : null;
+    if (!liveAuth) return false;
+    if (typeof sameSessionCredential === 'function') return sameSessionCredential(liveAuth, targetAuth || {});
+    const liveToken = String(liveAuth.refreshToken || liveAuth.refresh_token || liveAuth.accessToken || liveAuth.access_token || '');
+    return liveToken === targetToken;
+  })();
+  if (liveOnTarget) {
+    try {
+      if (targetSession && typeof writeCodeBuddyCliAuthSession === 'function') {
+        const synced = writeCodeBuddyCliAuthSession(targetSession, { force: true });
+        if (synced && synced.synced === true) return { aligned: true, uid: liveUid, action: 'keep-target' };
+      }
+    } catch (_) {}
+    restoreFileContent(cliSnapshot);
+    return { aligned: false, uid: liveUid, action: 'restore-cli' };
+  }
+  if (live && live.account && live.auth && sessionDomainMatchesProfile(live)
+    && typeof writeCodeBuddyCliAuthSession === 'function') {
+    try {
+      const synced = writeCodeBuddyCliAuthSession(live, { force: true });
+      if (synced && synced.synced === true) {
+        try { log(`[switch] 宿主切号未完成 已将官方 CLI 登录文件对齐到宿主当前账号 ${liveUid || '未知'}`); } catch (_) {}
+        return { aligned: true, uid: liveUid, action: 'follow-host' };
+      }
+    } catch (_) {}
+  }
+  restoreFileContent(cliSnapshot);
+  return { aligned: false, uid: liveUid, action: 'restore-cli' };
+}
+/* [codebuddy-switch-guard] end */
+
 function syncCodeBuddyAuth() {
   const work = nativeAuthSyncTail.catch(() => {}).then(async () => {
     // CLI 离线切换排队：在 CodeDaddy 宿主重新可用前保留所选登录文件，
@@ -4466,7 +4655,11 @@ function syncCodeBuddyAuth() {
       if (pending) {
         let pendingHost = null;
         try { pendingHost = await codeBuddyNative.read(); } catch (_) {}
-        if (!pendingHost || !pendingHost.account || accountIdentity(pendingHost.account) !== pending.uid) {
+        const pendingHostMatches = !!(pendingHost && pendingHost.account && accountIdentity(pendingHost.account) === pending.uid);
+        if (pendingHostMatches) {
+          // 宿主原生会话已经是排队的目标账号：说明排队切换已经生效，清除标记继续正常同步。
+          clearPendingCodeBuddySwitch();
+        } else if (!codeBuddyPairedSwitchInProgress) {
           let pendingSession = null;
           try { pendingSession = readCodeBuddyBackupSession(pending.uid); } catch (_) {}
           if (pendingSession) {
@@ -4491,8 +4684,6 @@ function syncCodeBuddyAuth() {
           if (pendingHost && pendingHost.account) applyPendingCodeBuddySwitch().catch(() => {});
           return pendingSession;
         }
-        // 宿主原生会话已经是排队的目标账号：说明排队切换已经生效，清除标记继续正常同步。
-        clearPendingCodeBuddySwitch();
       }
     }
     let session = await codeBuddyNative.read();
@@ -4761,44 +4952,43 @@ async function switchAccountForProfile(uid, options = {}) {
   const switchStartedAt = Date.now();
   lastAccountSwitchAt = switchStartedAt;
   const switchingFromUid = String((currentAccount() || {}).uid || '').trim();
-  // 同一账号的 refresh token 在服务端只有一条链：一边换发成功，另一边手里的旧值立刻作废；
-  // 两边同时持有登录态时，落后那方再去换发就会触发复用检测，把整条链一起吊销。
-  // 实测 182****8537 同时在两个产品登录，四分钟内两边全部掉线。所以切号前必须拦住，
-  // 而不是把对方的登录态复制过来制造第二个持有者。判定放在任何写操作之前。
-  const liveElsewhere = liveAccountHolderElsewhere(uid);
-  // 切到当前账号本身是幂等操作：不能因为官方 CLI 残留同一账号的登录文件把自己拦住。
-  if (liveElsewhere && switchingFromUid !== String(uid)) {
-    const peerName = liveHolderAppName(liveElsewhere.profileId);
-    const selfName = (getProfile(PROFILE.id) || {}).appName || PROFILE.id;
-    const error = new Error(
-      `该账号正在 ${peerName} 使用 两边同时登录会把凭据一起作废 请先在 ${peerName} 切换到其它账号 或在 ${selfName} 重新登录该账号`,
-    );
-    error.code = 'ACCOUNT_IN_USE_ELSEWHERE';
-    throw error;
-  }
   await captureSessionPins();
-  // 目标账号在本产品已被服务端拒绝时，先尝试从其它产品接回一份可用快照再切：否则写进
-  // 宿主的还是死凭据，宿主会自行回退到上一个账号，会话归属却留在原账号。
-  await reseedRejectedAccount(uid, 'switch', { force: true }).catch(() => {});
   let switchBackupFile = '';
   try { switchBackupFile = accountBackupFile(uid); } catch (_) {}
+  // 宿主登录域校验：WorkBuddy 5.13 只刷新自身登录域签发的链，把其它产品域名签发的
+  // 备份写进登录位会被宿主立刻判失效并退出登录。域不匹配只允许重新登录新建一条链。
+  let switchBackupSession = null;
+  if (switchBackupFile) {
+    try { switchBackupSession = readSessionFile(switchBackupFile); } catch (_) { switchBackupSession = null; }
+  }
+  if (switchBackupSession && !sessionDomainMatchesProfile(switchBackupSession)) {
+    const error = new Error('该账号凭据不是当前客户端登录域签发 请用 登录新账号 按钮重新授权 登录会新建一条链');
+    error.code = 'ACCOUNT_HOST_DOMAIN_MISMATCH';
+    throw error;
+  }
   // 切号时绝不主动换发。accessToken 有 28 天有效期，提前换发只会和宿主自己的刷新撞车：
   // 宿主先读到旧 refresh token，我们抢先换发把它作废，宿主随后用旧值刷新就触发复用检测，
   // 服务端把整条链（含我们刚换到的那份）一起吊销。实测 10:04:32 切号，10:05:36 熔断，
-  // 整段只有本产品的两次刷新和宿主的自动刷新。只在服务端明确拒绝过这份凭据时才拦。
+  // 整段只有本产品的两次刷新和宿主的自动刷新。
+  // 服务端明确拒绝过这份凭据（同签名）就直接拦下：死链写进宿主只会被清空，而且绝不能再
+  // 拿它换发一次——重放死 refresh token 会触发账号级吊销，把同账号在其它产品正在使用的
+  // 会话一起踢下线。刷新救不回已吊销的链，只有重新登录新建一条链（备份签名变化）能解除。
   const rejectedNow = !!switchBackupFile
     && !!persistedAccountRejection(uid, accountBackupSignature(switchBackupFile));
   if (rejectedNow) {
-    const revalidated = await refreshAccountBackupToken(uid, { force: true }).catch(() => null);
-    const stillRejected = !!switchBackupFile
-      && !!persistedAccountRejection(uid, accountBackupSignature(switchBackupFile));
-    if (stillRejected && !accountCredentialAccepted(revalidated)) {
-      // 死链不能切：写进宿主只会被清空并让会话归属留在原账号。但必须给用户一条出路，
-      // 刷新接口救不回已吊销的链，只有登录能在服务端新建一条。
-      const error = new Error('该账号凭据已失效 请用 登录新账号 按钮以该账号重新授权 登录会新建一条链');
-      error.code = 'ACCOUNT_CREDENTIAL_REVOKED';
-      throw error;
-    }
+    const error = new Error('该账号凭据已失效 请用 登录新账号 按钮以该账号重新授权 登录会新建一条链');
+    error.code = 'ACCOUNT_CREDENTIAL_REVOKED';
+    throw error;
+  }
+  // 这条刷新链若被优先级更高的其它产品副本持有（旧版跨产品镜像或手动导入留下的同链副本），
+  // 切进去会让两个产品拿同一条链抢跑换发触发账号级吊销：直接拦下，请用户在本产品重新登录。
+  const foreignOwner = switchBackupSession && typeof foreignChainOwner === 'function'
+    ? foreignChainOwner(switchBackupSession, uid)
+    : null;
+  if (foreignOwner) {
+    const error = new Error('该账号登录态已在其它产品使用 请点登录新账号在本产品重新授权');
+    error.code = 'ACCOUNT_FOREIGN_CHAIN';
+    throw error;
   }
   if (!codeBuddyNative) {
     const sharing = PROFILE.kind === 'workbuddy' ? syncSharedPersonaForSwitch({ dataRoot: PROFILE.dataRoot,
@@ -4817,13 +5007,15 @@ async function switchAccountForProfile(uid, options = {}) {
     catch (error) { if (sharing && sharing.rollback) sharing.rollback(); throw error; }
     // 登录位写完后兜底清理顶层扁平副本残留：只动 token/refreshToken 等顶层副本键，不动 auth 与信封。
     try { if (result && typeof repairFlatCredentialFile === 'function') repairFlatCredentialFile(result.authFile || AUTH_FILE); } catch (_) {}
-    // 登录位已切到新账号：官方 CLI 登录文件若也登录着同一账号但凭据更旧，顺手对齐
-    // （不同账号不动——WorkDaddy 与 CLI 允许各自使用不同账号，冲突由切号拦截负责）。
-    try {
-      if (result && typeof syncCodeBuddyCliAuthForUid === 'function') {
-        syncCodeBuddyCliAuthForUid(uid, result.authFile || AUTH_FILE);
-      }
-    } catch (_) {}
+    // 登录位已切到新账号：官方 CLI 登录文件只归 CodeDaddy 的账号体系对齐，
+    // WorkDaddy 与其它产品各自独立登录，不再动其它产品的登录文件。
+    if (PROFILE.kind === 'codebuddy') {
+      try {
+        if (result && typeof syncCodeBuddyCliAuthForUid === 'function') {
+          syncCodeBuddyCliAuthForUid(uid, result.authFile || AUTH_FILE);
+        }
+      } catch (_) {}
+    }
     // 先完成登录态切换，再把会话归属迁到新账号。迁移失败不影响登录，
     // 但会把错误回传给面板，避免用户以为会话已经跟随。
     let sharedPoolMigration = null;
@@ -4868,23 +5060,99 @@ async function switchAccountForProfile(uid, options = {}) {
   try {
     if (typeof adoptNewerPeerSession === 'function') session = adoptNewerPeerSession(session);
   } catch (_) {}
+  // 采用官方 CLI/共享登录位里更新的凭据后会话可能换了链或时间戳，再判一次同链副本归属。
+  const foreignAfterAdopt = typeof foreignChainOwner === 'function' ? foreignChainOwner(session, uid) : null;
+  if (foreignAfterAdopt) {
+    const error = new Error('该账号登录态已在其它产品使用 请点登录新账号在本产品重新授权');
+    error.code = 'ACCOUNT_FOREIGN_CHAIN';
+    throw error;
+  }
+  if (!sessionDomainMatchesProfile(session)) {
+    const error = new Error('该账号凭据不是当前客户端登录域签发 请用 登录新账号 按钮重新授权 登录会新建一条链');
+    error.code = 'ACCOUNT_HOST_DOMAIN_MISMATCH';
+    throw error;
+  }
   // 目标备份若带顶层扁平凭据副本（从 WorkBuddy 宿主文件采集来的），写入宿主前先清理：明文
   // 文件对齐到 auth，加密信封文件移除旧格式残留，避免把刷新前的旧 refresh token 交给宿主。
   try { if (typeof syncFlatCredentialFields === 'function' && session && session.auth) syncFlatCredentialFields(session, session, session.auth, session.account); } catch (_) {}
-  // CodeDaddy 与官方 CLI 共用同一条链：原生服务写入后宿主会按 lastRefreshTime 决定是否
-  // 立即刷新，随后同步给 CLI 登录文件也带着同一时间戳。写入前把时间戳刷到当前时间，
-  // 让宿主与 CLI 的立即刷新都被 30s success-cooldown 跳过（与 WorkBuddy 分支一致）。
+  const previousUid = switchingFromUid || String((currentAccount() || {}).uid || '');
+  // 切换前先停掉当前账号仍在生成的对话：旧账号的流式回复/工具执行还在跑时切走登录态，
+  // 后续收尾请求会用旧凭据触发 401，或把消息与归属写乱；停不下来直接拒绝切换。
+  if (previousUid !== String(uid) && typeof stopActiveCodeBuddyConversations === 'function') {
+    await stopActiveCodeBuddyConversations('account-switch');
+  }
+  // CodeDaddy 与官方 CLI 共用同一条链，必须一起切到目标账号：先快照并写入官方 CLI 登录文件
+  // （CLI 可能正运行），失败则宿主尚未改动直接取消；宿主写入/复核失败时按宿主实际登录态
+  // 回滚或对齐 CLI，绝不允许出现桌面端与 CLI 各停在一个账号的错位状态。
+  const pairedCliAuthFile = typeof resolveCodeBuddyCliAuthFile === 'function' ? resolveCodeBuddyCliAuthFile() : '';
+  const pairedCliSnapshot = typeof snapshotFileContent === 'function' ? snapshotFileContent(pairedCliAuthFile) : null;
+  const pairedPendingSnapshot = typeof snapshotFileContent === 'function' && typeof PENDING_CODEBUDDY_SWITCH_FILE !== 'undefined'
+    ? snapshotFileContent(PENDING_CODEBUDDY_SWITCH_FILE) : null;
+  // 成对写入前先落待生效标记：切号中途进程意外退出（CLI 已写新账号、宿主还没写）时，
+  // 下次启动会按标记把宿主也收敛到目标账号，不会长期停在两边不同账号的错位状态。
+  codeBuddyPairedSwitchInProgress = true;
+  try { if (typeof writePendingCodeBuddySwitch === 'function') writePendingCodeBuddySwitch(String(uid)); } catch (_) {}
+  let pairedCliSynced = false;
+  if (pairedCliAuthFile && typeof writeCodeBuddyCliAuthSession === 'function') {
+    let cliPre = null;
+    try { cliPre = writeCodeBuddyCliAuthSession(session, { force: true }); } catch (_) { cliPre = null; }
+    pairedCliSynced = !!(cliPre && cliPre.synced === true);
+    if (!pairedCliSynced) {
+      try {
+        const cli = typeof readCodeBuddyCliAuthSession === 'function' ? readCodeBuddyCliAuthSession() : null;
+        pairedCliSynced = !!(cli && cli.session && cli.session.account
+          && accountIdentity(cli.session.account) === String(uid)
+          && sessionDomainMatchesProfile(cli.session));
+      } catch (_) {}
+    }
+    if (!pairedCliSynced) {
+      try { if (typeof restoreFileContent === 'function') restoreFileContent(pairedCliSnapshot); } catch (_) {}
+      try { if (typeof restoreFileContent === 'function') restoreFileContent(pairedPendingSnapshot); } catch (_) {}
+      codeBuddyPairedSwitchInProgress = false;
+      const error = new Error('官方 CLI 登录文件同步失败 已停止切换 请重试');
+      error.code = 'CODEBUDDY_CLI_SYNC_FAILED';
+      throw error;
+    }
+  }
+  // 写入前把时间戳刷到当前时间，让宿主与 CLI 的立即刷新都被 30s success-cooldown 跳过
+  // （与 WorkBuddy 分支一致），避免双方拿同一 refresh token 抢跑换发触发复用吊销。
   try { if (typeof freshenSessionRefreshTimestamp === 'function') freshenSessionRefreshTimestamp(session); } catch (_) {}
-  const previousUid = String((currentAccount() || {}).uid || '');
-  const result = await codeBuddyNative.replace(session);
-  if (!result || String(result.uid) !== String(session.account.uid)) throw new Error('CodeBuddy 未确认账号切换');
-  const current = await syncCodeBuddyAuth();
-  if (!current || accountIdentity(current.account) !== String(uid)) throw new Error('CodeBuddy 账号复核失败');
-  backupCurrent(DATA_DIR, log);
-  await ensureCodeBuddySwitchStable(session, uid, {
-    previousUid,
-    allowCorrect: options.skipSessionMigration !== true,
-  });
+  let result;
+  try {
+    result = await codeBuddyNative.replace(session);
+    if (!result || String(result.uid) !== String(session.account.uid)) throw new Error('CodeBuddy 未确认账号切换');
+  } catch (error) {
+    // 宿主没切成功：按宿主实际登录态回滚/对齐官方 CLI 登录文件，不能只切了 CLI 留下两个账号。
+    try { if (typeof reconcileCodeBuddyCliAfterFailedSwitch === 'function') await reconcileCodeBuddyCliAfterFailedSwitch(pairedCliSnapshot, session); } catch (_) {}
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(pairedPendingSnapshot); } catch (_) {}
+    codeBuddyPairedSwitchInProgress = false;
+    throw error;
+  }
+  let current;
+  try {
+    current = await syncCodeBuddyAuth();
+    if (!current || accountIdentity(current.account) !== String(uid)) throw new Error('CodeBuddy 账号复核失败');
+    backupCurrent(DATA_DIR, log);
+    await ensureCodeBuddySwitchStable(session, uid, {
+      previousUid,
+      allowCorrect: options.skipSessionMigration !== true,
+    });
+  } catch (error) {
+    // 复核/稳定窗失败（含用户在观察窗内自己登录了其它账号）：不改写宿主，按宿主当前账号
+    // 对齐官方 CLI 登录文件，保证桌面端与 CLI 仍指向同一个账号后再把失败抛给上层。
+    try { if (typeof reconcileCodeBuddyCliAfterFailedSwitch === 'function') await reconcileCodeBuddyCliAfterFailedSwitch(pairedCliSnapshot, session); } catch (_) {}
+    try { if (typeof restoreFileContent === 'function') restoreFileContent(pairedPendingSnapshot); } catch (_) {}
+    codeBuddyPairedSwitchInProgress = false;
+    throw error;
+  }
+  // 宿主与 CLI 都已稳定在目标账号上：收尾清掉本次成对切换的待生效标记。
+  try {
+    if (typeof readPendingCodeBuddySwitch === 'function' && typeof clearPendingCodeBuddySwitch === 'function') {
+      const leftPending = readPendingCodeBuddySwitch();
+      if (leftPending && String(leftPending.uid) === String(uid)) clearPendingCodeBuddySwitch();
+    }
+  } catch (_) {}
+  codeBuddyPairedSwitchInProgress = false;
   // CodeDaddy 与官方 CodeBuddy CLI 必须是同一个账号：宿主切换/复核完成后，强制把官方 CLI
   // 登录文件对齐到目标账号（含把刚刷新出的凭据写过去），避免 CLI 还停在旧账号或拿着旧
   // refresh token 换发，触发服务端复用检测把整条链一起吊销。
@@ -4953,12 +5221,9 @@ function scheduleBackup(reason) {
       // 每次登录文件变化/定时备份都把残留清掉（加密信封文件移除、明文 CLI 文件对齐）。
       try { if (typeof repairFlatCredentialFile === 'function') repairFlatCredentialFile(AUTH_FILE); } catch (_) {}
       backupCurrent(DATA_DIR, log);
-      // 宿主自己换发（用户在客户端里继续用）也必须立刻传播给同区其它产品：
-      // 这次换发已经吊销了对方手里那份 refresh token，不传播就会把对方拖成过期。
-      // 按登录文件签名去重，正常轮询不会反复写盘。
-      const liveUid = String((currentAccount() || {}).uid || '');
       // 用户在客户端登录页直接登录新账号时不走切号接口，这里补上切号后的会话归属处理，
       // 否则新账号登录后看到的还是空的会话列表。切号接口自己会迁移，30 秒内不重复处理。
+      const liveUid = String((currentAccount() || {}).uid || '');
       if (/^[A-Za-z0-9_-]{1,128}$/.test(liveUid)) {
         const fromUid = lastSeenLiveUid;
         if (liveUid !== fromUid) {
@@ -4973,15 +5238,6 @@ function scheduleBackup(reason) {
             syncSessionPins(fromUid, liveUid).catch(() => {});
             noteAccountSwitchWatermark(Date.now());
           }
-        }
-        let signature = '';
-        try {
-          const stat = fs.statSync(AUTH_FILE);
-          signature = `${liveUid}:${stat.mtimeMs}:${stat.size}`;
-        } catch (_) {}
-        if (signature && signature !== lastLiveMirrorSignature) {
-          lastLiveMirrorSignature = signature;
-          mirrorAccountToPeers(liveUid);
         }
       }
     } catch (e) {
@@ -7313,22 +7569,33 @@ function isTokenRejected(uid) {
   }
   return true;
 }
-/** 这个账号是否已知凭据失效：命中内存 TTL、账号列表拒绝标记或持久化拒绝记录。 */
-function credentialRejectionKnown(uid, accountMeta) {
-  if (!uid) return false;
-  if (isTokenRejected(uid)) return true;
-  if (accountMeta && accountMeta.authRejected === true) return true;
+/**
+ * 这份备份（同签名）是否已被服务端持久判定吊销。签名变化（重新登录得到新链）后自动失效。
+ * 注意它只看持久化记录，不看内存 isTokenRejected：401 自愈前 withAccountAuthRetry 会刚把内存标记置位。
+ */
+function credentialRejectionPersisted(uid) {
   try {
     return !!persistedAccountRejection(uid, accountBackupSignature(accountBackupFile(uid)));
   } catch (_) {
     return false;
   }
 }
+/** 这个账号是否已知凭据失效：命中内存 TTL、账号列表拒绝标记或持久化拒绝记录。 */
+function credentialRejectionKnown(uid, accountMeta) {
+  if (!uid) return false;
+  if (isTokenRejected(uid)) return true;
+  if (accountMeta && accountMeta.authRejected === true) return true;
+  return credentialRejectionPersisted(uid);
+}
 /** 401 后强制续期一次，返回可直接用于 HTTP 的明文 token；失败返回空字符串。 */
 async function refreshRejectedAccountToken(uid) {
   try {
-    // 401 自愈是「刚被服务端拒绝」后的唯一补救，不能被切号时刷新的 lastRefreshTime 静默期挡住。
-    const result = await refreshAccountBackupToken(uid, { force: true, graceBypass: true });
+    // 同签名持久化拒绝说明 refresh token 已被服务端吊销：绝不重放（会触发账号级连坐吊销）。
+    if (typeof credentialRejectionPersisted === 'function' && credentialRejectionPersisted(uid)) return '';
+    // 401 自愈同样必须遵守轮换静默期：刚刷过的 120 秒内备份里的 refresh token 可能已被宿主
+    // 或别的入口轮换，强刷会重放旧值触发复用检测；宿主持有更新登录态时由 live-session 分支
+    // 直接采用并重试，静默期内先沿用现有凭据，等下一轮再刷。
+    const result = await refreshAccountBackupToken(uid, { force: true });
     if (!result || result.error || !result.root) return '';
     if (result.skipped === true) {
       // 沿用登录态时只代表「没有换发」，不能把结果里的旧 token 当续期结果重试；
@@ -8777,96 +9044,15 @@ function markAccountAuthRejected(uid, signature, reason) {
 }
 /* [account-token-state] end */
 
-/* [profile-client-running] begin 其它产品的客户端此刻是否真的在运行。
- * 「一条刷新链只能有一个换发者」的持有者判定必须区分「正在使用」与「上次退出时留下的
- * 登录文件」：CodeDaddy 没打开时它的 native-current.info、官方扩展共享的 genie-ide
- * 文件、CLI 离线切号写下的登录文件都还留在磁盘上，只看文件会把那个账号永久标成
- * 「正在 CodeDaddy 使用」，切号被 ACCOUNT_IN_USE_ELSEWHERE 拦住且根本没有第二个刷新者。
- * 只有确认进程没在运行（false）才忽略它的登录文件；探测失败返回 null，按仍在运行处理。 */
-const PROFILE_CLIENT_RUNNING_TTL_MS = 5000;
-const profileClientRunningCache = new Map();
-function currentProbePlatform() {
-  try {
-    if (typeof process !== 'undefined' && process && typeof process.platform === 'string' && process.platform) return process.platform;
-  } catch (_) {}
-  return IS_WIN ? 'win32' : '';
-}
-const PROFILE_MAC_NEEDLES = {
-  'workbuddy-cn': ['/Applications/WorkBuddy.app/Contents/MacOS/'],
-  'workbuddy-ai': ['/Applications/WorkBuddy AI.app/Contents/MacOS/'],
-  'codebuddy-cn': ['/Applications/CodeBuddy CN.app/Contents/MacOS/'],
-  'codebuddy-intl': ['/Applications/CodeBuddy.app/Contents/MacOS/'],
-};
-const PROFILE_LINUX_NEEDLES = {
-  'workbuddy-cn': ['/opt/WorkBuddy/workbuddy', '/usr/lib/workbuddy/workbuddy', '/usr/bin/workbuddy', '/usr/local/bin/workbuddy'],
-  'workbuddy-ai': ['/opt/WorkBuddyAI/', '/usr/bin/workbuddy-ai', 'workbuddy-ai'],
-  'codebuddy-cn': ['/opt/CodeBuddy CN/codebuddy', '/usr/bin/codebuddy-cn'],
-  'codebuddy-intl': ['/opt/CodeBuddy/codebuddy', '/usr/bin/codebuddy'],
-};
-function profileProcessNeedles(profileId, platform) {
-  let profile = null;
-  try { profile = getProfile(profileId); } catch (_) {}
-  if (platform === 'win32') {
-    return profile && Array.isArray(profile.binaryNames)
-      ? profile.binaryNames.map((name) => String(name || '').trim()).filter(Boolean)
-      : [];
-  }
-  const needles = [];
-  const appPath = String(profile && profile.appPath || '').trim();
-  if (platform === 'darwin') {
-    if (/\.app$/i.test(appPath)) needles.push(path.join(appPath, 'Contents', 'MacOS') + path.sep);
-    for (const item of PROFILE_MAC_NEEDLES[profileId] || []) needles.push(item);
-  } else if (platform === 'linux') {
-    if (appPath && appPath.startsWith('/')) needles.push(appPath);
-    for (const item of PROFILE_LINUX_NEEDLES[profileId] || []) needles.push(item);
-  }
-  return Array.from(new Set(needles.filter(Boolean)));
-}
-function probeProfileBinaryRunning(profileId) {
-  const platform = currentProbePlatform();
-  if (!platform) return null;
-  const names = profileProcessNeedles(profileId, platform);
-  if (!names.length) return null;
-  if (platform === 'win32') {
-    let probed = false;
-    for (const name of names) {
-      const result = spawnSync('tasklist', ['/FI', `IMAGENAME eq ${name}`, '/NH', '/FO', 'CSV'], {
-        encoding: 'utf8', timeout: 2000, windowsHide: true,
-      });
-      if (result.error || result.status !== 0) continue;
-      probed = true;
-      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`"${escaped}"\\s*,\\s*"\\d+"`, 'i').test(String(result.stdout || ''))) return true;
-    }
-    return probed ? false : null;
-  }
-  let probed = false;
-  for (const name of names) {
-    const result = spawnSync('pgrep', ['-f', name], { stdio: 'ignore', timeout: 1500 });
-    if (result.error || result.status === null) continue;
-    probed = true;
-    if (result.status === 0) return true;
-  }
-  return probed ? false : null;
-}
-function profileClientRunning(profileId) {
-  if (!profileId || profileId === PROFILE.id) return true;
-  const now = Date.now();
-  const cached = profileClientRunningCache.get(profileId);
-  if (cached && now - cached.at < PROFILE_CLIENT_RUNNING_TTL_MS) return cached.value;
-  let value = null;
-  try { value = probeProfileBinaryRunning(profileId); } catch (_) { value = null; }
-  profileClientRunningCache.set(profileId, { at: now, value });
-  return value;
-}
+/* [profile-client-running] begin 各产品账号池完全独立，不再用其它产品客户端是否运行来判断账号占用。 */
 /* [profile-client-running] end */
 
 /* [account-live-chain] begin 一条刷新链只能有一个换发者。
- * 官方刷新接口会轮换 refresh token：任何一处拿旧值去换发，旧值立刻被吊销，其它还拿着
- * 旧值的地方（宿主自己的登录位、别的产品的备份）都会变成 refresh token revoked。
+ * 官方刷新接口会轮换 refresh token：同一产品的登录位（宿主、官方 CLI、扩展共享登录文件）
+ * 若同时拿旧值去换发，旧值立刻被吊销，其它还拿着旧值的地方都会变成 refresh token revoked。
  * 用户看到的就是「刚无感登录、还没使用就显示身份过期」。所以换发前必须先看这条链有没有
- * 正被某个产品的登录态使用：被使用就只把那份登录态同步进来，一个请求都不发；没人使用时
- * 才换发，并把新凭据镜像给同区其它产品的备份，避免它们拿着旧值等死。 */
+ * 正被本产品自己的登录态使用：被使用就只把那份登录态同步进来，一个请求都不发；没人使用
+ * 时才换发。各产品账号池独立，不读取也不复制其它产品的凭据。 */
 function liveSessionPath(profile) {
   if (!profile) return '';
   if (profile.authFile) return profile.authFile;
@@ -8891,7 +9077,6 @@ function readSessionFile(file) {
  * 宿主登录态和 CLI 登录文件同步切到同一个账号，否则两边各拿一条链（或同一条链的旧副本）
  * 去换发，很快触发服务端复用检测把整条链一起吊销。 */
 const CODEBUDDY_CLI_PROFILE_ID = 'codebuddy-cli';
-const CODEBUDDY_CLI_APP_NAME = 'CodeBuddy CLI';
 // 不能拿 ~/.codebuddy/logs 判断 CLI 是否在运行：那是 CodeDaddy IDE 宿主扩展写 429 日志的共享目录，
 // IDE 一开就会把日志目录写热。改为看进程表里有没有真正的 CLI 进程（并排除 IDE 与 WorkDaddy 自身进程）。
 const CODEBUDDY_CLI_ACTIVITY_CACHE_MS = 5000;
@@ -8940,6 +9125,7 @@ function codeBuddyCliRecentlyActive(now = Date.now()) {
   codeBuddyCliActivityCache = { at: t, active };
   return active;
 }
+/* CodeDaddy 可见 IDE 探测已移除：WorkDaddy 与 CodeDaddy 可同时使用，不再因 IDE 可见而跳过换发。 */
 function resolveCodeBuddyCliAuthFile() {
   const env = (typeof process !== 'undefined' && process.env) ? process.env : {};
   const explicit = String(env.CODEBUDDY_AUTH_FILE_PATH || '').trim().replace(/^"(.*)"$/, '$1').trim();
@@ -8975,28 +9161,232 @@ function sameSessionCredential(a, b) {
   if (ra || rb) return ra === rb;
   return String(a.accessToken || a.access_token || '') === String(b.accessToken || b.access_token || '');
 }
-function liveHolderAppName(profileId) {
-  if (profileId === CODEBUDDY_CLI_PROFILE_ID) return CODEBUDDY_CLI_APP_NAME;
-  try { return (getProfile(profileId) || {}).appName || profileId; } catch (_) { return profileId; }
+/* 同链副本仲裁：旧版跨产品镜像、手动导入或从别处复制的备份会把同一条刷新链（同一
+ * sessionState）留在多个产品里。各产品账号池独立后不再同步新凭据，两边都拿这条链去换发
+ * 就会触发服务端复用检测，而服务端吊销按账号（同 sub）生效，连坐在其它产品里正用着的
+ * 同一账号。这里按「同一条链只留一个换发者」仲裁：宿主登录位正在用的优先，其次凭据时间戳
+ * 更新的一方，再按产品固定顺序；落败副本不换发、不许切入本产品宿主，提示在本产品重新登录。
+ * 同账号的不同链（各自登录新建的 sessionState）互不影响，WorkBuddy 与 CodeDaddy 仍可同时使用。 */
+const CHAIN_OWNER_PRIORITY = ['workbuddy-cn', 'codebuddy-cn', 'workbuddy-ai', 'codebuddy-intl'];
+
+function sessionChainKey(session) {
+  const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : null;
+  if (!auth) return '';
+  const state = String(auth.sessionState || '').trim();
+  if (state) return 'state:' + state;
+  const refresh = String(auth.refreshToken || auth.refresh_token || '');
+  if (refresh) return 'refresh:' + refresh;
+  const access = String(auth.accessToken || auth.access_token || '');
+  return access ? 'access:' + access : '';
 }
-/** 当前产品认可的登录签发域名：API host 与官方认证 host 都算（WorkDaddy 国内版含
- * 旧 codebuddy.cn 备份与官方 workbuddy.cn 登录态），跨区域依然拒绝。 */
+
+function profileAccountsDir(profile) {
+  if (!profile) return '';
+  try {
+    if (typeof profileDataDir === 'function') {
+      const dataDir = profileDataDir(profile);
+      if (dataDir) return path.join(dataDir, 'accounts');
+    }
+  } catch (_) {}
+  return profile.authFile ? path.join(path.dirname(profile.authFile), 'accounts') : '';
+}
+
+function chainHolderEntry(profileId, file, session, live) {
+  const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : {};
+  const stamps = sessionTimestamps(auth);
+  return {
+    profileId,
+    file: String(file || ''),
+    uid: String((session && session.account && accountIdentity(session.account)) || ''),
+    live: live === true,
+    lastRefresh: stamps.lastRefresh,
+    expiresAt: stamps.expiresAt,
+  };
+}
+
+function chainHolderBeats(a, b) {
+  if (!!a.live !== !!b.live) return !!a.live;
+  if ((a.lastRefresh || 0) !== (b.lastRefresh || 0)) return (a.lastRefresh || 0) > (b.lastRefresh || 0);
+  if ((a.expiresAt || 0) !== (b.expiresAt || 0)) return (a.expiresAt || 0) > (b.expiresAt || 0);
+  const pa = CHAIN_OWNER_PRIORITY.indexOf(a.profileId);
+  const pb = CHAIN_OWNER_PRIORITY.indexOf(b.profileId);
+  return (pa === -1 ? 99 : pa) < (pb === -1 ? 99 : pb);
+}
+
+let chainPeerCache = { signature: '', entries: [] };
+/** 同区域其它产品里保存的会话（宿主登录位 + 账号池备份 + CodeDaddy 的 CLI/扩展共享登录位）。
+ *  只取判定同链所需的元数据，按候选文件 mtime/size 做短缓存，避免每次列表都全量解析。 */
+function peerChainSnapshot() {
+  const profiles = typeof PROFILES === 'object' && PROFILES ? PROFILES : {};
+  const ownId = PROFILE && PROFILE.id;
+  const candidates = [];
+  for (const peer of Object.values(profiles)) {
+    if (!peer || peer.id === ownId) continue;
+    if (peer.region && PROFILE && PROFILE.region && peer.region !== PROFILE.region) continue;
+    const liveFile = liveSessionPath(peer);
+    try { if (liveFile && fs.existsSync(liveFile)) candidates.push({ profileId: peer.id, file: liveFile, live: true }); } catch (_) {}
+    const accountsDir = profileAccountsDir(peer);
+    if (accountsDir) {
+      let names = [];
+      try { names = fs.readdirSync(accountsDir); } catch (_) { names = []; }
+      for (const name of names) {
+        if (!name.endsWith('.info')) continue;
+        candidates.push({ profileId: peer.id, file: path.join(accountsDir, name), live: false });
+      }
+    }
+    if (peer.kind === 'codebuddy') {
+      try {
+        const cliFile = typeof resolveCodeBuddyCliAuthFile === 'function' ? resolveCodeBuddyCliAuthFile() : '';
+        if (cliFile && fs.existsSync(cliFile)) candidates.push({ profileId: peer.id, file: cliFile, live: true, requireDomain: true });
+      } catch (_) {}
+      try {
+        const shared = typeof readCodeBuddyOfficialSharedAuth === 'function' ? readCodeBuddyOfficialSharedAuth(peer) : null;
+        if (shared && shared.file && fs.existsSync(shared.file)) candidates.push({ profileId: peer.id, file: shared.file, live: true, requireDomain: true });
+      } catch (_) {}
+    }
+  }
+  let signature = '';
+  for (const item of candidates) {
+    try {
+      const stat = fs.statSync(item.file);
+      signature += `${item.profileId}|${item.file}|${stat.mtimeMs}|${stat.size}\n`;
+    } catch (_) {}
+  }
+  if (chainPeerCache.signature === signature && Array.isArray(chainPeerCache.entries)) return chainPeerCache.entries;
+  const entries = [];
+  for (const item of candidates) {
+    const session = readSessionFile(item.file);
+    if (!session || !session.account || !session.auth || typeof session.auth !== 'object') continue;
+    if (item.requireDomain) {
+      const ownerProfile = profiles[item.profileId] || (PROFILE && PROFILE.id === item.profileId ? PROFILE : null);
+      if (ownerProfile && !sessionDomainMatchesProfile(session, ownerProfile)) continue;
+    }
+    const key = sessionChainKey(session);
+    if (!key) continue;
+    const entry = chainHolderEntry(item.profileId, item.file, session, item.live);
+    entry.key = key;
+    entries.push(entry);
+  }
+  chainPeerCache = { signature, entries };
+  return entries;
+}
+
+/** CodeDaddy 自身的官方登录位（扩展共享登录文件 + 官方 CLI 登录文件）也是本产品正在使用的
+ *  登录位：宿主/CLI 会拿它们手里的刷新链自行续期，同链仲裁时必须和宿主登录位同等计入，
+ *  否则 CodeDaddy 会把自己 CLI/共享位正在用的链接误判成其它产品持有。 */
+function ownCodeBuddyLoginHolders(key) {
+  const entries = [];
+  if (!PROFILE || PROFILE.kind !== 'codebuddy' || !key) return entries;
+  const push = (file, session) => {
+    if (!session || !session.account || !session.auth || typeof session.auth !== 'object') return;
+    if (sessionChainKey(session) !== key) return;
+    if (!sessionDomainMatchesProfile(session, PROFILE)) return;
+    const entry = chainHolderEntry(PROFILE.id, file, session, true);
+    entry.key = key;
+    entries.push(entry);
+  };
+  try {
+    if (typeof readCodeBuddyOfficialSharedAuth === 'function') {
+      const shared = readCodeBuddyOfficialSharedAuth(PROFILE);
+      if (shared && shared.session) push(shared.file, shared.session);
+    }
+  } catch (_) {}
+  try {
+    if (typeof readCodeBuddyCliAuthSession === 'function') {
+      const cli = readCodeBuddyCliAuthSession();
+      if (cli && cli.session) push(cli.file, cli.session);
+    }
+  } catch (_) {}
+  return entries;
+}
+
+function collectChainHolders(session, uid) {
+  const key = sessionChainKey(session);
+  if (!key) return [];
+  const wantedUid = String(uid || (session && session.account ? accountIdentity(session.account) : '') || '');
+  const ownProfileId = PROFILE && PROFILE.id;
+  const holders = [];
+  const keep = (entry) => !wantedUid || !entry.uid || entry.uid === wantedUid;
+  const ownBackup = chainHolderEntry(ownProfileId, '', session, false);
+  if (keep(ownBackup)) holders.push(ownBackup);
+  const ownLiveFile = liveSessionPath(PROFILE);
+  const ownLive = readSessionFile(ownLiveFile);
+  if (ownLive && sessionChainKey(ownLive) === key) {
+    const ownLiveEntry = chainHolderEntry(ownProfileId, ownLiveFile, ownLive, true);
+    if (keep(ownLiveEntry)) holders.push(ownLiveEntry);
+  }
+  for (const entry of ownCodeBuddyLoginHolders(key)) {
+    if (keep(entry)) holders.push(entry);
+  }
+  for (const entry of peerChainSnapshot()) {
+    if (entry.key !== key || !keep(entry)) continue;
+    holders.push(entry);
+  }
+  return holders;
+}
+
+/** 这条刷新链是否由优先级更高的其它产品副本持有。返回胜出对手信息，或 null 表示本产品可用。 */
+function foreignChainOwner(session, uid) {
+  try {
+    const holders = collectChainHolders(session, uid);
+    if (!holders.length) return null;
+    let best = holders[0];
+    for (let i = 1; i < holders.length; i++) {
+      if (chainHolderBeats(holders[i], best)) best = holders[i];
+    }
+    if (!best) return null;
+    return best.profileId === (PROFILE && PROFILE.id) ? null : best;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 本产品登录位文件存在却读不出有效会话（宿主正在写盘/切换瞬间）。此时无法确认持有者，
+ * 按「可能被宿主持有」处理：本轮不换发，避免拿刚被轮换掉的 refresh token 抢跑。 */
+function ownLiveSessionUnreadable() {
+  const ownFile = liveSessionPath(PROFILE);
+  if (!ownFile) return false;
+  try {
+    if (!fs.existsSync(ownFile)) return false;
+    if (!(fs.statSync(ownFile).size > 0)) return true;
+  } catch (_) { return false; }
+  return !readSessionFile(ownFile);
+}
+
+/** 当前产品宿主认可的登录签发域名：优先使用 profile 声明的 hostAuthHosts，
+ *  未声明时回退到认证 host / API host（兼容旧配置与测试夹具），跨区域仍拒绝。
+ *  WorkBuddy 5.13 宿主只刷新自身登录域签发的凭据，codebuddy.cn 签发的链写进去会立刻判失效。 */
 function profileAuthHosts(profile = PROFILE) {
   const hosts = [];
-  for (const value of [profile && profile.apiHost, profile && profile.authApiHost]) {
+  const explicit = profile && Array.isArray(profile.hostAuthHosts) ? profile.hostAuthHosts : [];
+  const values = explicit.length ? explicit : [profile && profile.authApiHost, profile && profile.apiHost];
+  for (const value of values) {
     const host = String(value || '').trim().replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
     if (host && !hosts.includes(host)) hosts.push(host);
   }
   return hosts;
 }
-/** 登录文件的签发域是否属于当前产品所在区域（避免把国际版/国内版登录文件当成同一条链）。 */
-function sessionDomainMatchesProfile(session) {
+/** 签发域是否符合产品登录域：官方不同版本会写 www、不带 www 或子域，
+ *  与 lib.js 的 origin 规则保持一致，只接受本产品根域及其子域，跨区仍拒绝。 */
+function profileAuthHostMatches(host, profile = PROFILE) {
+  const value = String(host || '').trim().toLowerCase().replace(/\.$/, '');
+  const expectedHosts = profileAuthHosts(profile);
+  if (!expectedHosts.length || !value) return true;
+  if (expectedHosts.includes(value)) return true;
+  return expectedHosts.some((expected) => {
+    const root = expected.replace(/^www\./, '');
+    return value === root || value.endsWith('.' + root);
+  });
+}
+/** 登录文件的签发域是否属于当前产品所在区域（避免把国际版/国内版登录文件当成同一条链）。
+ *  profile 可选：扫描同区其它产品（CLI / 扩展共享登录位）时按对方产品的登录域判断。 */
+function sessionDomainMatchesProfile(session, profile = PROFILE) {
   try {
-    const expectedHosts = profileAuthHosts();
     const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : {};
-    const raw = String(auth.domain || session.domain || '').toLowerCase();
-    const host = raw ? raw.replace(/^https?:\/\//i, '').split('/')[0] : '';
-    return !expectedHosts.length || !host || expectedHosts.includes(host);
+    const domainValue = auth.domain != null ? auth.domain : session.domain;
+    const raw = typeof domainValue === 'string' ? domainValue.toLowerCase() : '';
+    const host = raw ? raw.replace(/^https?:\/\//i, '').split('/')[0].split(':')[0] : '';
+    return profileAuthHostMatches(host, profile);
   } catch (_) { return true; }
 }
 /** 顶层扁平凭据副本（官方 CLI / 宿主 hosted-CLI 转换格式）使用的字段名。 */
@@ -9080,7 +9470,7 @@ function repairFlatCredentialFile(file) {
       const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : null;
       const now = Date.now();
       if (auth && Number(auth.expiresAt || 0) - now > 24 * 3600 * 1000
-        && !(Number(auth.lastRefreshTime || 0) > 0 && now - Number(auth.lastRefreshTime) < 25000)
+        && !(Number(auth.lastRefreshTime || 0) > 0 && now - Number(auth.lastRefreshTime) < 10000)
         && typeof wdCompatEncryptAuthJson === 'function') {
         auth.lastRefreshTime = now;
         stripFlatCredentialFields(session);
@@ -9117,7 +9507,7 @@ function repairFlatCredentialFile(file) {
  * 官方宿主 / 官方 CLI 读入会话后只要 lastRefreshTime 距今 < 30 秒就会跳过「恢复即立即刷新」
  * （success-cooldown）。写入宿主原生服务或 CLI 登录文件前先刷时间戳，避免刚写入的
  * refresh token 被宿主与 hosted CLI 两个认证源同时拿去换发、触发复用检测整链吊销。
- * accessToken 剩余有效期不足 1 天或 25 秒内刚刷过时不动。返回是否修改。 */
+ * accessToken 剩余有效期不足 1 天或 10 秒内刚刷过时不动。返回是否修改。 */
 function freshenSessionRefreshTimestamp(session, nowMs) {
   const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : null;
   if (!auth) return false;
@@ -9125,7 +9515,7 @@ function freshenSessionRefreshTimestamp(session, nowMs) {
   const expiresAt = Number(auth.expiresAt || 0);
   const lastRefresh = Number(auth.lastRefreshTime || 0);
   if (!(expiresAt - now > 24 * 3600 * 1000)) return false;
-  if (lastRefresh > 0 && now - lastRefresh < 25000) return false;
+  if (lastRefresh > 0 && now - lastRefresh < 10000) return false;
   if (lastRefresh > now) return false;
   auth.lastRefreshTime = now;
   return true;
@@ -9156,7 +9546,7 @@ function freshenBackupRefreshTimestamp(file) {
   const expiresAt = Number(auth.expiresAt || 0);
   const lastRefresh = Number(auth.lastRefreshTime || 0);
   if (!(expiresAt - now > 24 * 3600 * 1000)) return false;
-  if (lastRefresh > 0 && now - lastRefresh < 25000) return false;
+  if (lastRefresh > 0 && now - lastRefresh < 10000) return false;
   auth.lastRefreshTime = now;
   let output = session;
   if (encrypted) {
@@ -9256,6 +9646,7 @@ function writeCodeBuddyCliAuthSession(session, options = {}) {
 }
 /** 镜像到 CodeDaddy 后：官方 CLI 登录文件若也是这个账号且是旧凭据，同样更新成最新。 */
 function syncCodeBuddyCliAuthForUid(uid, sourceFile) {
+  if (PROFILE.kind !== 'codebuddy') return false;
   if (!sourceFile) return false;
   const current = readCodeBuddyCliAuthSession();
   if (!current) return false;
@@ -9288,6 +9679,7 @@ function adoptCodeBuddyCliSession(session) {
  * 官方 CLI 或官方共享文件自己刷新过时，本产品必须采用它的新凭据：手里的旧 refresh token
  * 已经被轮换掉，拿去换发或写回宿主都会触发复用检测把整条链一起吊销。 */
 function newerPeerSessionForUid(uid, baseAuth) {
+  if (PROFILE.kind !== 'codebuddy') return null;
   const wanted = String(uid || '');
   if (!wanted) return null;
   const candidates = [];
@@ -9359,11 +9751,11 @@ function reconcileCodeBuddyCliAuth(session, options = {}) {
   return writeCodeBuddyCliAuthSession(session, { force: options.force === true });
 }
 
-/** 收集正在使用该账号登录态的同区产品（本产品优先在前）；跨区产品不算，token 签发域不同。 */
+/** 收集正在使用该账号登录态的本产品登录位；各产品账号池独立，不再读取其它产品。
+ *  同一官方账号在不同产品分别登录各自形成独立刷新链，互不充当持有者。 */
 function liveAccountHolders(uid) {
   const wanted = String(uid || '');
   if (!wanted) return [];
-  const region = PROFILE.region;
   const nowMs = Date.now();
   const holders = [];
   const consider = (holder) => {
@@ -9379,63 +9771,31 @@ function liveAccountHolders(uid) {
     if (!hasRefresh && stamps.expiresAt > 0 && stamps.expiresAt <= nowMs) return;
     holders.push(holder);
   };
-  // 本产品自己的登录文件永远算持有者（宿主就拿着这条链，daemon 绝不能抢着换发）。
-  // 其它产品只有客户端真的在运行才算；没打开时留下的登录文件是上次退出的残留，
-  // 不代表有人在用这条链，否则切号会被残留账号永久拦住「该账号正在 X 使用」。
-  const activeProfile = (profileId) => {
-    if (profileId === PROFILE.id) return true;
-    if (typeof profileClientRunning !== 'function') return true;
-    return profileClientRunning(profileId) !== false;
-  };
-  const ids = [PROFILE.id].concat(Object.keys(PROFILES).filter((id) => id !== PROFILE.id));
-  for (const profileId of ids) {
-    let profile;
-    try { profile = getProfile(profileId); } catch (_) { continue; }
-    if (!profile || (region && profile.region && profile.region !== region)) continue;
-    const file = liveSessionPath(profile);
-    const session = readSessionFile(file);
+  const considerSession = (profileId, file, session, extra) => {
     const acct = session && session.account;
-    if (!acct || accountIdentity(acct) !== wanted) continue;
-    // 登录态里必须真的有一份能用的凭据。取钥失败/凭据被写坏时文件仍带 uid，
-    // 若把它当成持有者，这份备份会永远无法续期。
-    const liveAuth = session.auth && typeof session.auth === 'object' ? session.auth : null;
-    if (!liveAuth) continue;
-    // 账号匹配后再探测对方的客户端进程，避免为无关账号频繁启动 tasklist / pgrep。
-    if (!activeProfile(profileId)) continue;
-    consider({ profileId, file, session });
-  }
-  // 新版 WorkBuddy Code IDE 把登录态写在扩展共享文件里，官方原生服务读不到时 daemon 只能
-  // 通过 syncCodeBuddyAuth 看到它；这里也必须算作这条链的持有者，否则备份保活会和 IDE 抢着
-  // 用同一份 refreshToken 换发，后到的一方直接 revoked。IDE 没打开时这个文件同样是残留。
+    if (!acct || accountIdentity(acct) !== wanted) return;
+    if (!session || !session.auth || typeof session.auth !== 'object') return;
+    consider(Object.assign({ profileId, file, session }, extra || {}));
+  };
+  // 本产品自己的登录文件永远算持有者（宿主就拿着这条链，daemon 绝不能抢着换发）。
+  const ownFile = liveSessionPath(PROFILE);
+  considerSession(PROFILE.id, ownFile, readSessionFile(ownFile));
+  // 官方扩展共享登录文件与官方 CodeBuddy CLI 登录位属于 CodeDaddy 自身的账号体系；
+  // WorkDaddy 等其它产品不读取、不采用它们的凭据，避免重新形成跨产品共用刷新链。
+  if (PROFILE.kind !== 'codebuddy') return holders;
   if (typeof readCodeBuddyOfficialSharedAuth === 'function') {
     try {
       const shared = readCodeBuddyOfficialSharedAuth();
-      const session = shared && shared.session;
-      const acct = session && session.account;
-      if (acct && accountIdentity(acct) === wanted && session.auth && typeof session.auth === 'object') {
-        const sharedProfileId = PROFILE.kind === 'codebuddy'
-          ? PROFILE.id
-          : (PROFILE.region === 'intl' ? 'codebuddy-intl' : 'codebuddy-cn');
-        if (activeProfile(sharedProfileId)) {
-          consider({
-            profileId: sharedProfileId,
-            file: shared.file,
-            content: shared.content,
-            session,
-          });
-        }
+      if (shared) {
+        considerSession(PROFILE.id, shared.file, shared.session, { content: shared.content });
       }
     } catch (_) {}
   }
-  // 官方 CodeBuddy CLI 的登录文件同样是这条链的持有者（仅在确实在使用中时）：CLI 每次
-  // 启动/刷新都读这个文件；没在运行时留下的只是上次的副本，不算持有者，镜像时照样更新成最新。
   if (typeof readCodeBuddyCliAuthSession === 'function' && codeBuddyCliRecentlyActive()) {
     try {
       const cli = readCodeBuddyCliAuthSession();
-      if (cli && cli.session && cli.session.account && cli.session.auth
-          && accountIdentity(cli.session.account) === wanted
-          && sessionDomainMatchesProfile(cli.session)) {
-        consider({ profileId: CODEBUDDY_CLI_PROFILE_ID, file: cli.file, session: cli.session });
+      if (cli && cli.session && sessionDomainMatchesProfile(cli.session)) {
+        considerSession(CODEBUDDY_CLI_PROFILE_ID, cli.file, cli.session);
       }
     } catch (_) {}
   }
@@ -9454,22 +9814,6 @@ function liveAccountHolder(uid) {
     if (stamps.lastRefresh > base.lastRefresh || (stamps.lastRefresh === base.lastRefresh && stamps.expiresAt > base.expiresAt)) best = holder;
   }
   return best;
-}
-
-/** 正在使用该账号登录态的其它同区活跃产品（不含本产品）；跨产品冲突检测用。
- *  CodeDaddy 与官方 CodeBuddy CLI 必须始终是同一个账号：CLI 的登录文件由切号流程强制同步
- *  （reconcileCodeBuddyCliAuth / writeCodeBuddyCliAuthSession），不算跨产品冲突，否则用户
- *  在 CodeDaddy 里切到 CLI 正显示的账号会被自己拦住。WorkDaddy 与 CLI 仍是两个独立产品，
- *  CLI 正在使用的账号在 WorkDaddy 里切换会被 ACCOUNT_IN_USE_ELSEWHERE 拦下。 */
-function liveAccountHolderElsewhere(uid) {
-  const holders = liveAccountHolders(uid);
-  const cliIsCompanion = PROFILE.kind === 'codebuddy';
-  for (const holder of holders) {
-    if (holder.profileId === PROFILE.id) continue;
-    if (cliIsCompanion && holder.profileId === CODEBUDDY_CLI_PROFILE_ID) continue;
-    return holder;
-  }
-  return null;
 }
 
 function sessionTimestamps(auth) {
@@ -9542,40 +9886,6 @@ function accountCredentialAccepted(result) {
   return result.refreshed === true && result.persisted === true;
 }
 
-/** 把镜像到其它产品的凭据状态记进对方的 token-refresh 状态文件。
- * 对方 daemon 若以为「今天还没刷新过」，401 自愈或保活会拿刚镜像来的同一条链再换发一次，
- * 与宿主/本产品撞车；状态记上后对方重启或加载时就知道这份凭据刚落盘，不再主动换发。 */
-function recordMirroredPeerState(profileId, uid, targetFile, auth) {
-  if (!profileId || profileId === PROFILE.id || !targetFile || !auth || typeof auth !== 'object') return false;
-  try {
-    const dataDir = accountProfileDataDir(profileId);
-    if (!dataDir) return false;
-    const stateFile = path.join(dataDir, 'token-refresh-state.json');
-    let state = {};
-    try {
-      const parsed = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) state = parsed;
-    } catch (_) {}
-    if (!state.accounts || typeof state.accounts !== 'object' || Array.isArray(state.accounts)) state.accounts = {};
-    const signature = accountBackupSignature(targetFile);
-    if (!signature) return false;
-    const stamps = sessionTimestamps(auth);
-    state.accounts[String(uid)] = {
-      signature,
-      credentialsPersisted: true,
-      lastRefreshTime: stamps.lastRefresh || 0,
-      expiresAt: stamps.expiresAt || 0,
-      refreshExpiresAt: stamps.refreshExpiresAt || 0,
-    };
-    const tmp = stateFile + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2);
-    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmp, stateFile);
-    try { fs.chmodSync(stateFile, 0o600); } catch (_) {}
-    return true;
-  } catch (_) { return false; }
-}
-
 /** 把同账号的残留登录文件重写成源文件里的最新凭据：否则对方宿主下次打开会拿旧
  * refresh token 启动/刷新，把刚轮换好的整条链当场作废；只在源凭据确实更新时写。 */
 function rewritePeerSessionFile(file, uid, sourceFile) {
@@ -9626,19 +9936,11 @@ function rewritePeerSessionFile(file, uid, sourceFile) {
   } catch (_) { return false; }
 }
 
-function syncPeerLiveSessionFile(profileId, uid, sourceFile) {
-  if (!profileId || profileId === PROFILE.id || !sourceFile) return false;
-  let profile;
-  try { profile = getProfile(profileId); } catch (_) { return false; }
-  const file = liveSessionPath(profile);
-  if (!file) return false;
-  return rewritePeerSessionFile(file, uid, sourceFile);
-}
-
 /** 官方扩展共享登录文件（genie-ide）也是同区共用的登录位：镜像后若它仍是同一账号的旧
  * 凭据（无感登录/上一次切号写下的残留），同样重写成最新，否则 IDE 或宿主内嵌的
  * external-link 登录态下次用旧 refresh token 换发，会把刚轮换好的链一起吊销。 */
 function syncOfficialSharedPeerSession(uid, sourceFile) {
+  if (PROFILE.kind !== 'codebuddy') return false;
   if (typeof readCodeBuddyOfficialSharedAuth !== 'function' || !sourceFile) return false;
   let shared = null;
   try { shared = readCodeBuddyOfficialSharedAuth(); } catch (_) { return false; }
@@ -9646,58 +9948,9 @@ function syncOfficialSharedPeerSession(uid, sourceFile) {
   return rewritePeerSessionFile(shared.file, uid, sourceFile);
 }
 
-/** 镜像完成后：记对方刷新状态 + 同步对方残留登录文件与官方扩展共享文件。 */
-function syncMirroredPeerCredential(profileId, uid, targetFile) {
-  if (!profileId || profileId === PROFILE.id) return false;
-  let file = String(targetFile || '');
-  if (!file) {
-    try { file = path.join(accountProfileDataDir(profileId), 'accounts', String(uid) + '.info'); } catch (_) { return false; }
-  }
-  const session = readSessionFile(file);
-  const auth = session && session.auth && typeof session.auth === 'object' ? session.auth : null;
-  if (!auth) return false;
-  const state = recordMirroredPeerState(profileId, uid, file, auth);
-  const live = syncPeerLiveSessionFile(profileId, uid, file);
-  const shared = syncOfficialSharedPeerSession(uid, file);
-  // 官方 CLI 登录文件同样持有这条链：镜像后若它还是这个账号的旧凭据，也要更新成最新，
-  // 否则用户下次运行 CLI 会拿旧 refresh token 换发，把刚轮换好的链一起吊销。
-  const cli = typeof syncCodeBuddyCliAuthForUid === 'function' ? syncCodeBuddyCliAuthForUid(uid, file) : false;
-  return state || live || shared || cli;
-}
-
-/** 把本产品刚换发的备份镜像给同区其它产品，保持同一条链上没有人拿着旧值。 */
-function mirrorAccountToPeers(uid) {
-  let file = '';
-  try { file = accountBackupFile(uid); } catch (_) { return null; }
-  let result;
-  try {
-    result = accountBridge.mirrorAccountFileToPeers({
-      uid: String(uid),
-      sourceFile: file,
-      currentProfileId: PROFILE.id,
-      profileIds: Object.keys(PROFILES),
-      dataDirOf: accountProfileDataDir,
-      regionOf: (id) => (getProfile(id) || {}).region,
-      decrypt: wdCompatDecryptAuthJson,
-    });
-  } catch (error) {
-    log(`[token-refresh] 账号 ${uid} 凭据镜像失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
-    return null;
-  }
-  const mirrored = ((result && result.results) || []).filter((item) => item.mirrored);
-  for (const item of mirrored) {
-    try { syncMirroredPeerCredential(item.profileId, uid, item.targetFile || ''); } catch (_) {}
-  }
-  if (mirrored.length) {
-    log(`[token-refresh] 账号 ${uid} 新凭据已镜像到 ${mirrored.length} 个同区产品`);
-  }
-  return result;
-}
-
 /**
- * 换发的跨进程互斥锁：两个产品的 daemon 可能同时保活同一批账号（启动时尤其接近），
- * 各自拿同一份 refresh token 去换发，后到的那个直接被判 revoked。
- * 锁文件放在四个产品共用的数据根目录，过期锁按 20 秒接管，避免进程崩溃后永久锁死。
+ * 同账号换发的跨进程互斥锁：避免同一账号的刷新请求并发撞车，后到的直接判 revoked。
+ * 锁文件放在共享数据根目录，过期锁按 20 秒接管，避免进程崩溃后永久锁死。
  */
 const ACCOUNT_CHAIN_LOCK_TTL_MS = 20 * 1000;
 
@@ -9729,119 +9982,6 @@ function releaseAccountChainLock(file) {
 }
 /* [account-live-chain] end */
 
-/**
- * 本产品这份凭据被服务端拒绝后，如果其它产品还留着同一账号的可用快照，自动重新导入
- * 并换发本产品凭据。四个产品共用同一批账号时，谁的链先被吊销都能立刻从对方接回来，
- * 不需要用户重新登录。冷却 10 分钟，避免两边都是死链时反复互相导入。
- */
-const ACCOUNT_RESEED_COOLDOWN_MS = 10 * 60 * 1000;
-const accountReseedAt = new Map();
-const accountReseedInFlight = new Set();
-
-function accountProfileDataDir(profileId) {
-  return profileId === PROFILE.id ? DATA_DIR : profileDataDir(getProfile(profileId));
-}
-
-/** 凭据语义指纹：明文与密文信封可能格式不同，但换发链是否相同只看 token 与刷新时间。 */
-function accountCredentialFingerprint(text) {
-  try {
-    const raw = JSON.parse(String(text || ''));
-    const plain = wdCompatContainsEncryptedFields(raw) ? wdCompatDecryptAuthJson(raw) : raw;
-    const auth = plain && plain.auth && typeof plain.auth === 'object' ? plain.auth : null;
-    if (!auth) return '';
-    const refresh = String(auth.refreshToken || auth.refresh_token || '');
-    const access = String(auth.accessToken || auth.access_token || '');
-    if (!refresh && !access) return '';
-    return refresh + '|' + access;
-  } catch (_) {
-    return '';
-  }
-}
-
-async function reseedAccountFromBridge(uid, reason, options = {}) {
-  const id = String(uid || '');
-  if (!id || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) return null;
-  if (accountReseedInFlight.has(id)) return null;
-  if (!options.force && Date.now() - (accountReseedAt.get(id) || 0) < ACCOUNT_RESEED_COOLDOWN_MS) return null;
-  accountReseedInFlight.add(id);
-  accountReseedAt.set(id, Date.now());
-  try {
-    // 这条链可能正被另一个产品的登录态使用：直接把那份登录态同步回来，别换发，
-    // 否则会当场把对方（也是这份账号唯一的活链）刷成 revoked。
-    const holder = liveAccountHolder(id);
-    if (holder) {
-      const holderName = (getProfile(holder.profileId) || {}).appName || holder.profileId;
-      if (adoptLiveAccountSession(id, holder)) {
-        log(`[bridge] 账号 ${id} 已从 ${holderName} 登录态同步 (${reason})`);
-        return { adopted: true, recovered: true };
-      }
-    }
-    const regionOf = (profileId) => (getProfile(profileId) || {}).region;
-    const listed = accountBridge.listBridgeAccounts({
-      currentProfileId: PROFILE.id,
-      profileIds: Object.keys(PROFILES),
-      dataDirOf: accountProfileDataDir,
-      regionOf,
-      decrypt: wdCompatDecryptAuthJson,
-      text: wdCompatText,
-    });
-    const source = listed.accounts.find((item) => item.uid === id);
-    if (!source) return null;
-    const sourceDir = accountProfileDataDir(source.sourceProfile);
-    if (!accountBridge.localCredentialUsable(sourceDir, id, wdCompatDecryptAuthJson)) return null;
-    let current = '';
-    try { current = fs.readFileSync(accountBackupFile(id), 'utf8'); } catch (_) {}
-    let incoming = '';
-    try { incoming = fs.readFileSync(path.join(accountBridge.accountDir(sourceDir), id + '.info'), 'utf8'); } catch (_) { return null; }
-    // 两边是同一份字节时换发不出新东西，直接等对方刷新后再来。
-    if (current === incoming) return null;
-    // 加密信封与明文 JSON 字节永远不同，但 token 相同仍是同一条链：再导入并强制换发
-    // 只会拿对方也在用的 refreshToken 多轮换一次（对方宿主或备份随后就会 revoked）。
-    const currentFingerprint = accountCredentialFingerprint(current);
-    if (currentFingerprint && currentFingerprint === accountCredentialFingerprint(incoming)) {
-      return { skipped: true, reason: 'same-credential' };
-    }
-    // 本产品这份已被服务端拒绝时，对方那份即使更旧也可能是唯一还活着的那条链，
-    // 允许覆盖，由随后的换发来验证；没被拒绝时仍只接受更新的副本，避免把好的换坏。
-    let localRejected = false;
-    try { localRejected = !!persistedAccountRejection(id, accountBackupSignature(accountBackupFile(id))); } catch (_) {}
-    const result = await accountBridge.importBridgeAccount({
-      uid: id,
-      sourceProfile: source.sourceProfile,
-      currentProfileId: PROFILE.id,
-      dataDirOf: accountProfileDataDir,
-      regionOf,
-      decrypt: wdCompatDecryptAuthJson,
-      overwrite: true,
-      allowOlderSource: localRejected,
-      separate: async (target) => {
-        const refreshed = await refreshAccountBackupToken(target, { force: true });
-        return accountCredentialAccepted(refreshed);
-      },
-    });
-    if (result.separated) {
-      clearTokenRejected(id);
-      log(`[bridge] 账号 ${id} 已从 ${(getProfile(source.sourceProfile) || {}).appName || source.sourceProfile} 重新导入并换发凭据 (${reason})`);
-    } else {
-      log(`[bridge] 账号 ${id} 从 ${source.sourceProfile} 重新导入但换发失败 ${result.separateError} 需要重新登录 (${reason})`);
-    }
-    return result;
-  } catch (error) {
-    log(`[bridge] 账号 ${id} 重新导入失败: ${redactDiagnosticText(error && error.message || error, 160)}`);
-    return null;
-  } finally {
-    accountReseedInFlight.delete(id);
-  }
-}
-
-/** 只有本产品这份已被服务端拒绝时才去别的产品找可用快照；未被拒绝时零开销。 */
-async function reseedRejectedAccount(uid, reason, options = {}) {
-  let file = '';
-  try { file = accountBackupFile(uid); } catch (_) { return null; }
-  if (!persistedAccountRejection(uid, accountBackupSignature(file))) return null;
-  return reseedAccountFromBridge(uid, reason, options);
-}
-
 function rememberTokenRefreshSuccess(uid, file, auth) {
   const signature = accountBackupSignature(file);
   if (!signature) return;
@@ -9870,10 +10010,24 @@ function listAccountsWithRuntimeTokenCache() {
     }
     // 服务端已经拒绝过的凭据不再当作可用：卡片沿用现有「身份过期」徽标提示重新登录，
     // 自动恢复与每日保活也会跳过它，避免继续拿死凭据打官方接口。
+    // 同一条刷新链的遗留副本若由其它产品优先持有，本产品这份同样按需重新登录展示，不让它
+    // 看起来健康却被静默跳过换发、或切进宿主后与对方撞车触发账号级吊销。
     const rejected = persistedAccountRejection(account.uid, signature);
+    let foreignOwner = null;
+    if (!rejected && typeof foreignChainOwner === 'function') {
+      let session = cached && cached.signature === signature && cached.root ? cached.root : null;
+      if (!session) {
+        try { session = readSessionFile(file); } catch (_) { session = null; }
+      }
+      if (session) {
+        try { foreignOwner = foreignChainOwner(session, account.uid); } catch (_) { foreignOwner = null; }
+      }
+    }
     const rejectedFields = rejected
       ? { authRejected: true, authRejectedAt: rejected.rejectedAt || null, authValid: false }
-      : null;
+      : (foreignOwner
+        ? { authRejected: true, authRejectedAt: null, authValid: false, foreignChain: true, foreignOwner: foreignOwner.profileId }
+        : null);
     const persisted = persistedTokenRefreshState(account.uid, signature);
     const auth = cached && cached.signature === signature && cached.root && cached.root.auth
       ? cached.root.auth
@@ -9885,22 +10039,6 @@ function listAccountsWithRuntimeTokenCache() {
       lastRefreshTime: auth.lastRefreshTime || null,
     }, rejectedFields);
   });
-}
-
-/**
- * 账号互通用：本产品每个已有备份是否已失效（服务端拒绝、凭据到期或本地读不出 token）。
- * 只返回布尔状态，不携带任何令牌内容；用于在面板标注「本产品已过期」并决定能否同步。
- */
-function localBridgeAccountStates() {
-  const states = new Map();
-  for (const account of listAccountsWithRuntimeTokenCache()) {
-    const rejected = account.authRejected === true || isTokenRejected(account.uid);
-    const expired = rejected
-      || isAccountIdentityExpired(account)
-      || !accountBridge.localCredentialUsable(DATA_DIR, account.uid, wdCompatDecryptAuthJson);
-    states.set(account.uid, { expired });
-  }
-  return states;
 }
 
 /** 刷新备份账号凭证：临期惰性刷新，或当天尚未成功刷新时执行保活。 */
@@ -10008,6 +10146,18 @@ async function performAccountTokenRefresh(uid, options) {
       reason: 'live-session',
     };
   }
+  // 宿主登录位文件存在却暂时读不出（正在写盘或切换瞬间）：无法确认持有者时按「可能被宿主
+  // 持有」处理，本轮不换发，避免拿刚被宿主轮换掉的 refresh token 抢跑撞上复用检测。
+  if (typeof ownLiveSessionUnreadable === 'function' && ownLiveSessionUnreadable()) {
+    return {
+      root,
+      skipped: true,
+      live: true,
+      adopted: false,
+      rejected: !!persistedAccountRejection(uid, sourceSignature),
+      reason: 'live-unreadable',
+    };
+  }
   // 同账号的官方 CLI / 扩展共享登录文件里若有比本产品备份更新的凭据（CLI 或共享登录位
   // 自己刷新过），先采用回备份再决定是否换发：拿已经被轮换掉的旧 refresh token 去换发
   // 会触发服务端复用检测，把整条链（含对方手里刚换到的那份）一起吊销。
@@ -10023,32 +10173,34 @@ async function performAccountTokenRefresh(uid, options) {
       return { root: adoptedRoot || root, skipped: true, live: true, adopted: true, rejected: false, reason: 'peer-newer' };
     }
   }
-  // 服务端已判定这份凭据失效（refresh 返回 401/revoked）：同一天内不再重复请求，
-  // 但每天保活仍要复核一次——401 也可能来自网关抖动或被别的产品刷旧，永久跳过会让
-  // 卡片一直显示「身份过期」。签名变化（新登录态）或换发成功都会解除该标记。
+  // 服务端已判定这份凭据失效（refresh 返回 401/revoked）：任何自动入口（每日保活、
+  // 面板刷新、force 换发、401 自愈）都绝不再拿这份已吊销的 refresh token 换发。
+  // 服务端吊销按账号（同 sub）生效，重放旧凭据会触发复用检测，把同账号在其它产品
+  // 正在使用的会话一起踢下线。只有备份被新登录态替换（签名变化）或换发成功才解除。
   const rejection = persistedAccountRejection(uid, sourceSignature);
-  let rejectionRetry = false;
   if (rejection) {
-    const rejectedToday = rejection.rejectedAt
-      && todayStr(new Date(rejection.rejectedAt)) === todayStr(new Date());
-    // 面板打开等批量刷新不重试死凭据；每天保活复核一次，避免误报永久停在「身份过期」。
-    if (options.dailyKeepalive !== true || rejectedToday) {
-      return { root, skipped: true, rejected: true, reason: 'auth-rejected' };
-    }
-    rejectionRetry = true;
+    return { root, skipped: true, rejected: true, reason: 'auth-rejected' };
   }
   const now = Date.now();
   // 每天只「检查」是否需要续期，不再无条件换发：accessToken 有 28 天有效期，
   // 每天强制轮换会让同一条链在本产品与宿主、其它产品之间反复作废。
   // 实测一天内多次互相踢下线，全部来自这种「明明还能用却换发一次」的请求。
-  if (options.force !== true && !rejectionRetry && !shouldRefreshAccessToken(auth, now)) {
+  if (options.force !== true && !shouldRefreshAccessToken(auth, now)) {
     return { root, skipped: true, reason: 'not-due' };
   }
+  // 同一条链的遗留副本（旧版跨产品镜像、手动导入）仍留在其它产品时，只有仲裁胜出的那份
+  // 可以换发：落败副本再发请求会和对方轮换撞车，服务端复用检测按账号连坐吊销所有产品。
+  // 落败副本一个请求都不发，界面与切号处提示在本产品重新登录（新登录会新建一条独立的链）。
+  const foreignOwner = typeof foreignChainOwner === 'function' ? foreignChainOwner(root, uid) : null;
+  if (foreignOwner) {
+    log(`[token-refresh] 账号 ${uid} 的刷新链同时在 ${foreignOwner.profileId} 持有 本产品副本不再换发 请重新登录`);
+    return { root, skipped: true, rejected: false, foreignChain: true, foreignOwner: foreignOwner.profileId, reason: 'foreign-chain' };
+  }
   // 刚换发过的凭据处于轮换静默期：切号后宿主自己会立刻刷新，其它产品也刚镜像到同一份
-  // 新凭据。这段时间内任何入口（含 force 的 401 自愈、切号复核、从其它产品接回后的强制
-  // 换发）再拿刚轮换出来的 refresh token 换发，都会与宿主/其它产品并发触发服务端复用
-  // 检测，把整条链（含刚换到的那份）一起吊销。静默期内只沿用现有凭据，按需等过了再刷。
-  const graceBlocked = options.graceBypass === true ? false : refreshWithinGracePeriod(auth, now);
+  // 新凭据。这段时间内任何入口（含 401 自愈的强制换发）再拿刚轮换出来的 refresh token
+  // 换发，都会与宿主/其它产品并发触发服务端复用检测，把整条链（含刚换到的那份）一起吊销。
+  // 静默期内只沿用现有凭据（401 自愈会改用宿主更新后的登录态），等过了再刷。
+  const graceBlocked = refreshWithinGracePeriod(auth, now);
   if (graceBlocked) {
     return {
       root,
@@ -10073,7 +10225,7 @@ async function performAccountTokenRefresh(uid, options) {
   // 换发会让旧 refresh token 立刻失效，所以同一账号在同一时刻只允许一个产品的 daemon 换发。
   const chainLock = acquireAccountChainLock(uid);
   if (!chainLock) {
-    log(`[token-refresh] 账号 ${uid} 正在被其它产品换发 本轮跳过`);
+    log(`[token-refresh] 账号 ${uid} 正在由另一个进程换发 本轮跳过`);
     return { root, skipped: true, reason: 'chain-locked' };
   }
   try {
@@ -10084,30 +10236,43 @@ async function performAccountTokenRefresh(uid, options) {
       const adopted = adoptLiveAccountSession(uid, holderAfterLock);
       return { root, skipped: true, live: true, adopted, reason: 'live-session' };
     }
+    if (typeof ownLiveSessionUnreadable === 'function' && ownLiveSessionUnreadable()) {
+      return { root, skipped: true, live: true, adopted: false, reason: 'live-unreadable' };
+    }
     // 等锁期间官方 CLI / 扩展共享登录文件也可能刷新过同一账号：采用新凭据，不再拿旧值换发。
     if (typeof adoptNewerPeerSessionIntoBackup === 'function') {
       let adoptedNewer = false;
       try { adoptedNewer = adoptNewerPeerSessionIntoBackup(uid); } catch (_) { adoptedNewer = false; }
       if (adoptedNewer) return { root, skipped: true, live: true, adopted: true, reason: 'peer-newer' };
     }
+    // 等锁期间本产品备份也可能被宿主刷新后写回（签名变化）：手里这份 refresh token 已经
+    // 被轮换掉，绝不能再拿去换发，交给下一轮用文件里的新值重新判断。
+    let currentSignature = '';
+    try {
+      const currentStat = fs.statSync(file);
+      currentSignature = `${currentStat.mtimeMs}:${currentStat.size}`;
+    } catch (_) { currentSignature = ''; }
+    if (!currentSignature || currentSignature !== sourceSignature) {
+      return { root, skipped: true, reason: 'source-changed' };
+    }
+    const foreignAfterLock = typeof foreignChainOwner === 'function' ? foreignChainOwner(root, uid) : null;
+    if (foreignAfterLock) {
+      log(`[token-refresh] 账号 ${uid} 的刷新链同时在 ${foreignAfterLock.profileId} 持有 本产品副本不再换发 请重新登录`);
+      return { root, skipped: true, rejected: false, foreignChain: true, foreignOwner: foreignAfterLock.profileId, reason: 'foreign-chain' };
+    }
     const result = await refreshAuthToken(auth, { apiHost: PROFILE.tokenRefreshApiHost || PROFILE.apiHost, fetchImpl: globalThis.fetch, now, userAgent: 'WorkDaddy/' + DAEMON_VERSION });
     if (!result.ok) {
       log(`[token-refresh] 账号 ${uid} 刷新失败: ${redactDiagnosticText(result.error, 300)}`);
       if (isAuthRejectedError(result.error)) {
         markAccountAuthRejected(uid, sourceSignature, result.error);
-        // 换发任务此刻还占着这个 uid 的刷新槽，延后一拍再从其它产品接回可用快照。
-        setTimeout(() => { reseedAccountFromBridge(uid, 'auth-rejected', { force: true }).catch(() => {}); }, 2000);
       }
       return { root, refreshed: false, error: result.error };
     }
     const nextRoot = Object.assign({}, root, { auth: result.auth });
     backupAuthRuntimeCache.set(uid, { signature: sourceSignature, root: nextRoot, pendingPersistence: true });
     const saved = persistRefreshedAccount(uid, file, nextRoot, stored, sourceSignature, sourceText);
-    // 新凭据必须立刻镜像给同区其它产品：它们手里的旧 refresh token 已经被这次换发吊销了。
+    // 官方 CLI / 扩展共享登录文件同账号时同步最新凭据（仅 CodeDaddy 自身的官方登录位）。
     if (saved && saved.persisted === true) {
-      mirrorAccountToPeers(uid);
-      // 官方 CLI 登录文件 / 扩展共享登录文件同账号时也必须同步：没有其它产品持有该账号时
-      // 镜像列表为空，之前会漏掉它们，留下旧 refresh token 下次换发触发整链吊销。
       try { if (typeof syncCodeBuddyCliAuthForUid === 'function') syncCodeBuddyCliAuthForUid(uid, file); } catch (_) {}
       try { if (typeof syncOfficialSharedPeerSession === 'function') syncOfficialSharedPeerSession(uid, file); } catch (_) {}
     }
@@ -10133,9 +10298,15 @@ async function refreshAllAccountTokensOnPanelOpen() {
         const uid = accounts[index].uid;
         try {
           const result = await refreshAccountBackupToken(uid, { dailyKeepalive: true });
-          results[index] = { refreshed: result.refreshed === true, skipped: result.skipped === true, failed: !!result.error };
+          const rejected = result.rejected === true;
+          results[index] = {
+            refreshed: result.refreshed === true,
+            skipped: result.skipped === true || rejected,
+            rejected,
+            failed: !!result.error && !rejected,
+          };
         } catch (_) {
-          results[index] = { refreshed: false, skipped: false, failed: true };
+          results[index] = { refreshed: false, skipped: false, rejected: false, failed: true };
         }
       }
     };
@@ -10145,6 +10316,7 @@ async function refreshAllAccountTokensOnPanelOpen() {
       total: results.length,
       refreshed: results.filter((item) => item && item.refreshed).length,
       skipped: results.filter((item) => item && item.skipped).length,
+      rejected: results.filter((item) => item && item.rejected).length,
       failed: results.filter((item) => item && item.failed).length,
     };
   })();
@@ -10158,7 +10330,8 @@ async function refreshAllAccountTokensOnPanelOpen() {
 /**
  * 每日保活：不依赖用户打开面板，daemon 启动后与每 6 小时检查一次。
  * 每个账号每天最多真正刷新一次（dailyKeepalive 内部按 lastRefreshTime 去重），
- * 失败按 30 分钟→6 小时退避重试，避免 refresh token 过期导致需要重新扫码登录。
+ * 失败按 30 分钟→6 小时退避重试；已被服务端吊销（rejected）的账号只计入 skipped，
+ * 绝不再重试——重放死 refresh token 会触发账号级复用检测，连坐吊销其它产品正在用的会话。
  */
 let accountTokenKeepaliveState = { lastRunAt: 0, lastResult: null, failures: 0, nextRunAt: 0 };
 let accountTokenKeepaliveRetryTimer = null;
@@ -10183,13 +10356,7 @@ async function runAccountTokenKeepalive(reason) {
       failures: failures > 0 ? accountTokenKeepaliveState.failures + 1 : 0,
       nextRunAt: 0,
     };
-    log(`[token-refresh] 每日保活(${reason}): total=${result.total} refreshed=${result.refreshed} skipped=${result.skipped} failed=${result.failed}`);
-    // 保活跳过的是「本产品这份已被拒绝」的账号；它们还能从其它产品的可用快照接回来，
-    // 冷却时间由 reseedAccountFromBridge 控制，两边都是死链时不会反复互相导入。
-    for (const account of listAccountsWithRuntimeTokenCache()) {
-      if (account.authRejected !== true) continue;
-      setTimeout(() => { reseedAccountFromBridge(account.uid, 'keepalive').catch(() => {}); }, 0);
-    }
+    log(`[token-refresh] 每日保活(${reason}): total=${result.total} refreshed=${result.refreshed} skipped=${result.skipped} rejected=${Number(result.rejected) || 0} failed=${result.failed}`);
     if (failures > 0) scheduleAccountTokenKeepaliveRetry(accountTokenKeepaliveState.failures);
     return result;
   } catch (error) {
@@ -10313,6 +10480,12 @@ async function performAccountCheckin(uid) {
   const accountRoot = refreshed.root;
   const refreshError = refreshed.error || '';
   if (!accountRoot) return { uid, ok: false, reason: refreshed.error || 'no-backup' };
+  // 已被服务端吊销的凭据不再拿去打卡：既不会刷新成功，也不该再用死 token 打扰签到接口。
+  if (refreshed.rejected === true) {
+    const failed = { date: today, ok: false, already: false, inactive: false, code: 401, message: '登录身份过期', at: Date.now(), verified: false };
+    saveCheckinCache(Object.assign(loadCheckinCache(), { [uid]: failed }));
+    return { uid, ...failed, reason: 'auth-expired' };
+  }
   const auth = accountRoot.auth && typeof accountRoot.auth === 'object' ? accountRoot.auth : {};
   const tk = wdCompatAuthToken(auth);
   if (!tk) return { uid, ok: false, reason: 'no-accessToken' };
@@ -23567,15 +23740,7 @@ function handleApi(req, res) {
 
   if (req.method === 'POST' && p === '/api/accounts/refresh-tokens') {
     return refreshAllAccountTokensOnPanelOpen()
-      .then((result) => {
-        // 打开面板时顺带修复已被拒绝的账号：从其它产品的可用快照接回来再换发，
-        // 冷却 10 分钟，两边都是死链时不会反复互相导入。
-        for (const account of listAccountsWithRuntimeTokenCache()) {
-          if (account.authRejected !== true) continue;
-          setTimeout(() => { reseedAccountFromBridge(account.uid, 'panel').catch(() => {}); }, 0);
-        }
-        return json(res, 200, result);
-      })
+      .then((result) => json(res, 200, result))
       .catch((error) => {
         log('[token-refresh] 打开账号面板时刷新全部账号失败: ' + redactDiagnosticText(error && error.message || error, 300));
         return json(res, 500, { ok: false, error: '账号 token 刷新失败' });
@@ -23812,7 +23977,7 @@ function handleApi(req, res) {
             return json(res, 409, { ok: false, code: (offlineError && offlineError.code) || '', error: (offlineError && offlineError.message) || String(offlineError) });
           }
         }
-        const status = code === 'ACCOUNT_IN_USE_ELSEWHERE' || code === 'ACCOUNT_CREDENTIAL_REVOKED' ? 409 : 500;
+        const status = code === 'ACCOUNT_CREDENTIAL_REVOKED' || code === 'ACCOUNT_HOST_DOMAIN_MISMATCH' || code === 'ACCOUNT_FOREIGN_CHAIN' ? 409 : 500;
         return json(res, status, { ok: false, code, error: message });
       }
     });
@@ -24151,131 +24316,6 @@ function handleApi(req, res) {
     });
   }
 
-  // 账号池互通：四个产品各自维护 accounts/<uid>.info，uid 是同一套官方标识。
-  // 这里只返回身份字段（昵称/尾号/到期时间），token 不出本机、不进日志。
-  if (req.method === 'GET' && p === '/api/accounts/bridge') {
-    try {
-      const dataDirOf = (id) => (id === PROFILE.id ? DATA_DIR : profileDataDir(getProfile(id)));
-      // 国内版与国际版登录体系不同：只列同区域账号，避免导入后永远切不过去。
-      const regionOf = (id) => (getProfile(id) || {}).region;
-      const result = accountBridge.listBridgeAccounts({
-        currentProfileId: PROFILE.id,
-        profileIds: Object.keys(PROFILES),
-        dataDirOf,
-        regionOf,
-        decrypt: wdCompatDecryptAuthJson,
-        text: wdCompatText,
-      });
-      const local = new Set(accountBridge.listLocalAccountIds(DATA_DIR));
-      const localStates = localBridgeAccountStates();
-      return json(res, 200, {
-        ok: true,
-        accounts: result.accounts.map((item) => {
-          const localPresent = local.has(item.uid);
-          const localExpired = localPresent && !!(localStates.get(item.uid) && localStates.get(item.uid).expired);
-          return Object.assign({}, item, {
-            sourceName: (getProfile(item.sourceProfile) || {}).appName || item.sourceProfile,
-            local: localPresent,
-            localExpired,
-            // 本产品这份已失效、且源备份确实可用更新时，面板才给出「同步登录」入口；
-            // 判断与导入覆盖校验共用 account-bridge 同一套规则，避免按钮点了却跳过。
-            refreshable: localExpired && item.usable !== false && item.expired !== true && accountBridge.canSyncBridgeAccount({
-              uid: item.uid,
-              sourceProfile: item.sourceProfile,
-              currentProfileId: PROFILE.id,
-              dataDirOf,
-              regionOf,
-              decrypt: wdCompatDecryptAuthJson,
-            }),
-          });
-        }),
-      });
-    } catch (e) {
-      log(`[bridge] 扫描账号池失败: ${e.message}`);
-      return json(res, 500, { ok: false, error: e.message });
-    }
-  }
-
-  // 导入：把另一产品的备份复制进本产品账号池，并立刻用官方刷新接口换发一份属于本
-  // 产品的凭据。换发是四个产品共用同一批账号还能都不过期的前提：复制过来的只是快照，
-  // 换发后本产品才有独立的 refresh token 链，之后的每日保活互不影响。
-  // 本产品已存在且可用时不覆盖，避免用旧 token 覆盖刚刷新过的登录态；
-  // 本产品这份已过期或被服务端拒绝时允许覆盖同步（具体安全校验在 account-bridge.js）。
-  if (req.method === 'POST' && p === '/api/accounts/bridge/import') {
-    return readBody(req).then(async (body) => {
-      let result;
-      try {
-        const dataDirOf = (id) => (id === PROFILE.id ? DATA_DIR : profileDataDir(getProfile(id)));
-        const localStates = localBridgeAccountStates();
-        const requestedUid = String((body && body.uid) || '');
-        result = await accountBridge.importBridgeAccount({
-          uid: body && body.uid,
-          sourceProfile: body && body.sourceProfile,
-          currentProfileId: PROFILE.id,
-          dataDirOf,
-          regionOf: (id) => (getProfile(id) || {}).region,
-          overwrite: !!(localStates.get(requestedUid) && localStates.get(requestedUid).expired),
-          decrypt: wdCompatDecryptAuthJson,
-          separate: async (id) => {
-            const refreshed = await refreshAccountBackupToken(id, { force: true });
-            return accountCredentialAccepted(refreshed);
-          },
-        });
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-      if (!result.imported) {
-        log(`[bridge] 账号 ${result.uid} 已在本产品账号池 跳过导入`);
-      } else if (result.separated) {
-        clearTokenRejected(result.uid);
-        log(result.updated
-          ? `[bridge] 账号 ${result.uid} 已同步其它产品的新登录态 凭据已换发 本产品可独立保活`
-          : `[bridge] 账号 ${result.uid} 已导入 凭据已换发 本产品可独立保活`);
-      } else {
-        log(result.updated
-          ? `[bridge] 账号 ${result.uid} 已同步其它产品的新登录态 但凭据换发失败 ${result.separateError} 需要重新登录`
-          : `[bridge] 账号 ${result.uid} 已导入 但凭据换发失败 ${result.separateError} 需要重新登录`);
-      }
-      return json(res, 200, Object.assign({ ok: true }, result));
-    });
-  }
-
-  // 一键全量导入：处理本产品还没有的账号，以及本产品已有但已失效、源产品这份
-  // 仍未过期的账号，逐个复制并换发，单个失败不影响后续。
-  // 顺序执行，避免同时向官方刷新接口并发；上限由 account-bridge 控制在 50 个。
-  if (req.method === 'POST' && p === '/api/accounts/bridge/import-all') {
-    return readBody(req).then(async () => {
-      try {
-        const dataDirOf = (id) => (id === PROFILE.id ? DATA_DIR : profileDataDir(getProfile(id)));
-        const localStates = localBridgeAccountStates();
-        const result = await accountBridge.importAllBridgeAccounts({
-          currentProfileId: PROFILE.id,
-          profileIds: Object.keys(PROFILES),
-          dataDirOf,
-          regionOf: (id) => (getProfile(id) || {}).region,
-          decrypt: wdCompatDecryptAuthJson,
-          text: wdCompatText,
-          localExpired: (id) => !!(localStates.get(id) && localStates.get(id).expired),
-          separate: async (id) => {
-            const refreshed = await refreshAccountBackupToken(id, { force: true });
-            return accountCredentialAccepted(refreshed);
-          },
-        });
-        const imported = result.results.filter((item) => item.imported).length;
-        const updated = result.results.filter((item) => item.updated).length;
-        const needLogin = result.results.filter((item) => item.imported && !item.separated).length;
-        const failed = result.results.filter((item) => item.error).length;
-        for (const item of result.results) {
-          if (item.imported && item.separated) clearTokenRejected(item.uid);
-        }
-        log(`[bridge] 批量导入 ${result.total} 个账号 成功 ${imported} 已同步 ${updated} 需重新登录 ${needLogin} 失败 ${failed} 已存在 ${result.skipped}`);
-        return json(res, 200, Object.assign({ ok: true, imported, updated, needLogin, failed }, result));
-      } catch (e) {
-        return json(res, 400, { ok: false, error: e.message });
-      }
-    });
-  }
-
   // 导出账号：密码必填；v3 使用 gzip + AES-GCM，密码只在本次请求内存在
   if (req.method === 'POST' && p === '/api/accounts/export') {
     return readBody(req).then((body) => {
@@ -24354,7 +24394,9 @@ function handleApi(req, res) {
             });
             imported.push(uid);
           }
-          if (!imported.length) throw new Error('没有找到符合格式的账号 请先让 WorkBuddy 整理 JSON');
+          if (!imported.length) {
+            throw new Error('没有找到符合格式的账号 请先让 WorkBuddy 整理 JSON');
+          }
           invalidateCurrentAccountCache();
           log(`[import] JSON 导入 ${imported.length}/${candidates.length} 个账号`);
           return json(res, 200, { ok: true, imported, count: imported.length });
@@ -27488,7 +27530,8 @@ function handleApi(req, res) {
         }
         return json(res, 200, responsePayload);
       } catch (e) {
-        return json(res, 500, { ok: false, error: e.message });
+        const status = e && (e.code === 'ACCOUNT_CREDENTIAL_REVOKED' || e.code === 'ACCOUNT_HOST_DOMAIN_MISMATCH' || e.code === 'ACCOUNT_FOREIGN_CHAIN') ? 409 : 500;
+        return json(res, status, { ok: false, code: (e && e.code) || '', error: e.message });
       } finally {
         if (!releasesDeferred) {
           if (releaseRendererReload) { try { releaseRendererReload(); } catch (_) {} }
