@@ -308,9 +308,11 @@ const {
   isSupportedTaskSchema,
   isTaskCompatible,
   configureAutomationRuntime,
+  builtinAutomationPresetFiles,
   installBuiltinTask,
   removeBuiltinTasks,
   removeUnlistedBuiltinTasks,
+  reAdmitBuiltinTask,
 } = require('./automation.js');
 const {
   ACCOUNT_SCOPE_KEY: AUTOMATION_ACCOUNT_SCOPE_KEY,
@@ -28830,14 +28832,15 @@ if (startupAuthSummary.degraded) {
 log(`备份目录: ${DATA_DIR}`);
 updateDebug('daemon-start', { authFile: currentAuthFile(), auth: startupAuthSummary, dataDir: DATA_DIR, appPath: IS_WIN ? WORKDADDY_DIR_WIN : macWorkDaddyAppPath(), apiPort: UI_PORT_BASE });
 
-if (PROFILE.capabilities.builtinAutomations === false) {
+// 内置模板名单由能力项计算：签到模板跟随 checkin，成长模板跟随 growthDaily，
+// 通用弹窗模板跟随 builtinAutomations。
+const presetFiles = builtinAutomationPresetFiles(PROFILE);
+if (!presetFiles.length) {
   removeBuiltinTasks(DATA_DIR);
 } else {
   // 「逐账号手动保活」会真实切换登录账号并新建会话，既打扰用户又可能在
   // 客户端重启时残留会话索引锁，已正式下架。启动时清掉旧版本安装的副本；
   // 标记保留，避免升级或账号同步把它重新装回来。
-  const growthPresets = PROFILE.capabilities.growthDaily === true ? ['buddy-travel.json', 'daily-account-checkin.json', 'daily-growth-streak-claim.json'] : [];
-  const presetFiles = ['close-buddy-popups.json', ...growthPresets];
   // 旧版本装过、当前版本已不再分发的内置任务只有 managed 标记，升级时不会被
   // 覆盖，会一直留在 automations.json 里变成历史条目。这里按当前预设名单收敛：
   // 只删程序装过且不在名单里的任务，用户自建任务与曾被用户接管的条目不动。
@@ -28856,7 +28859,15 @@ if (PROFILE.capabilities.builtinAutomations === false) {
   }
   for (const preset of presetFiles) {
     try {
-      const result = installBuiltinTask(DATA_DIR, path.join(__dirname, 'builtin/automations', preset), PROFILE);
+      const file = path.join(__dirname, 'builtin/automations', preset);
+      // 国际版此前不安装任何内置任务，旧版本清场会留下托管标记，installBuiltinTask
+      // 见到标记会当成已下架预设直接跳过。签到模板对它们是新增分发，安装前先清掉
+      // 这类遗留标记，让任务能重新装上。
+      if (PROFILE.capabilities.builtinAutomations === false) {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+        reAdmitBuiltinTask(DATA_DIR, String(raw && raw.id || '').trim());
+      }
+      const result = installBuiltinTask(DATA_DIR, file, PROFILE);
       if (result && result.status === 'upgraded') log(`[automation] 内置任务已升级: ${preset} (revision ${result.revision})`);
     }
     catch (_) { log('[automation] 初始化内置任务失败: ' + preset); }

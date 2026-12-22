@@ -210,8 +210,8 @@ const CAPABILITY_MATRIX = {
     },
     checkin: {
       defaultValue: true,
-      overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供签到活动 不能伪造签到入口或成功状态',
+      overrides: { 'codebuddy-intl': false },
+      reason: 'WorkBuddy AI 国际版已上线每日签到领积分 与国内版共用同一签到接口；WorkBuddy Code 国际版官方未提供签到活动 不能伪造签到入口或成功状态',
     },
     modelRateLimitSource: {
       defaultValue: 'renderer',
@@ -221,7 +221,7 @@ const CAPABILITY_MATRIX = {
     growthDaily: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '两个国际版官方未提供每日成长任务 国内版保留该能力',
+      reason: '两个国际版官方未提供完整的每日成长计划：WorkBuddy AI 只返回旧版入门任务清单 没有进度与奖励字段 也没有 Buddy 旅行 国内版保留该能力',
     },
     officialWebsite: {
       defaultValue: 'https://www.workbuddy.cn',
@@ -231,7 +231,7 @@ const CAPABILITY_MATRIX = {
     builtinAutomations: {
       defaultValue: true,
       overrides: { 'workbuddy-ai': false, 'codebuddy-intl': false },
-      reason: '内置自动化模板只在国产版安装 国际版没有对应官方签到与成长服务 安装后只会反复失败',
+      reason: '通用内置自动化模板只在国产版安装 国际版没有对应官方成长服务 安装后只会反复失败 每日签到模板由 checkin 能力单独分发 不受本项影响',
     },
     poolDbName: {
       defaultValue: 'workbuddy.db',
