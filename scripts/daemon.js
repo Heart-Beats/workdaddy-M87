@@ -19604,6 +19604,192 @@ async function clearComposerByCdp() {
 const COMPOSER_SUBMIT_CONFIRM_ATTEMPTS = 60;
 const COMPOSER_SUBMIT_CONFIRM_INTERVAL_MS = 250;
 
+// 快捷短语发送优先用真实 Enter：切号后或浮层/下拉/气泡出现时坐标可能过期，
+// 鼠标点击会点空并留下原文字；Enter 后 3 秒内输入框清空即视为发送成功。
+// 只有明确未清空且未发生渲染器导航竞争时才回退原坐标点击，避免补点落在停止按钮上。
+const QUICK_PHRASE_ENTER_CONFIRM_TIMEOUT_MS = 3000;
+const QUICK_PHRASE_ENTER_CONFIRM_INTERVAL_MS = 200;
+
+function quickPhraseDiagnostic(logFn, message) {
+  try {
+    if (typeof logFn === 'function') logFn('[quick-phrase-diagnostics] ' + message);
+    else if (typeof log === 'function') log('[quick-phrase-diagnostics] ' + message);
+  } catch (_) {}
+}
+
+function quickPhraseEnterFocusExpr() {
+  return `(function(){
+    try {
+      function visibleEditor(element) {
+        if (!element || (element.closest && element.closest('.wbs-root'))) return false;
+        var rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      }
+      var mic = document.querySelector('.voice-mic-wrap');
+      var ed = null;
+      if (mic) {
+        var p = mic.parentElement;
+        for (var up = 0; up < 6 && p; up++) {
+          var e = p.querySelector('[contenteditable="true"],textarea') || p.querySelector('[data-slate-editor="true"]');
+          if (visibleEditor(e)) { ed = e; break; }
+          p = p.parentElement;
+        }
+      }
+      if (!ed) {
+        var all = Array.prototype.slice.call(document.querySelectorAll('[contenteditable="true"],textarea')).filter(visibleEditor);
+        if (mic && all.length) {
+          var mr = mic.getBoundingClientRect(), best = null, bd = Infinity;
+          for (var i = 0; i < all.length; i++) {
+            var r = all[i].getBoundingClientRect();
+            if (r.height > 0 && r.bottom > 0 && r.bottom <= mr.top + 40) {
+              var d = mr.top - r.bottom;
+              if (d >= 0 && d < bd) { bd = d; best = all[i]; }
+            }
+          }
+          if (best) ed = best;
+        }
+        if (!ed && all.length) {
+          ed = all.find(function(element) { return !!(element.closest && element.closest('.cr-input-box,.wb-home-composer')); }) ||
+            all.sort(function(left, right) { return right.getBoundingClientRect().bottom - left.getBoundingClientRect().bottom; })[0];
+        }
+      }
+      if (!ed) return { ok: false, error: '未找到输入框' };
+      ed.focus();
+      try {
+        var sel = window.getSelection();
+        if (sel && sel.selectAllChildren) { sel.selectAllChildren(ed); sel.collapseToEnd(); }
+      } catch (_) {}
+      return { ok: true };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  })()`;
+}
+
+function composerContentStateExpr() {
+  return `(function(){/* composer-after-submit */
+    try {
+      var editors = document.querySelectorAll('[contenteditable="true"],textarea'), ed = null, bestBottom = -Infinity;
+      for (var i = 0; i < editors.length; i++) {
+        var r = editors[i].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { ed = editors[i]; bestBottom = r.bottom; }
+      }
+      if (!ed) return { ok: true, hasContent: false };
+      var clone = ed.cloneNode(true);
+      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
+      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
+      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  })()`;
+}
+
+// 渲染器导航（发送/点击后页面重建）会让 CDP 抛这类错误：动作可能已经送达，
+// 不能把它当成普通失败去重试或补点击。
+function isRendererNavigationRace(error) {
+  return /Promise was collected|Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(
+    String(error && error.message || error),
+  );
+}
+
+async function tryQuickPhraseEnterSubmit(options) {
+  const opts = options || {};
+  const guardedSend = opts.guardedSend;
+  const record = opts.record || {};
+  const focusExpr = opts.focusExpr || quickPhraseEnterFocusExpr();
+  const contentExpr = opts.contentExpr || composerContentStateExpr();
+  const isNavigationRace = typeof opts.isRendererNavigationRace === 'function' ? opts.isRendererNavigationRace : isRendererNavigationRace;
+  const logFn = opts.log;
+  const now = typeof opts.now === 'function' ? opts.now : () => Date.now();
+  const sleep = typeof opts.sleep === 'function' ? opts.sleep : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : QUICK_PHRASE_ENTER_CONFIRM_TIMEOUT_MS;
+  const intervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : QUICK_PHRASE_ENTER_CONFIRM_INTERVAL_MS;
+  if (typeof guardedSend !== 'function') throw new Error('CDP 发送器不可用');
+  if (record.guard) await record.guard();
+  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
+  let focusValue = null;
+  let focusError = null;
+  try {
+    const focusResponse = await guardedSend('Runtime.evaluate', { expression: focusExpr, returnByValue: true });
+    focusValue = focusResponse && focusResponse.result && focusResponse.result.value;
+  } catch (error) {
+    focusError = error;
+  }
+  if (focusError) {
+    const message = String(focusError && focusError.message || focusError);
+    if (isNavigationRace(focusError)) {
+      quickPhraseDiagnostic(logFn, 'enter-focus navigation race: ' + message);
+      return { sent: false, clicked: false, reason: 'navigation-race', error: focusError };
+    }
+    quickPhraseDiagnostic(logFn, 'enter-focus error: ' + message);
+    return { sent: false, clicked: false, reason: 'focus-failed', error: focusError };
+  }
+  if (!focusValue || !focusValue.ok) {
+    quickPhraseDiagnostic(logFn, 'enter-focus failed: ' + String((focusValue && focusValue.error) || '无法聚焦输入框'));
+    return { sent: false, clicked: false, reason: 'focus-failed' };
+  }
+  if (record.guard) await record.guard();
+  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
+  try {
+    await guardedSend('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+    await guardedSend('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13 });
+    quickPhraseDiagnostic(logFn, 'enter-dispatched');
+  } catch (error) {
+    const message = String(error && error.message || error);
+    quickPhraseDiagnostic(logFn, 'enter-error: ' + message);
+    // Enter 事件可能已经送达页面，不能补点击；交给后续提交确认循环判断。
+    return { sent: false, clicked: false, reason: isNavigationRace(error) ? 'navigation-race' : 'enter-error', error };
+  }
+  const readHasContent = async () => {
+    const response = await guardedSend('Runtime.evaluate', { expression: contentExpr, returnByValue: true });
+    const value = response && response.result && response.result.value;
+    if (!value || !value.ok) throw new Error((value && value.error) || '输入框状态读取失败');
+    return !!value.hasContent;
+  };
+  const deadline = now() + timeoutMs;
+  while (true) {
+    if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
+    try {
+      if (!(await readHasContent())) {
+        quickPhraseDiagnostic(logFn, 'enter-confirmed');
+        return { sent: true, clicked: false, reason: 'cleared' };
+      }
+    } catch (error) {
+      const message = String(error && error.message || error);
+      if (isNavigationRace(error)) {
+        quickPhraseDiagnostic(logFn, 'enter-confirm navigation race: ' + message);
+        return { sent: false, clicked: false, reason: 'navigation-race', error };
+      }
+      quickPhraseDiagnostic(logFn, 'enter-confirm error: ' + message);
+      return { sent: false, clicked: false, reason: 'confirm-error', error };
+    }
+    if (now() >= deadline) break;
+    const remaining = deadline - now();
+    await sleep(Math.max(1, Math.min(intervalMs, remaining)));
+  }
+  quickPhraseDiagnostic(logFn, 'enter-not-cleared');
+  return { sent: false, clicked: false, reason: 'not-cleared' };
+}
+
+async function quickPhraseEnterOrClick(options) {
+  const opts = options || {};
+  const record = opts.record || {};
+  const isNavigationRace = typeof opts.isRendererNavigationRace === 'function' ? opts.isRendererNavigationRace : isRendererNavigationRace;
+  const attempt = await tryQuickPhraseEnterSubmit(opts);
+  if (attempt.sent) return { ...attempt, clicked: false };
+  // 只有聚焦失败（尚未发送任何内容）或明确 3 秒后仍未清空才回退原坐标点击；
+  // 导航竞争/按键异常/状态读取异常都不补点击，防止消息已发出时点到停止按钮。
+  const mayClick = attempt.reason === 'focus-failed' || attempt.reason === 'not-cleared';
+  if (!mayClick || typeof opts.click !== 'function') return { ...attempt, clicked: false };
+  if (record.isCancelled && record.isCancelled()) throw new Error('任务已停止');
+  if (record.guard) await record.guard();
+  try {
+    await opts.click();
+    return { ...attempt, clicked: true };
+  } catch (error) {
+    if (!isNavigationRace(error)) throw error;
+    quickPhraseDiagnostic(opts.log, 'send-click navigation race: ' + String(error && error.message || error));
+    return { ...attempt, clicked: true, navigationRace: true, error };
+  }
+}
+
 /**
  * 新版 WorkBuddy（5.13+）输入框由官方 composer store 驱动：只有走 store.dispatch
  * 才会更新 React/Slate 视图并把内容落进当前会话草稿。CDP 直接键入只改到旧式 DOM，
@@ -19814,9 +20000,6 @@ async function sendStashToComposer(record) {
   // A successful click may destroy the old renderer realm before CDP can
   // return its result. Retry/ignore this only after the send click (or while
   // confirming that click), where retrying the action could duplicate a message.
-  const isRendererNavigationRace = (error) => /Promise was collected|Execution context was destroyed|Cannot find (?:default execution context|context with specified id)/i.test(
-    String(error && error.message || error),
-  );
   log('[quick-phrase-diagnostics] composer:start ' + JSON.stringify({ targetUrl: cdp.targetUrl, itemCount: record && record.content && Array.isArray(record.content.items) ? record.content.items.length : 0 }));
   // 等待 AI 空闲：若正在回复，最多等 60 秒；期间前端会提示"等待空闲"。
   // 仅填入输入框（noSend / skipIdle）是无副作用的准备草稿动作，不点击发送，绝不能被
@@ -20269,6 +20452,7 @@ async function sendStashToComposer(record) {
   }
   if (Date.now() >= sendDeadline) throw new Error('等待发送按钮可点击超时 5 秒 未发送');
   if (!sv || !sv.ok) throw new Error((sv && sv.error) || '未找到发送按钮');
+  const submittedComposerExpr = composerContentStateExpr();
   if (record.guard) await record.guard();
   if (record.beforeSubmit) await record.beforeSubmit();
   if (sv.selector === 'codebuddy-official-send-button') {
@@ -20290,32 +20474,29 @@ async function sendStashToComposer(record) {
     })()`, returnByValue: true });
     const value = submitted.result && submitted.result.value;
     if (!value || !value.ok) throw new Error((value && value.error) || 'CodeBuddy 未确认点击发送');
-  } else {
+  } else if (sv.selector === 'codebuddy-agents-send-button') {
+    // CodeDaddy Agents 页面的发送控件要求真实指针事件，保持原坐标点击；
+    // 点击后渲染器导航竞争说明消息可能已送达，不重试，交给后续确认循环。
     try {
       await cdpMouseClick('automation:sendPhrase', sv.x, sv.y, { textLen: text.length, button: sv });
     } catch (error) {
-      // The official send handler can navigate/rebuild the renderer immediately
-      // after the click. CDP then reports that the Promise or old execution
-      // context was collected even though the message was already submitted.
-      // Do not click again: continue with the receipt/composer confirmation.
       if (!isRendererNavigationRace(error)) throw error;
       log('[quick-phrase-diagnostics] send-click navigation race: ' + String(error && error.message || error));
     }
+  } else {
+    // 非 CodeDaddy 分支（WorkBuddy 官方按钮与旧版通用按钮）：先聚焦输入框发送真实
+    // Enter，3 秒内清空即成功；只有明确未清空且非导航竞争时才回退一次原坐标点击，
+    // 避免点空或误点停止按钮。
+    await quickPhraseEnterOrClick({
+      guardedSend,
+      record,
+      focusExpr: quickPhraseEnterFocusExpr(),
+      contentExpr: submittedComposerExpr,
+      isRendererNavigationRace,
+      click: () => cdpMouseClick('automation:sendPhrase', sv.x, sv.y, { textLen: text.length, button: sv }),
+      log,
+    });
   }
-  const submittedComposerExpr = `(function(){/* composer-after-submit */
-    try {
-      var editors = document.querySelectorAll('[contenteditable="true"],textarea'), ed = null, bestBottom = -Infinity;
-      for (var i = 0; i < editors.length; i++) {
-        var r = editors[i].getBoundingClientRect();
-        if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.bottom > bestBottom) { ed = editors[i]; bestBottom = r.bottom; }
-      }
-      if (!ed) return { ok: true, hasContent: false };
-      var clone = ed.cloneNode(true);
-      clone.querySelectorAll('[data-slate-placeholder="true"],[data-slate-zero-width]').forEach(function(node){ node.remove(); });
-      var editorText = ed.tagName === 'TEXTAREA' ? ed.value : (clone.innerText || clone.textContent || '');
-      return { ok: true, hasContent: (String(editorText || '').replace(/[\\uFEFF\\u200B\\u00A0]/g, '').trim().length > 0) || !!ed.querySelector('[data-contentblock]') };
-    } catch (e) { return { ok: false, error: String(e) }; }
-  })()`;
   let submitState = null;
   for (let attempt = 0; attempt < COMPOSER_SUBMIT_CONFIRM_ATTEMPTS; attempt++) {
     if (record.guard) await record.guard();
