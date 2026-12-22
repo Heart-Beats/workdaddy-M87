@@ -367,6 +367,8 @@ test('账号设置二级窗口：标题栏可关闭、悬浮窗口三项开关�
   assert.match(body, /wbs-account-settings-group/);
   assert.match(body, /鼠标悬浮显示账号备注/);
   assert.match(body, /鼠标悬浮显示成长计划/);
+  assert.match(body, /CAPS\.growthDaily !== false \? '<label[^']*鼠标悬浮显示成长计划/, '国际版没有成长计划时不能显示这个悬浮开关');
+  assert.match(body, /growthToggle \? growthToggle\.checked : growthPlanHoverEnabled\(\)/, '隐藏开关不能把已存偏好覆盖成 false');
   assert.match(body, /鼠标悬浮显示积分明细/);
   assert.match(body, /applyI18n\(mask\)/, '打开时翻译一次，英文界面不残留中文');
   assert.match(injectSource, /\.wbs-account-order-modal \.wbs-password-error:empty\{display:none\}/, '没有错误时不占空行');

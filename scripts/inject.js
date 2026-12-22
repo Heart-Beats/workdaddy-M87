@@ -19790,7 +19790,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-account-settings-hint">鼠标悬浮在账号卡片上时显示的内容</div>' +
         '<div class="wbs-account-settings-group">' +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示账号备注</span><span class="wbs-switch"><input type="checkbox" data-account-note-hover><span class="wbs-switch-slider"></span></span></label>' +
-        '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示成长计划</span><span class="wbs-switch"><input type="checkbox" data-growth-plan-hover><span class="wbs-switch-slider"></span></span></label>' +
+        (CAPS.growthDaily !== false ? '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示成长计划</span><span class="wbs-switch"><input type="checkbox" data-growth-plan-hover><span class="wbs-switch-slider"></span></span></label>' : '') +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示积分明细</span><span class="wbs-switch"><input type="checkbox" data-credit-detail-hover><span class="wbs-switch-slider"></span></span></label>' +
         '</div></div>' +
         '<div class="wbs-password-error" role="alert"></div><div class="wbs-modal-actions">' +
@@ -19799,8 +19799,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       panel.appendChild(mask);
       applyI18n(mask);
       var savePersonaSettings = setupPersonaSettings(mask);
+      var growthToggle = mask.querySelector('[data-growth-plan-hover]');
       mask.querySelector('[data-account-note-hover]').checked = accountNoteHoverEnabled();
-      mask.querySelector('[data-growth-plan-hover]').checked = growthPlanHoverEnabled();
+      if (growthToggle) growthToggle.checked = growthPlanHoverEnabled();
       mask.querySelector('[data-credit-detail-hover]').checked = creditDetailHoverEnabled();
       var busy = false;
       function close() {
@@ -19827,7 +19828,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.querySelector('[data-order-save]').addEventListener('click', function () {
         if (busy) return;
         var noteHover = mask.querySelector('[data-account-note-hover]').checked;
-        var growthHover = mask.querySelector('[data-growth-plan-hover]').checked;
+        var growthHover = growthToggle ? growthToggle.checked : growthPlanHoverEnabled();
         var creditHover = mask.querySelector('[data-credit-detail-hover]').checked;
         busy = true;
         mask.querySelectorAll('button,input,select').forEach(function (node) { node.disabled = true; });
