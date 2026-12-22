@@ -1,5 +1,7 @@
-﻿# 便携包冒烟：四个产品各启动一次（隔离数据目录 + 独立 UI/CDP 端口），
-# 验证 /api/status 可访问、面板根节点已注入，退出后没有残留进程。
+﻿# 便携包冒烟：四个产品各启动一次（隔离数据目录 + 独立 UI/CDP/锁端口），
+# 通过包内 Node 启动 watchdog 拉起 daemon，验证 /api/status 可访问、面板根节点已注入、
+# 退出后没有残留进程。不经过原生 Launcher.exe：CI 运行器是管理员且没有交互桌面，
+# 原生启动器按设计拒绝该会话启动，继续走它只会超时且不产生任何业务日志。
 # CI 中以 continue-on-error 运行，失败只记录日志，不阻塞发布。
 
 param(
@@ -164,12 +166,16 @@ foreach ($product in $products) {
   $profileId = [string]$product.id
   $uiPort = 47820 + $index
   $cdpPort = 9340 + $index
+  # watchdog 单实例锁端口默认按 profile 固定；端口被本机正式实例占用时 watchdog
+  # 会直接退出，冒烟必须换成独立端口才能真正隔离。
+  $lockPort = 47940 + $index
   $index++
   $result = [pscustomobject]@{
     product = $base
     profile = $profileId
     uiPort = $uiPort
     cdpPort = $cdpPort
+    lockPort = $lockPort
     status = 'fail'
     panel = 'skipped'
     # 默认没有残留是对的：没启动过实例就谈不上残留进程。只有真正拉起来
@@ -222,19 +228,20 @@ foreach ($product in $products) {
     continue
   }
 
-  $launcher = Join-Path $appDir ($base + 'Launcher.exe')
-  if (-not (Test-Path -LiteralPath $launcher)) {
-    $found = Get-ChildItem -LiteralPath $appDir -Filter '*Launcher.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($found) { $launcher = $found.FullName }
-  }
-  if (-not (Test-Path -LiteralPath $launcher)) {
-    Write-Host ("[smoke] {0}: 包内没有启动器，跳过" -f $base)
+  # 走包内 Node 启动 watchdog（真实后台服务入口），由 watchdog 再拉起 daemon。
+  # 不经过原生 Launcher.exe：CI 运行器以管理员身份且没有交互桌面运行，原生启动器
+  # 按设计会拒绝启动，之前正是因此四个产品都等不到任何日志和端口响应。
+  $node = Join-Path $appDir 'scripts\runtime\node\node.exe'
+  $watchdog = Join-Path $appDir 'scripts\watchdog.js'
+  if (-not (Test-Path -LiteralPath $node) -or -not (Test-Path -LiteralPath $watchdog)) {
+    Write-Host ("[smoke] {0}: 包内缺少 Node 运行时或 watchdog.js，跳过（node={1} watchdog={2}）" -f `
+      $base, (Test-Path -LiteralPath $node), (Test-Path -LiteralPath $watchdog))
     $results += $result
     continue
   }
 
   $saved = @{}
-  foreach ($name in @('APPDATA', 'WBSWITCH_DATA_DIR', 'WBSWITCH_PORT', 'WBSWITCH_CDP_PORT', 'WBSWITCH_PROFILE')) {
+  foreach ($name in @('APPDATA', 'WBSWITCH_DATA_DIR', 'WBSWITCH_PORT', 'WBSWITCH_CDP_PORT', 'WBSWITCH_LOCK_PORT', 'WBSWITCH_PROFILE')) {
     $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
   }
   $process = $null
@@ -243,14 +250,19 @@ foreach ($product in $products) {
     [Environment]::SetEnvironmentVariable('WBSWITCH_DATA_DIR', $dataDir, 'Process')
     [Environment]::SetEnvironmentVariable('WBSWITCH_PORT', [string]$uiPort, 'Process')
     [Environment]::SetEnvironmentVariable('WBSWITCH_CDP_PORT', [string]$cdpPort, 'Process')
+    [Environment]::SetEnvironmentVariable('WBSWITCH_LOCK_PORT', [string]$lockPort, 'Process')
     [Environment]::SetEnvironmentVariable('WBSWITCH_PROFILE', $profileId, 'Process')
-    $process = Start-Process -FilePath $launcher -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
+    $wdOut = Join-Path $dataDir 'watchdog-stdout.log'
+    $wdErr = Join-Path $dataDir 'watchdog-stderr.log'
+    $process = Start-Process -FilePath $node -ArgumentList @('--experimental-sqlite', ('"' + $watchdog + '"')) `
+      -WorkingDirectory (Join-Path $appDir 'scripts') `
+      -RedirectStandardOutput $wdOut -RedirectStandardError $wdErr `
+      -PassThru -WindowStyle Hidden -ErrorAction SilentlyContinue
 
     $status = Wait-SmokeStatus $uiPort $StartupTimeoutSeconds
     if ($status -and $status.ok -eq $true -and $status.profile.id -eq $profileId) {
       $result.status = 'ok'
       if ($status.cdp.connected -eq $true) {
-        $node = Join-Path $appDir 'scripts\runtime\node\node.exe'
         $wsModule = Join-Path $appDir 'scripts/node_modules/ws'
         $result.panel = 'not-found'
         # /api/inject 现在要求 token（无 Origin 也不例外），必须带当前实例的凭证。
@@ -288,8 +300,13 @@ foreach ($product in $products) {
       # 失败时把启动器 / watchdog / daemon 的日志尾部打到 CI 输出里，
       # 否则只剩一行 status=fail，无法判断是没启动、启动报错还是端口不对。
       $detail = if ($status) { "ok=$($status.ok) profile=$($status.profile.id)" } else { '无响应' }
+      if (-not $process) {
+        $detail += ' 启动进程失败'
+      } elseif ($process.HasExited) {
+        $detail += " watchdog 已退出 code=$($process.ExitCode)"
+      }
       Write-Host ("[smoke] {0}: {1} 秒内未就绪 ui={2}（{3}）" -f $base, $StartupTimeoutSeconds, $uiPort, $detail)
-      foreach ($logName in @('launcher.log', 'watchdog.log', 'daemon.log')) {
+      foreach ($logName in @('native-launcher.log', 'launcher.log', 'watchdog.log', 'watchdog-stderr.log', 'daemon.log')) {
         $logPath = Join-Path $dataDir $logName
         if (Test-Path -LiteralPath $logPath) {
           Write-Host ("[smoke] {0}: {1} 尾部:" -f $base, $logName)
@@ -306,8 +323,8 @@ foreach ($product in $products) {
     }
   }
 
-  Write-Host ("[smoke] {0} profile={1} ui={2} cdp={3} zip={4} status={5} panel={6} residual={7}" -f `
-    $base, $profileId, $uiPort, $cdpPort, $result.zip, $result.status, $result.panel, $result.residual)
+  Write-Host ("[smoke] {0} profile={1} ui={2} cdp={3} lock={4} zip={5} status={6} panel={7} residual={8}" -f `
+    $base, $profileId, $uiPort, $cdpPort, $lockPort, $result.zip, $result.status, $result.panel, $result.residual)
   $results += $result
 }
 
