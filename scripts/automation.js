@@ -37,6 +37,43 @@ function supportsAutomationWorkspaceTarget(profileId) {
   return !profile.capabilities || profile.capabilities.automationWorkspaceTarget !== false;
 }
 
+function profileCapabilities(profileId) {
+  const id = String(profileId || process.env.WBSWITCH_PROFILE || '').trim();
+  const profile = PROFILES[id] || PROFILES['workbuddy-cn'];
+  return (profile && profile.capabilities) || {};
+}
+
+// 自动化能力清单跟随产品能力矩阵：国际版没有签到与成长服务，
+// 不能把无法执行的 op 或状态字段写进协议、能力接口与任务校验。
+function supportsAutomationCapability(id, profileId) {
+  if (id === 'account.checkin') return profileCapabilities(profileId).checkin !== false;
+  return true;
+}
+
+function accountStatusCapability(profileId) {
+  const caps = profileCapabilities(profileId);
+  const checkin = caps.checkin !== false;
+  const growth = caps.growthDaily !== false;
+  const fields = [];
+  if (checkin) fields.push('checkin.today');
+  if (growth) fields.push('activity.today');
+  if (!fields.length) fields.push('credits');
+  if (checkin && growth) {
+    return {
+      descriptionZh: '查询今日签到 今日活跃和积分等只读状态',
+      descriptionEn: 'Read check-in, activity, and credit status.',
+      example: { op: 'account.status', fields },
+    };
+  }
+  const zhNames = [checkin ? '今日签到' : '', growth ? '今日活跃' : '', '积分'].filter(Boolean).join(' ');
+  const enNames = [checkin ? 'check-in' : '', growth ? 'activity' : '', 'credit'].filter(Boolean).join(', ');
+  return {
+    descriptionZh: '查询' + zhNames + '等只读状态',
+    descriptionEn: 'Read ' + enNames + ' status.',
+    example: { op: 'account.status', fields },
+  };
+}
+
 function sessionCreateExample(profileId) {
   const example = { op: 'session.create', message: '你好', model: 'deepseek-v4.1-flash' };
   if (supportsAutomationWorkspaceTarget(profileId)) example.cwd = '/Users/me/project';
@@ -77,6 +114,25 @@ const AGENT_EXAMPLES = [
 
   },
 ];
+
+// 示例提示词也要跟随能力矩阵：没有成长服务的国际版不能诱导模型去查活跃天数，
+// 否则生成的 account.status 字段会被校验阶段拒绝。
+function agentExamples(profileId) {
+  const caps = profileCapabilities(profileId);
+  if (caps.growthDaily !== false) return AGENT_EXAMPLES;
+  const client = currentClientName(profileId);
+  const app = currentAppName(profileId);
+  return AGENT_EXAMPLES.map((item) => {
+    if (item.id !== 'page-loaded-notice') return item;
+    return Object.assign({}, item, {
+      titleZh: '账号积分提示', titleEn: 'Account credit notice',
+      descriptionZh: '每次切换账号或页面加载完成后 显示当前账号的剩余积分',
+      descriptionEn: 'Show the current account remaining credits after account switching or page load.',
+      promptZh: '每次切换账号或 ' + client + ' 页面加载完成后 立即从窗口底部弹出 toast 展示当前账号的名称和剩余积分 同一次加载只提示一次 快速切换时不要显示上一个账号的过时结果 积分不限量时显示不限量 把这个任务添加到 ' + app + ' 的自动化列表',
+      promptEn: 'After each account switch or ' + client + ' page load, immediately show a toast at the window bottom with the current account name and remaining credits. Show it once per load, and discard stale results when accounts change quickly. Display Unlimited for unlimited credits. Add this task to ' + app + ' Automation.',
+    });
+  });
+}
 
 const CAPABILITIES = [
   { id: 'event.pageReady', zh: '页面就绪触发', en: 'Run when the page is ready', descriptionZh: currentClientName() + ' 首次打开 导航完成或账号切换后的页面刷新完成后运行任务', descriptionEn: 'Run after ' + currentClientName() + ' opens, finishes navigation, or completes the refresh after an account switch.', example: { trigger: { type: 'pageReady', oncePerNavigation: true }, steps: [{ op: 'logic.delay', ms: 3000 }, { op: 'dom.click', locator: { kind: 'xpath', value: "//button[contains(normalize-space(.), '关闭')]" } }] } },
@@ -590,6 +646,13 @@ function validateSteps(steps, depth = 0, schemaVersion = 1, profileId) {
       normalizeToastOptions({ ...step, id }, op === 'notify.dismiss');
     }
     if (/^state\./.test(op) && (!['task','account'].includes(step.scope || 'task') || typeof step.key !== 'string' || !step.key.trim())) throw new Error('状态需要有效的 scope 和 key');
+    if (op === 'account.checkin' && !supportsAutomationCapability('account.checkin', profileId)) throw new Error('当前客户端不支持账号签到');
+    if (op === 'account.status') {
+      const fields = Array.isArray(step.fields) ? step.fields : [];
+      const caps = profileCapabilities(profileId);
+      if (caps.checkin === false && fields.includes('checkin.today')) throw new Error('当前客户端不支持账号签到');
+      if (caps.growthDaily === false && fields.some((field) => field === 'activity.today' || field === 'activity.streak')) throw new Error('当前客户端不支持成长活跃查询');
+    }
     if (schemaVersion < 2 && (['time.now', 'value.uuid', 'value.number'].includes(op) || step.ttlMs != null)) throw new Error('该能力需要自动化协议 V2');
     if (op === 'state.set' && step.ttlMs != null && (!Number.isInteger(step.ttlMs) || step.ttlMs < 1 || step.ttlMs > 31536000000)) throw new Error('状态有效期必须是 1–31536000000 毫秒的整数');
     if (op === 'time.now' && !['iso', 'epochMs', 'localDate'].includes(step.format || 'iso')) throw new Error('不支持的时间格式');
@@ -757,12 +820,15 @@ function sessionProtocolText(language, profileId) {
 function capabilityText(language = 'zh', profileId) {
   const zh = language !== 'en';
   const appName = currentAppName(profileId);
-  const available = CAPABILITIES.filter((item) => item.available !== false);
+  const accountStatus = accountStatusCapability(profileId);
+  const checkinSupported = supportsAutomationCapability('account.checkin', profileId);
+  const caps = profileCapabilities(profileId);
+  const available = CAPABILITIES.filter((item) => item.available !== false && supportsAutomationCapability(item.id, profileId));
   const reserved = CAPABILITIES.filter((item) => item.available === false);
   const triggers = available.filter((item) => item.id.startsWith('event.'));
   const executable = available.filter((item) => !item.id.startsWith('event.'));
   const groups = {};
-  CAPABILITIES.filter(item => item.available !== false).forEach((item) => {
+  available.forEach((item) => {
     const group = item.id.split('.')[0];
     if (!groups[group]) groups[group] = [];
     groups[group].push(item.id + (item.available === false ? (zh ? ' 预留' : ' (reserved)') : ''));
@@ -777,7 +843,7 @@ function capabilityText(language = 'zh', profileId) {
     '约束 最多 200 个任务 每组最多 200 个步骤 最多嵌套 12 层 单次重复最多 100 次 重试最多 10 次 单次等待最多 300 秒 任务中不要保存 Token Cookie 或密码',
     '触发器 manual 仅手动运行 pageReady 在首次打开 导航完成或账号切换后的页面刷新完成后运行 pageReady 默认同一次页面导航只触发一次 pageLoaded 同样覆盖页面加载 包括切换刷新 accountSwitched 仅账号切换 clientLoaded 仅 daemon 连接已加载客户端时触发 兼容名 不建议新任务使用 组合事件同一导航只执行一次',
     '组合触发 trigger.types:["clientLoaded","panelOpened"] 可多选 存在时替代 trigger.type 空数组仅手动 schedule:{type:"interval",minutes:60} 每小时触发 1–10080 分钟 也支持 {type:"daily",time:"09:00"} {type:"weekly",days:[1,2,3,4,5],time:"09:00"} 0=周日 {type:"monthly",day:15,time:"09:00"} {type:"once",at:"2026-12-01T09:00"} 均为电脑本地时区 每月不存在的日期跳过 指定时间任务不会重复 可与事件组合 enabled:false 停止所有自动触发 自动任务不提供立即运行 需要测试时在编辑器清空自动触发条件并关闭定时 再手动运行 运行中的同一任务不会重入 错过的定时不会补跑 POST /api/automations/events {type:"panelOpened"} 在面板从关闭变为打开时调用 需标准本地 API 认证',
-    '签到 account.checkin 使用循环账号的 token 先检查本地今日已验证记录 成功则跳过 包括 token 刷新 失败返回 ok:false 单账号异常可用 logic.catch 捕获 无需 switch:true',
+    ...(checkinSupported ? ['签到 account.checkin 使用循环账号的 token 先检查本地今日已验证记录 成功则跳过 包括 token 刷新 失败返回 ok:false 单账号异常可用 logic.catch 捕获 无需 switch:true'] : []),
     '通用步骤字段 op 必填 saveAs 可把该步骤返回值保存到 {{vars.<name>}} 每个步骤的返回值也会覆盖 {{step.*}} 嵌套步骤仍按顺序执行',
     '模板变量 V2 提供 {{runtime.time.iso}} {{runtime.time.epochMs}} {{runtime.time.localDate}} {{runtime.run.id}} {{runtime.trigger.type}} 并兼容 {{now}} {{event.type}} {{account.uid}} {{vars.name}} {{response.json}} {{step.*}} 对象与数组递归展开模板 完整字符串模板保留原始数值 对象 数组类型 混合文本模板会转成字符串',
     '条件运算符 equals notEquals contains matches truthy falsy gt gte lt lte matches 的 right 是正则表达式字符串',
@@ -802,7 +868,7 @@ function capabilityText(language = 'zh', profileId) {
     'Task fields: schemaVersion 1, 2 and 3 are supported; new tasks use 3. id is unique; name is required; description may be empty; enabled controls lifecycle triggers; V2 concurrency.policy supports skip; variables contains initial values; steps is the main sequence; onSuccess/onFailure run after success/failure.',
     'Limits: 200 tasks; 200 steps per group; nesting depth 12; 100 repeat iterations; 10 retry attempts; 300 seconds per wait. Never store tokens, cookies, or passwords in a task.',
     'Triggers: manual only runs on demand; pageReady runs after initial load, navigation, or the page refresh following an account switch. pageReady runs once per navigation by default; pageLoaded includes all page loads; accountSwitched only matches switches; clientLoaded is a legacy connection-only trigger. Combined events run once per navigation.',
-    'Combined triggers: trigger.types:["clientLoaded","panelOpened"] overrides trigger.type. Empty types means manual only. schedule:{type:"interval",minutes:60} adds an interval of 1–10080 minutes. Also supported: {type:"daily",time:"09:00"}, {type:"weekly",days:[1,2,3,4,5],time:"09:00"} (0=Sunday), {type:"monthly",day:15,time:"09:00"}, {type:"once",at:"2026-12-01T09:00"}. All use local computer time; nonexistent month dates and missed slots are skipped, and calendar slots are not repeated after restart. Only tasks without automatic triggers or a schedule can run manually. Disabled tasks do not auto-run; running tasks skip overlapping triggers. POST /api/automations/events {type:"panelOpened"} requires local API authentication. account.checkin uses the context account token and skips all requests for a confirmed daily check-in; use logic.catch to handle individual account errors.',
+    'Combined triggers: trigger.types:["clientLoaded","panelOpened"] overrides trigger.type. Empty types means manual only. schedule:{type:"interval",minutes:60} adds an interval of 1–10080 minutes. Also supported: {type:"daily",time:"09:00"}, {type:"weekly",days:[1,2,3,4,5],time:"09:00"} (0=Sunday), {type:"monthly",day:15,time:"09:00"}, {type:"once",at:"2026-12-01T09:00"}. All use local computer time; nonexistent month dates and missed slots are skipped, and calendar slots are not repeated after restart. Only tasks without automatic triggers or a schedule can run manually. Disabled tasks do not auto-run; running tasks skip overlapping triggers. POST /api/automations/events {type:"panelOpened"} requires local API authentication.' + (checkinSupported ? ' account.checkin uses the context account token and skips all requests for a confirmed daily check-in; use logic.catch to handle individual account errors.' : ''),
     'Common step fields: op is required; saveAs stores the returned value at {{vars.<name>}}; each result also replaces {{step.*}}. Nested steps execute sequentially.',
     'Template values: V2 provides {{runtime.time.iso}}, {{runtime.time.epochMs}}, {{runtime.time.localDate}}, {{runtime.run.id}}, and {{runtime.trigger.type}}; {{now}}, {{event.type}}, {{account.uid}}, {{vars.name}}, {{response.json}}, and {{step.*}} remain compatible. Objects and arrays recursively resolve templates.',
     'Condition operators: equals, notEquals, contains, matches, truthy, falsy, gt, gte, lt, lte. matches treats right as a regular-expression string.',
@@ -824,11 +890,11 @@ function capabilityText(language = 'zh', profileId) {
     if (sessionIndex >= 0) lines[sessionIndex] = sessionProtocolText(zh ? 'zh' : 'en', profileId);
   }
   lines.push(zh
-    ? `${CAPABILITIES.length} 项 ${triggers.length} 个触发事件 ${executable.length} 个可执行 op ${reserved.length} 个预留接口 event.* 只能写入 trigger.type 只有可执行 op 能写入任务步骤`
-    : `${CAPABILITIES.length} entries: ${triggers.length} trigger events, ${executable.length} executable ops, ${reserved.length} reserved interface. event.* belongs in trigger.type; only executable ops may be used in task steps.`);
+    ? `${available.length + reserved.length} 项 ${triggers.length} 个触发事件 ${executable.length} 个可执行 op ${reserved.length} 个预留接口 event.* 只能写入 trigger.type 只有可执行 op 能写入任务步骤`
+    : `${available.length + reserved.length} entries: ${triggers.length} trigger events, ${executable.length} executable ops, ${reserved.length} reserved interface. event.* belongs in trigger.type; only executable ops may be used in task steps.`);
   Object.keys(groups).forEach((group) => lines.push(group + ': ' + groups[group].join(', ')));
   lines.push('', zh ? '逐项说明与最小示例 ' : 'Per-operation reference and minimal examples:');
-  CAPABILITIES.filter(item => item.available !== false).forEach((item) => {
+  available.forEach((item) => {
     const availability = item.deprecated ? (zh ? ' [兼容旧任务 新任务勿用]' : ' [legacy, avoid in new tasks]') : '';
     if (item.id === 'session.create') {
       // 按调用方传入的 profileId 动态生成，不固化模块加载期的默认产品文案。
@@ -837,9 +903,29 @@ function capabilityText(language = 'zh', profileId) {
         JSON.stringify(sessionCreateExample(profileId), null, 2));
       return;
     }
+    if (item.id === 'account.status') {
+      lines.push('', item.id + availability, zh ? item.zh + ' ' + accountStatus.descriptionZh : item.en + ': ' + accountStatus.descriptionEn,
+        JSON.stringify(accountStatus.example, null, 2));
+      return;
+    }
     lines.push('', item.id + availability, (zh ? item.zh + ' ' + item.descriptionZh : item.en + ': ' + item.descriptionEn), JSON.stringify(item.example, null, 2));
   });
-  lines.push('', zh ? '账号状态字段 checkin.today activity.today activity.streak credits 返回 uid isPrimary checkin activity credits activity.streak={days,status} days=null 表示不可用 credits={total,unlimited,cycleResetTime} 活跃天数是连续活跃天数 不是注册天数' : 'Account fields: checkin.today, activity.today, activity.streak, credits. Returns uid,isPrimary,checkin,activity,credits. activity.streak={days,status}; null means unavailable. credits={total,unlimited,cycleResetTime}. Streak means consecutive active days, not registration age.');
+  const checkinFields = caps.checkin !== false;
+  const growthFields = caps.growthDaily !== false;
+  const accountFieldNames = [];
+  if (checkinFields) accountFieldNames.push('checkin.today');
+  if (growthFields) accountFieldNames.push('activity.today', 'activity.streak');
+  accountFieldNames.push('credits');
+  const returnedNames = ['uid', 'isPrimary', ...(checkinFields ? ['checkin'] : []), ...(growthFields ? ['activity'] : []), 'credits'];
+  if (zh) {
+    lines.push('', checkinFields && growthFields
+      ? '账号状态字段 checkin.today activity.today activity.streak credits 返回 uid isPrimary checkin activity credits activity.streak={days,status} days=null 表示不可用 credits={total,unlimited,cycleResetTime} 活跃天数是连续活跃天数 不是注册天数'
+      : '账号状态字段 ' + accountFieldNames.join(' ') + ' 返回 ' + returnedNames.join(' ') + ' credits={total,unlimited,cycleResetTime}' + (growthFields ? ' activity.streak={days,status} days=null 表示不可用 活跃天数是连续活跃天数 不是注册天数' : ''));
+  } else {
+    lines.push('', checkinFields && growthFields
+      ? 'Account fields: checkin.today, activity.today, activity.streak, credits. Returns uid,isPrimary,checkin,activity,credits. activity.streak={days,status}; null means unavailable. credits={total,unlimited,cycleResetTime}. Streak means consecutive active days, not registration age.'
+      : 'Account fields: ' + accountFieldNames.join(', ') + '. Returns ' + returnedNames.join(', ') + '. credits={total,unlimited,cycleResetTime}.' + (growthFields ? ' activity.streak={days,status}; null means unavailable. Streak means consecutive active days, not registration age.' : ''));
+  }
   lines.push(zh ? '预检 POST /api/automations/validate 或 /api/automations/dry-run body={task} 需本地认证 仅静态校验并返回操作计划 弃用警告 executed:false 不发请求 不切账号 不发送消息 不保证运行时 DOM/API 可用 state.checkpoint 显式保存业务进度 state.get 读取 不会自动恢复或重放副作用 修改同一渲染器的任务排队串行 静默 API 任务可并发 restartOnNavigation 的只读 关闭按钮监听不占用整轮锁 但点击与输入仍互斥 避免关闭弹窗任务阻塞发送 取消不代表已发送消息或已完成服务器操作可撤销' : 'Preflight: authenticated POST /api/automations/validate or /api/automations/dry-run with {task}. Static validation and operation plan/deprecation warnings only; executed:false. No HTTP, switches or messages. Does not guarantee runtime DOM/API availability. state.checkpoint explicitly saves progress for state.get; never automatically resumes or replays side effects. Renderer tasks queue serially; silent API tasks can run concurrently. Navigation-scoped read/click-only observers share a short input lock so popup cleanup can run between sends. Cancellation cannot undo messages or completed server operations.');
   lines.push(zh ? '共享任务兼容 本地任务支持 schemaVersion:1/2/3 新任务使用 3 可选 requires={minWorkDaddyVersion,taskSchemaVersion,capabilities,profiles?,platforms?} 不满足依赖时不会执行 外部分发使用独立的 workdaddy.automation-package 包 formatVersion:1 独立 id/version requires inputs task POST /api/automations/packages/preview {document,values?} 只预检 需检查 compatible:true 不会安装或执行 为本面板生成任务时仍输出本地任务 JSON 不要向 Agent 收件箱写入包或索引' : 'Sharing compatibility: local tasks support schemaVersion:1/2/3; use 3 for new tasks and may declare requires={minWorkDaddyVersion,taskSchemaVersion,capabilities,profiles?,platforms?}; incompatible tasks never execute. Distribution uses a separate workdaddy.automation-package envelope with formatVersion:1, independent id/version, requires, inputs and task. POST /api/automations/packages/preview {document,values?} is preview-only; check compatible:true. No installation or execution. When creating tasks for this panel, keep generating local task JSON, never a package or index in the Agent inbox.');
   return lines.join('\n');
@@ -907,7 +993,7 @@ function safeRequestId(value) {
 }
 
 function createAgentRequest(dataDir, options = {}) {
-  const example = AGENT_EXAMPLES.find((item) => item.id === String(options.exampleId || ''));
+  const example = agentExamples(options.profileId).find((item) => item.id === String(options.exampleId || ''));
   const custom = options.prompt !== undefined && options.prompt !== null;
   if (custom && (typeof options.prompt !== 'string' || !options.prompt.trim() || options.prompt.length > 6000)) throw new Error('自动化需求必须是 1–6000 字的文本');
   if (!custom && !example) throw new Error('未知的自动化示例');
@@ -1287,8 +1373,12 @@ module.exports = {
   CAPABILITIES,
   SUPPORTED_OPS,
   AGENT_EXAMPLES,
+  agentExamples,
   currentAppName,
   currentClientName,
+  profileCapabilities,
+  supportsAutomationCapability,
+  accountStatusCapability,
   capabilityText,
   sessionCreateDescriptions,
   sessionCreateExample,

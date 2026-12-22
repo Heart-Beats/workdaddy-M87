@@ -340,6 +340,8 @@ test('capabilities 路由按当前产品能力生成 session.create：CodeDaddy 
       AUTOMATION_CAPABILITIES: automation.CAPABILITIES,
       AUTOMATION_SCHEMA_VERSION: automation.SCHEMA_VERSION,
       automationCapabilityText: automation.capabilityText,
+      automationSupportsCapability: automation.supportsAutomationCapability,
+      automationAccountStatusCapability: automation.accountStatusCapability,
       automationSessionCreateDescriptions: automation.sessionCreateDescriptions,
       automationSessionCreateExample: automation.sessionCreateExample,
       json: (res, code, body) => { captured = { code, body }; return captured; },
@@ -373,4 +375,43 @@ test('capabilities 路由按当前产品能力生成 session.create：CodeDaddy 
     assert.match(body.protocolZh, /"cwd": "\/Users\/me\/project"/);
     assert.match(body.protocolEn, /"cwd": "\/Users\/me\/project"/);
   }
+});
+
+test('国际版自动化协议不宣称也不接受签到与成长活跃能力', () => {
+  const task = (steps) => ({
+    schemaVersion: 3, id: 'capability-gate-test', name: '能力门禁测试', enabled: true,
+    trigger: { type: 'manual' }, steps, onSuccess: [], onFailure: [],
+  });
+  for (const profileId of ['workbuddy-ai', 'codebuddy-intl']) {
+    assert.throws(() => validateTask(task([{ op: 'account.checkin' }]), profileId), /当前客户端不支持账号签到/);
+    assert.throws(() => validateTask(task([{ op: 'account.status', fields: ['checkin.today'] }]), profileId), /当前客户端不支持账号签到/);
+    assert.throws(() => validateTask(task([{ op: 'account.status', fields: ['activity.today'] }]), profileId), /当前客户端不支持成长活跃查询/);
+    assert.throws(() => validateTask(task([{ op: 'account.status', fields: ['activity.streak'] }]), profileId), /当前客户端不支持成长活跃查询/);
+    assert.doesNotThrow(() => validateTask(task([{ op: 'account.status', fields: ['credits'] }]), profileId));
+    const zh = capabilityText('zh', profileId);
+    const en = capabilityText('en', profileId);
+    assert.doesNotMatch(zh, /account\.checkin/, profileId + ' 中文协议不能出现 account.checkin');
+    assert.doesNotMatch(en, /account\.checkin/, profileId + ' 英文协议不能出现 account.checkin');
+    assert.doesNotMatch(zh, /checkin\.today|activity\.today|activity\.streak/, profileId + ' 中文协议不能宣称签到或活跃字段');
+    assert.doesNotMatch(en, /checkin\.today|activity\.today|activity\.streak/, profileId + ' 英文协议不能宣称签到或活跃字段');
+    assert.match(zh, /账号状态字段 credits 返回 uid isPrimary credits/);
+    assert.match(en, /Account fields: credits\. Returns uid, isPrimary, credits\./);
+    assert.match(zh, /查询积分等只读状态/);
+    const copy = automation.accountStatusCapability(profileId);
+    assert.deepEqual(copy.example.fields, ['credits']);
+    const examples = automation.agentExamples(profileId);
+    assert.match(examples[0].titleZh, /积分/);
+    assert.doesNotMatch(JSON.stringify(examples), /活跃天数|连续活跃|activity streak|active days/i, profileId + ' 示例提示词不能要求查询成长活跃');
+  }
+  for (const profileId of ['workbuddy-cn', 'codebuddy-cn']) {
+    assert.doesNotThrow(() => validateTask(task([{ op: 'account.checkin' }]), profileId));
+    assert.doesNotThrow(() => validateTask(task([{ op: 'account.status', fields: ['checkin.today', 'activity.today'] }]), profileId));
+    const zh = capabilityText('zh', profileId);
+    assert.match(zh, /签到 account\.checkin 使用循环账号的 token/);
+    assert.match(zh, /账号状态字段 checkin\.today activity\.today activity\.streak credits/);
+    assert.match(automation.agentExamples(profileId)[0].titleZh, /活跃天数/);
+  }
+  // capabilities 接口必须按产品裁剪，today-active 路由也必须保留能力门禁。
+  assert.match(daemonSource, /AUTOMATION_CAPABILITIES\.filter\(item => item\.available !== false && automationSupportsCapability\(item\.id, PROFILE\.id\)\)/);
+  assert.match(daemonSource, /p === '\/api\/growth\/today-active'\) \{[\s\S]{0,500}PROFILE\.capabilities\.growthDaily !== true/);
 });

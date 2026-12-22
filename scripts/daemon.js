@@ -284,7 +284,10 @@ const {
   CAPABILITIES: AUTOMATION_CAPABILITIES,
   SCHEMA_VERSION: AUTOMATION_SCHEMA_VERSION,
   AGENT_EXAMPLES: AUTOMATION_AGENT_EXAMPLES,
+  agentExamples: automationAgentExamples,
   capabilityText: automationCapabilityText,
+  supportsAutomationCapability: automationSupportsCapability,
+  accountStatusCapability: automationAccountStatusCapability,
   sessionCreateDescriptions: automationSessionCreateDescriptions,
   sessionCreateExample: automationSessionCreateExample,
   agentBridgePaths,
@@ -7662,8 +7665,15 @@ async function automationAccountStatus(account, fields) {
   const raw = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(file, 'utf8'))); // [wd-compat]
   const auth = raw && raw.auth && typeof raw.auth === 'object' ? raw.auth : {};
   const result = { uid: target.uid, isPrimary: primaryAccountStore.get() === target.uid, checkin: {}, activity: {}, credits: {} };
-  const wanted = Array.isArray(fields) && fields.length ? fields : ['checkin.today', 'activity.today'];
-  if (wanted.includes('checkin.today')) {
+  // 能力矩阵：国际版没有签到和成长服务，默认字段收窄为积分，避免调用不存在的接口。
+  const supportsCheckin = !(PROFILE.capabilities && PROFILE.capabilities.checkin === false);
+  const supportsGrowth = !(PROFILE.capabilities && PROFILE.capabilities.growthDaily === false);
+  const defaultFields = [];
+  if (supportsCheckin) defaultFields.push('checkin.today');
+  if (supportsGrowth) defaultFields.push('activity.today');
+  if (!defaultFields.length) defaultFields.push('credits');
+  const wanted = Array.isArray(fields) && fields.length ? fields : defaultFields;
+  if (wanted.includes('checkin.today') && supportsCheckin) {
     const today = todayStr();
     let mark = null;
     try { mark = await CREDIT_USAGE_STORE.getDailyCheckin(target.uid, today); } catch (_) {}
@@ -7671,12 +7681,12 @@ async function automationAccountStatus(account, fields) {
     const hit = mark || cache[target.uid];
     result.checkin = { today: !!(hit && hit.date === today && hit.ok && (hit.verified === true || classifyCheckinResult({ httpOk: true, code: hit.code, message: hit.message }).ok)), verified: !!(hit && hit.date === today && hit.verified === true), source: mark ? 'sqlite' : 'cache' };
   }
-  if (wanted.includes('activity.today')) {
+  if (wanted.includes('activity.today') && supportsGrowth) {
     const token = wdCompatAuthToken(auth);
     if (!token) throw new Error('备份中无 accessToken');
     result.activity = Object.assign({ source: 'server' }, await fetchGrowthTodayActive(token, { apiHost: PROFILE.apiHost }));
   }
-  if (wanted.includes('activity.streak')) {
+  if (wanted.includes('activity.streak') && supportsGrowth) {
     const streak = await growthStreakCache.get(target.uid);
     result.activity.streak = { days: Number.isFinite(streak && streak.days) ? streak.days : null, status: streak && streak.status || 'unavailable' };
   }
@@ -22523,14 +22533,26 @@ function handleApi(req, res) {
   if (req.method === 'GET' && p === '/api/automations/capabilities') {
     // session.create 的说明与示例按当前产品能力动态生成：不支持工作区选择器的
     // 产品不能宣称支持 cwd/workspace，否则会把实际被 validateTask 拒绝的字段发出去。
-    const capabilities = AUTOMATION_CAPABILITIES.filter(item => item.available !== false).map((item) => {
-      if (item.id !== 'session.create') return item;
-      const descriptions = automationSessionCreateDescriptions(PROFILE.id);
-      return Object.assign({}, item, {
-        descriptionZh: descriptions.zh,
-        descriptionEn: descriptions.en,
-        example: automationSessionCreateExample(PROFILE.id),
-      });
+    // 国际版没有签到与成长服务，account.checkin 不能出现在能力列表里；
+    // account.status 的示例字段也要按能力收窄，不能引导模型生成注定被拒的任务。
+    const capabilities = AUTOMATION_CAPABILITIES.filter(item => item.available !== false && automationSupportsCapability(item.id, PROFILE.id)).map((item) => {
+      if (item.id === 'session.create') {
+        const descriptions = automationSessionCreateDescriptions(PROFILE.id);
+        return Object.assign({}, item, {
+          descriptionZh: descriptions.zh,
+          descriptionEn: descriptions.en,
+          example: automationSessionCreateExample(PROFILE.id),
+        });
+      }
+      if (item.id === 'account.status') {
+        const copy = automationAccountStatusCapability(PROFILE.id);
+        return Object.assign({}, item, {
+          descriptionZh: copy.descriptionZh,
+          descriptionEn: copy.descriptionEn,
+          example: copy.example,
+        });
+      }
+      return item;
     });
     return json(res, 200, { ok: true, schemaVersion: AUTOMATION_SCHEMA_VERSION, supportedSchemaVersions: [1, 2, 3], capabilities, protocolZh: automationCapabilityText('zh', PROFILE.id), protocolEn: automationCapabilityText('en', PROFILE.id) });
   }
@@ -22598,7 +22620,7 @@ function handleApi(req, res) {
   if (req.method === 'GET' && p === '/api/automations/agent-info') {
     try {
       const paths = ensureAgentBridge(DATA_DIR, { profileId: PROFILE.id });
-      const examples = AUTOMATION_AGENT_EXAMPLES.map((item) => ({
+      const examples = automationAgentExamples(PROFILE.id).map((item) => ({
         id: item.id,
         titleZh: item.titleZh,
         titleEn: item.titleEn,
@@ -24297,6 +24319,7 @@ function handleApi(req, res) {
       const uid = (body.uid || '').trim();
       if (!uid) return json(res, 400, { ok: false, error: '缺少 uid' });
       if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid)) return json(res, 400, { ok: false, error: 'uid 格式无效' });
+      if (PROFILE.capabilities.growthDaily !== true) return json(res, 400, { ok: false, error: '当前客户端不支持成长活跃查询' });
       if (credentialRejectionKnown(uid)) {
         return json(res, 401, { ok: false, expired: true, error: '登录身份过期' });
       }
