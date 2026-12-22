@@ -4013,7 +4013,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   // panes and toasts follow the same language without touching WorkBuddy's DOM.
   var WBS_LANGUAGE_KEY = 'workdaddy.ui.language';
   var WBS_ACCOUNT_MASK_KEY = 'workdaddy.account.mask.' + PROFILE_ID;
-  var WBS_INITIAL_AUTO_COPY_ALL_KEY = 'workdaddy.initial.autoCopyAllSessions.' + PROFILE_ID;
   var WBS_ACCOUNT_NOTE_HOVER_KEY = 'workdaddy.account.noteHover.' + PROFILE_ID;
   var WBS_GROWTH_PLAN_HOVER_KEY = 'workdaddy.account.growthPlanHover.' + PROFILE_ID;
   var WBS_CREDIT_DETAIL_HOVER_KEY = 'workdaddy.account.creditDetailHover.' + PROFILE_ID;
@@ -4160,8 +4159,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '无效的开关状态': 'Invalid switch state',
     '释放主题接管失败': 'Could not release theme control',
     '总大小': 'Total size',
-    '初始化设置': 'Initial setup',
-    '切换账号自动同步所有会话': 'Automatically sync all sessions when switching accounts',
     '同步定时任务': 'Sync scheduled tasks',
     '执行范围': 'Run scope',
     '定时任务执行范围': 'Scheduled task run scope',
@@ -4288,8 +4285,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已开启同步定时任务': 'Scheduled task sync enabled',
     '已关闭同步定时任务': 'Scheduled task sync disabled',
     '同步定时任务设置失败: ': 'Could not save scheduled task sync: ',
-    '开启后 切换账号时会自动同步当前账号的全部会话 包括之后新增的会话': 'When enabled, switching accounts automatically syncs all sessions for the current account, including new sessions added later.',
-    '选择切换账号时是否自动同步会话 此设置之后也可以在会话页面修改': 'Choose whether to sync sessions automatically when switching accounts. You can change this later on the Sessions page.',
     '共享会话池': 'Shared session pool',
     '所有账号共用同一套会话和工作区 切换账号时只转移归属 不复制文件': 'All accounts share one set of sessions and workspaces. Switching accounts transfers ownership without copying files.',
     '开启共享会话池': 'Enable shared session pool',
@@ -19777,273 +19772,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       };
     }
 
-    function initialAutoCopyAllSeen() {
-      try { return localStorage.getItem(WBS_INITIAL_AUTO_COPY_ALL_KEY) === '1'; } catch (_) { return false; }
-    }
-
-    function openInitialAutoCopyAllModal() {
-      if (!CAPS.sessions || !panel || initialAutoCopyAllSeen() || panel.querySelector('#wbs-initial-auto-copy-all-mask')) return;
-      var previousFocus = document.activeElement;
-      var mask = el('div', 'wbs-modal-mask wbs-modal-mask-panel');
-      mask.id = 'wbs-initial-auto-copy-all-mask';
-      mask.innerHTML = '<div class="wbs-modal wbs-initial-sync-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-initial-sync-title">' +
-        '<div class="wbs-modal-title" id="wbs-initial-sync-title">初始化设置</div>' +
-        '<div class="wbs-initial-sync-copy">选择切换账号时是否自动同步会话 此设置之后也可以在会话页面修改 </div>' +
-        '<label class="wbs-account-settings-toggle wbs-initial-sync-toggle"><span>切换账号自动同步所有会话</span><span class="wbs-switch"><input type="checkbox" data-initial-auto-copy-all checked><span class="wbs-switch-slider"></span></span></label>' +
-        '<div class="wbs-password-error wbs-initial-sync-error" role="alert"></div>' +
-        '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-initial-auto-copy-all-save>确定</button></div>' +
-        '</div>';
-      panel.appendChild(mask);
-      applyI18n(mask);
-      var save = mask.querySelector('[data-initial-auto-copy-all-save]');
-      var busy = false;
-      function close() {
-        if (busy) return;
-        mask.remove();
-        if (previousFocus && previousFocus.isConnected && typeof previousFocus.focus === 'function') previousFocus.focus();
-      }
-      function showError(message) {
-        var error = mask.querySelector('.wbs-initial-sync-error');
-        if (error) error.textContent = message || '保存失败 请重试';
-      }
-      function saveSetting() {
-        if (busy) return;
-        busy = true;
-        save.disabled = true;
-        save.textContent = wbsTranslateString('保存中', WBS_LANGUAGE);
-        var enabled = !!mask.querySelector('[data-initial-auto-copy-all]').checked;
-        api('/api/sessions/auto-copy-all', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ enabled: enabled }),
-        }).then(function (response) {
-          if (!response || response.autoCopyAll !== enabled) throw new Error('daemon 未确认设置');
-          try { localStorage.setItem(WBS_INITIAL_AUTO_COPY_ALL_KEY, '1'); } catch (_) {}
-          if (typeof sessionsState !== 'undefined' && sessionsState) sessionsState.autoCopyAll = enabled;
-          if (sessionsPane && sessionsPane.dataset.built) {
-            updateAutoCopyAllButton();
-            updateSessCount();
-          }
-          busy = false;
-          close();
-        }).catch(function (error) {
-          busy = false;
-          save.disabled = false;
-          save.textContent = wbsTranslateString('确定', WBS_LANGUAGE);
-          showError(error && error.message ? error.message : '保存失败 请重试');
-        });
-      }
-      mask.addEventListener('keydown', function (event) {
-        event.stopPropagation();
-        if (event.key !== 'Tab') return;
-        var focusable = Array.from(mask.querySelectorAll('button,input')).filter(function (node) { return !node.disabled && node.getClientRects().length; });
-        if (!focusable.length) return;
-        var first = focusable[0], last = focusable[focusable.length - 1];
-        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
-        if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
-      });
-      ['click', 'dblclick', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keyup', 'keypress', 'wheel', 'touchstart', 'touchmove'].forEach(function (type) {
-        mask.addEventListener(type, function (event) { event.stopPropagation(); });
-      });
-      save.addEventListener('click', saveSetting);
-      save.focus();
-    }
-
-    // 账号池互通：四个产品各自保存 accounts/<uid>.info，uid 是同一套官方标识。
-    // 这里只列出「其他产品已保存的账号」，导入是字节复制备份（不解析 token），
-    // 切换仍走原有的官方切换流程，登录态由各自产品刷新。
-    function openAccountBridgeModal() {
-      var existing = root.querySelector('#wbs-account-bridge-mask');
-      if (existing) { existing.remove(); return; }
-      var mask = el('div', 'wbs-modal-mask wbs-modal-mask-panel');
-      mask.id = 'wbs-account-bridge-mask';
-      mask.innerHTML = '<div class="wbs-modal wbs-account-bridge-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-account-bridge-title">' +
-        '<div class="wbs-modal-title" id="wbs-account-bridge-title">从其他产品导入账号</div>' +
-        '<div class="wbs-modal-body"><div class="wbs-pcard-sub">仅同区域账号互通 国内版之间或国际版之间可以互相导入</div>' +
-        '<div class="wbs-pcard-sub" data-bridge-status>正在读取</div>' +
-        '<div class="wbs-account-bridge-list"></div></div>' +
-        '<div class="wbs-modal-actions"><button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-all hidden>全部导入</button>' +
-        '<button class="wbs-modal-btn" type="button" data-bridge-close>关闭</button></div></div>';
-      panel.appendChild(mask);
-      var status = mask.querySelector('[data-bridge-status]');
-      var list = mask.querySelector('.wbs-account-bridge-list');
-      var allButton = mask.querySelector('[data-bridge-all]');
-      var closeButton = mask.querySelector('[data-bridge-close]');
-      var accounts = [];
-      var busy = false;
-      function close() { if (!busy) mask.remove(); }
-      closeButton.addEventListener('click', close);
-      mask.addEventListener('click', function (event) { if (event.target === mask) close(); });
-      applyI18n(mask);
-
-      function draw() {
-        var pending = accounts.filter(function (item) { return !item.local || item.refreshable; });
-        allButton.hidden = !pending.length;
-        allButton.disabled = busy;
-        allButton.textContent = busy ? '导入中' : '全部导入';
-        if (!accounts.length) {
-          status.textContent = '其他产品还没有保存过账号';
-          list.innerHTML = '';
-          applyI18n(mask);
-          return;
-        }
-        if (!pending.length) {
-          if (!status.dataset.summary) {
-            status.textContent = accounts.some(function (item) { return item.needLogin || (item.localExpired && !item.refreshable); })
-              ? '需重新登录的账号请在这里登录一次'
-              : '账号都已导入';
-          }
-        } else if (!busy && !status.dataset.summary) {
-          status.textContent = '共 ' + pending.length + ' 个可导入';
-        }
-        list.innerHTML = accounts.map(function (item) {
-          var tag = '';
-          var action = '';
-          if (item.local && item.localExpired) {
-            if (item.refreshable) {
-              tag = '<span class="wbs-account-bridge-tag is-warn">本产品已过期</span>';
-              action = '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-uid="' + escAttr(item.uid) + '" data-bridge-source="' + escAttr(item.sourceProfile) + '" data-bridge-sync="1">同步登录</button>';
-            } else {
-              tag = '<span class="wbs-account-bridge-tag is-warn">需重新登录</span>';
-            }
-          } else if (item.local) {
-            tag = '<span class="wbs-account-bridge-tag">已导入</span>';
-          } else {
-            action = '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-bridge-uid="' + escAttr(item.uid) + '" data-bridge-source="' + escAttr(item.sourceProfile) + '">导入</button>';
-          }
-          if (item.needLogin) {
-            tag = '<span class="wbs-account-bridge-tag is-warn">需重新登录</span>';
-            action = '';
-          }
-          if (item.bridgeError) {
-            tag = '<span class="wbs-account-bridge-tag is-error" title="' + escAttr(item.bridgeError) + '">导入失败</span>';
-            action = '';
-          }
-          return '<div class="wbs-account-bridge-row">' +
-            '<div class="wbs-account-bridge-copy"><strong>' + esc(resolveAccountLabel(item, item.nickname || '未命名账号')) + '</strong>' +
-            '<span class="wbs-account-bridge-meta"><span>' + esc(item.sourceName || item.sourceProfile) + '</span>' +
-            '<span>尾号 ' + esc(item.uinTail && !accountMaskOn() ? item.uinTail : '****') + '</span>' + (item.expired ? '<span>登录已过期</span>' : '') + '</span></div>' +
-            '<div class="wbs-account-bridge-side">' + tag + action + '</div>' +
-            '</div>';
-        }).join('');
-        applyI18n(mask);
-        Array.prototype.forEach.call(list.querySelectorAll('[data-bridge-uid]'), function (button) {
-          button.addEventListener('click', function () {
-            if (busy) return;
-            var uid = button.getAttribute('data-bridge-uid');
-            var sourceProfile = button.getAttribute('data-bridge-source');
-            var syncing = button.getAttribute('data-bridge-sync') === '1';
-            button.disabled = true;
-            button.textContent = syncing ? '同步中' : '导入中';
-            applyI18n(button);
-            api('/api/accounts/bridge/import', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ uid: uid, sourceProfile: sourceProfile }),
-            }).then(function (result) {
-              if (!result || !result.ok) throw new Error((result && result.error) || '导入失败');
-              var item = accounts.filter(function (account) { return account.uid === uid; })[0];
-              if (item) {
-                item.local = !!result.imported || !!result.alreadyPresent;
-                if (result.imported) {
-                  item.localExpired = false;
-                  item.refreshable = false;
-                }
-                item.needLogin = !!result.imported && !result.separated;
-              }
-              if (!result.imported) {
-                toast('账号已导入', false, root);
-                return;
-              }
-              var synced = !!result.updated;
-              if (result.separated) {
-                toast(synced ? '账号登录已同步 凭据已续期' : '账号已导入 凭据已续期', false, root);
-              } else {
-                toast(synced ? '账号登录已同步 凭据续期失败 请重新登录' : '账号已导入 凭据续期失败 请重新登录', true, root);
-              }
-              if (typeof refresh === 'function') refresh();
-            }, function (error) {
-              button.disabled = false;
-              button.textContent = syncing ? '同步登录' : '导入';
-              applyI18n(button);
-              toast((error && error.message) || '导入失败', true, root);
-            }).then(function () { if (!busy) draw(); });
-          });
-        });
-      }
-
-      function load() {
-        return api('/api/accounts/bridge').then(function (result) {
-          if (!result || !result.ok) { status.textContent = (result && result.error) || '读取失败'; return; }
-          accounts = result.accounts || [];
-          draw();
-        }, function () { status.textContent = '读取失败 请稍后重试'; });
-      }
-
-      allButton.addEventListener('click', function () {
-        if (busy) return;
-        var pending = accounts.filter(function (item) { return !item.local || item.refreshable; });
-        if (!pending.length) return;
-        busy = true;
-        status.dataset.summary = '1';
-        status.textContent = '正在导入 ' + pending.length + ' 个账号';
-        allButton.disabled = true;
-        closeButton.disabled = true;
-        draw();
-        api('/api/accounts/bridge/import-all', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}',
-        }).then(function (result) {
-          if (!result || !result.ok) throw new Error((result && result.error) || '导入失败');
-          var byUid = {};
-          var synced = 0;
-          (result.results || []).forEach(function (row) {
-            byUid[row.uid] = row;
-            if (row.imported && row.updated) synced += 1;
-          });
-          accounts.forEach(function (item) {
-            var row = byUid[item.uid];
-            if (!row) return;
-            if (row.error) { item.bridgeError = row.error; return; }
-            if (row.imported) {
-              item.local = true;
-              item.localExpired = false;
-              item.refreshable = false;
-              item.needLogin = !row.separated;
-            }
-          });
-          var importedNew = Math.max(0, (Number(result.imported) || 0) - synced);
-          var parts = [];
-          if (importedNew) parts.push('已导入 ' + importedNew + ' 个');
-          if (synced) parts.push('已同步登录 ' + synced + ' 个');
-          if (result.needLogin) parts.push('待重新登录 ' + result.needLogin + ' 个');
-          if (result.failed) parts.push('失败 ' + result.failed + ' 个');
-          status.innerHTML = parts.length
-            ? parts.map(function (part) { return '<span>' + esc(part) + '</span>'; }).join('')
-            : '没有可导入的账号';
-          applyI18n(status);
-          if (result.failed) {
-            toast('部分账号导入失败', true, root);
-          } else if (result.needLogin) {
-            toast(synced ? '账号登录已同步 部分需重新登录' : '账号已导入 部分需重新登录', true, root);
-          } else {
-            toast(synced ? '账号登录已同步 凭据已续期' : '账号已导入 凭据已续期', false, root);
-          }
-          if (typeof refresh === 'function') refresh();
-        }, function (error) {
-          status.textContent = (error && error.message) || '导入失败';
-          toast((error && error.message) || '导入失败', true, root);
-        }).then(function () {
-          busy = false;
-          closeButton.disabled = false;
-          allButton.disabled = false;
-          draw();
-        });
-      });
-
-      load();
-    }
     function openAccountOrderModal() {      var existing = root.querySelector('#wbs-account-order-mask');
       if (existing) return;
       var previousFocus = document.activeElement;
@@ -35072,7 +34800,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         checkForUpdate(false); // 面板打开时检查；启动时另有强制检查，60 秒内不重复请求
         try { acCheckPromptOnOpen(); } catch (e) {} // 每次打开面板：指令块丢失则请求 daemon 补写（无 toast）
         try { syncSessionModule(); } catch (e) {} // 每次打开面板刷新会话模块（开关+快捷短语，含外部修改）
-        if (newlyOpened && CAPS.sessions) setBuildTimeout(function () { if (state.open) openInitialAutoCopyAllModal(); }, 0);
       } else {
         if (typeof hideCreditTooltip === 'function') hideCreditTooltip();
         if (typeof closeDailyProgressPopover === 'function') closeDailyProgressPopover();
@@ -44344,7 +44071,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ':is(.wbs-account-order-modal,.wbs-persona-notice) .wbs-modal-btn:not(.wbs-modal-ok){color:var(--wb-color-text-secondary,#666)}:is(.wbs-account-order-modal,.wbs-persona-notice) .wbs-modal-btn:not(.wbs-modal-ok):hover{color:var(--wb-color-text-primary,#1f1f1f)}',
     '@media(max-width:420px){.wbs-account-order-modal{width:100%;max-width:calc(100% - 20px)}.wbs-account-order-modes{grid-template-columns:1fr}}',
     'html[data-wbs-theme-id="nebula"] .wbs-account-note-footer .primary{background:rgba(255,255,255,.9) !important;border-color:rgba(255,255,255,.9) !important;color:#11121a !important}.wbs-account-note-footer .primary:focus-visible{outline-color:var(--wb-color-text-primary,#1f1f1f)}html[data-wbs-theme-id="nebula"] .wbs-account-note-footer .primary:disabled{background:rgba(255,255,255,.78) !important;border-color:rgba(255,255,255,.78) !important;color:#34343c !important;opacity:1 !important}',
-    '.wbs-initial-sync-modal{box-sizing:border-box;width:380px;max-width:calc(100% - 28px)}.wbs-initial-sync-copy{margin:-2px 0 12px;color:var(--wb-color-text-secondary,#666);font-size:11px;line-height:1.6;overflow-wrap:anywhere}.wbs-initial-sync-toggle{margin:0 0 10px}.wbs-initial-sync-error{min-height:17px;margin:0 0 2px}.wbs-initial-sync-modal .wbs-modal-actions{justify-content:flex-end}.wbs-initial-sync-modal .wbs-modal-ok{min-width:66px}',
     '.wbs-credit-summary-popover{position:fixed;z-index:2147483647;box-sizing:border-box;width:300px;max-width:calc(100vw - 16px);padding:12px;background:var(--wb-bg-popover,var(--wb-bg-primary));color:var(--wb-color-text-primary);border:1px solid var(--wb-border-default);border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.18);font:12px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--wb-scrollbar-thumb,var(--vscode-scrollbarSlider-background,rgba(128,128,128,.45))) transparent;pointer-events:auto}',
     '.wbs-credit-summary-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}.wbs-credit-summary-head strong{font-size:12px}',
     '.wbs-credit-summary-chart{max-height:230px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--wb-scrollbar-thumb,var(--vscode-scrollbarSlider-background,rgba(128,128,128,.45))) transparent}.wbs-credit-summary-row{display:grid;grid-template-columns:46px 14px 56px minmax(30px,1fr);align-items:center;gap:6px;min-height:28px}.wbs-credit-summary-row+.wbs-credit-summary-row{border-top:1px solid var(--wb-border-subtle);padding-top:5px;margin-top:2px}.wbs-credit-summary-row>span{font-size:11px;color:var(--wb-color-text-secondary)}.wbs-credit-summary-icon{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;color:var(--wb-color-text-secondary)}.wbs-credit-summary-icon svg{display:block;width:14px;height:14px}.wbs-credit-summary-row>b{text-align:left;font-size:11px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}.wbs-credit-summary-track{display:flex;align-items:stretch;gap:2px;height:8px;border-radius:4px;background:var(--wb-bg-tertiary);overflow:visible}.wbs-credit-summary-track .wbs-credit-segment{height:8px;min-width:3px}.wbs-credit-summary-track i{display:block;height:100%;border-radius:4px;}',
