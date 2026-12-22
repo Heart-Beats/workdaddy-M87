@@ -24,7 +24,7 @@
 | **会话指标与 daddy 小窗** | 展示本轮 Token、积分、速度与耗时，展开可看会话汇总与模型明细；液面计展示上下文占用，并支持滑条调节与模型选择 |
 | **模型管理** | 支持手动导入模型配置、从 CC Switch 读取导入与批量管理，导入模型可在模型选择处使用 |
 | **睡眠与存储** | 支持允许睡眠、持续禁止睡眠、会话结束后自动睡眠；存储占用统计临时文件、日志、备份与客户端数据，清理前先预览确认 |
-| **自动更新** | GitHub 与 Gitee 双源检查更新，安装包校验 SHA-256，启动时自动检查，也可在关于页手动检查 |
+| **自动更新** | GitHub 与 Gitee 双源检查更新，按发布清单选择对应产品的安装包并校验 SHA-256；任意版本号递增（含补丁号）都会触发更新，启动时自动检查，也可在关于页手动检查 |
 
 ## 下载与安装
 
@@ -33,11 +33,15 @@
 
 | 平台 | 安装包 |
 | --- | --- |
-| Windows 10/11 | Setup 安装版与 Portable 便携版，4 个产品主包加旧名和品牌别名，共 16 个文件 |
+| Windows 10/11 | Setup 安装版与 Portable 便携版，4 个产品，共 8 个文件 |
 | macOS 11+ | dmg，4 个产品，共 4 个文件 |
 | Linux amd64 / arm64 | deb，仅 GitHub 发布，4 个产品共 8 个文件 |
 
-Windows 主包名为 `workdaddy-*`、`workdaddyai-*`、`codedaddycn-*`、`codedaddy-*`，同时提供旧名别名 `WorkDaddy-AI-*`、`CodeDaddy-CN-*` 和 WorkBuddy Code 品牌别名 `WorkDaddy-Code-CN-*`、`WorkDaddy-Code-*`。别名与对应主包字节级一致，按需下载任一份即可。三平台共 28 个安装包与 `SHA256SUMS.txt`，Release 共 29 个资产。
+三平台安装包统一按「产品 + 区域后缀」命名：国内版加 `-CN`，国际版加 `-AI`。Windows 为 `WorkDaddy-CN-*`、`WorkDaddy-AI-*`、`CodeDaddy-CN-*`、`CodeDaddy-AI-*`（每个产品一份 Setup 与一份 Portable），Linux 为 `WorkDaddy-CN_*`、`WorkDaddy-AI_*`、`CodeDaddy-CN_*`、`CodeDaddy-AI_*` 的 `.deb`，macOS 为 `workdaddy-cn-*`、`workdaddy-ai-*`、`codedaddy-cn-*`、`codedaddy-ai-*` 的 `.dmg`；每个产品只有一套文件名，不发布别名副本。三平台共 20 个安装包，加上 `SHA256SUMS.txt` 与 `update-manifest.json`，Release 共 22 个资产。
+
+每个 Release 附带固定文件名 `update-manifest.json`，按产品、平台与打包方式列出对应的资产名、体积与 SHA-256。客户端更新时优先按清单取包，不再依赖写死的资产名正则：以后产品改名或调整资产命名规则，只需发布端更新清单，支持清单的客户端照常自动更新。历史 Release 没有清单、清单损坏或版本不一致时，回退到产品前缀白名单（大小写不敏感，兼容现行命名与历史命名）；Gitee 镜像的清单按实际镜像文件重新生成。
+
+客户端内部按产品前缀白名单（大小写不敏感）同时识别现行命名与历史命名；安装包沿用原产品身份（Windows 同一 AppId 与安装目录、Linux deb 声明 `Conflicts/Replaces/Provides` 旧包名、macOS 覆盖 `/Applications` 下同名应用），直接下载对应产品的包安装即可覆盖旧版并保留数据。`WorkDaddy AI` 与 `CodeDaddy CN` 的资产名未变，旧版客户端可继续自动更新；5.2.0.16 之前的老客户端只认旧名，遇到 `WorkDaddy-CN-*` 或 `CodeDaddy-AI-*` 时应用内检测更新会提示没有适用安装包，从发布页手动下载对应产品的包安装即可完成覆盖升级。
 
 下载后可先校验 `SHA256SUMS.txt`。**Windows 与 macOS 安装包未签名**，首次运行可能被 SmartScreen 或系统拦截，确认文件来自发布页并核对摘要后继续即可。macOS 若提示应用已损坏，可执行 `xattr -dr com.apple.quarantine /Applications/WorkDaddy.app`。
 

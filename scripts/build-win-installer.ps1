@@ -30,14 +30,12 @@ if ($LASTEXITCODE -ne 0) { throw 'Failed to read BUILD_PRODUCTS from profiles.js
 $buildProducts = ConvertFrom-Json ($buildProductJson -join "`n")
 $buildProduct = $buildProducts.PSObject.Properties[$Profile].Value
 if (-not $buildProduct) { throw "Unknown build profile: $Profile" }
-# 发布别名（旧名 + 新品牌）统一从 check-build-matrix.js 的 ASSET_ALIASES 读取：
-# 同一个 packageName 可以对应多个别名，安装器不再自己维护第二份映射。
-$aliasMapPath = (Join-Path $scriptsRoot 'check-build-matrix.js').Replace('\', '/')
-$aliasMapJson = & $nodeCommand.Source -e "process.stdout.write(JSON.stringify(require('$aliasMapPath').ASSET_ALIASES))"
-if ($LASTEXITCODE -ne 0) { throw 'Failed to read ASSET_ALIASES from check-build-matrix.js.' }
-$aliasMap = ConvertFrom-Json ($aliasMapJson -join "`n")
 $productName = $buildProduct.productName
 $packageName = $buildProduct.packageName
+# 发布资产文件名用统一后缀的产品名（WorkDaddy-CN / WorkDaddy-AI / CodeDaddy-CN /
+# CodeDaddy-AI）：与 packageName 同源，只是大写展示；包内身份与图标文件名继续用 packageName。
+$assetPrefix = $buildProduct.assetPrefix
+if (-not $assetPrefix) { throw 'BUILD_PRODUCTS is missing assetPrefix.' }
 $startDescription = ('立即打开 ' + $productName)
 $appGuid = if ($Profile -eq 'codebuddy-cn') {
   '{{563ABF72-E1F4-4C60-8C6A-B485CC4C5561}'
@@ -123,6 +121,7 @@ try {
     "/DProfileId=$Profile",
     "/DProductName=$productName",
     "/DPackageName=$packageName",
+    "/DAssetPrefix=$assetPrefix",
     "/DStartDescription=$startDescription",
     "/DAppGuid=$appGuid",
     "/DStageRoot=$stageRoot",
@@ -133,33 +132,19 @@ try {
   )
   & $IsccPath @args
   if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
-  $setup = Join-Path $OutputDirectory ("$packageName-Setup-$version.exe")
+  $setup = Join-Path $OutputDirectory ("$assetPrefix-Setup-$version.exe")
   if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -le 0) {
     throw "Setup artifact is missing or empty: $setup"
   }
   Write-Host "Created $setup"
   # Setup.exe 只安装 scripts/ 与原生启动器；便携标记和启动/停止脚本留在 ZIP 中。
-  $portable = Join-Path $OutputDirectory ("$packageName-Portable-$version.zip")
+  # 便携包与安装包共用同一资产前缀，不生成小写包名或别名副本。
+  $portable = Join-Path $OutputDirectory ("$assetPrefix-Portable-$version.zip")
   Move-Item -LiteralPath $zipPath -Destination $portable -Force
   if (-not (Test-Path -LiteralPath $portable -PathType Leaf) -or (Get-Item -LiteralPath $portable).Length -le 0) {
     throw "Portable artifact is missing or empty: $portable"
   }
   Write-Host "Created $portable"
-  # 5.2.0.7 起主资产名改为小写包名；旧客户端只认带连字符的旧名。
-  # CodeBuddy CN / CodeBuddy 更名 WorkBuddy Code CN / WorkBuddy Code 后，
-  # 发布页还需提供对应的新品牌别名。所有别名都是主包的字节级副本，
-  # 由 ASSET_ALIASES 按 packageName 逐个生成，不在此处写死清单。
-  $aliases = @()
-  $aliasEntry = $aliasMap.PSObject.Properties[$packageName]
-  if ($aliasEntry) { $aliases = @($aliasEntry.Value | ForEach-Object { [string]$_ }) }
-  foreach ($alias in $aliases) {
-    if (-not $alias) { continue }
-    $aliasSetup = Join-Path $OutputDirectory ("$alias-Setup-$version.exe")
-    $aliasPortable = Join-Path $OutputDirectory ("$alias-Portable-$version.zip")
-    Copy-Item -LiteralPath $setup -Destination $aliasSetup -Force
-    Copy-Item -LiteralPath $portable -Destination $aliasPortable -Force
-    Write-Host "Created alias $aliasSetup / $aliasPortable"
-  }
 } finally {
   if (Test-Path -LiteralPath $stageRoot) {
     Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue

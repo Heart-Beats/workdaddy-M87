@@ -10,16 +10,16 @@
 // 源上只有代码没有发行版时接口返回 404，daemon 会静默冷却该源，用户在国内
 // 永远拿不到更新提示。
 //
-// CI 不再同步 Gitee：GitHub 托管 runner 跨境直传实测只有约 50KB/s，876MB
+// CI 不再同步 Gitee：GitHub 托管 runner 跨境直传实测只有约 50KB/s，604MB
 // 资产要一个多小时并会撞上作业超时。版本在 GitHub 发布完成后，由本地脚本
 // `node scripts/gitee-publish-local.js --version <版本>` 调用本文件上传。
 //
 // 配额事实（Gitee 社区版，2026-12 官方帮助中心）：
 //   - 单附件上限 100MB
 //   - 单仓库附件总量 1GB，发行版附件计入这部分
-//   - 一个版本的三平台 29 个资产合计约 1.16GB，全量镜像必然超限
-// 因此默认镜像 Windows 16 个加 macOS 4 个 dmg 再加 SHA256SUMS.txt（约 876MB），
-// Linux 的 8 个 deb 只在 GitHub 发布；并默认只保留最新一个发行版，
+//   - 一个版本的三平台 21 个资产合计约 0.89GB，余量太小，不适合全量镜像
+// 因此默认镜像 Windows 8 个加 macOS 4 个 dmg 再加 SHA256SUMS.txt（约 604MB），
+// Linux 的 8 个 deb 默认只在 GitHub 发布；并默认只保留最新一个发行版，
 // 旧版本整条删除，配额与下载入口都不留垃圾。
 //
 // 用法（本地发布请用 scripts/gitee-publish-local.js，它会准备资产与令牌）：
@@ -36,12 +36,14 @@ const https = require('node:https');
 const tls = require('node:tls');
 const crypto = require('node:crypto');
 
+const { MANIFEST_ASSET } = require('./update-manifest.js');
+
 const DEFAULT_API = 'https://gitee.com/api/v5';
 const DEFAULT_REPO = 'M87monster/workdaddy-M87';
-// Windows 16 个加 macOS 4 个 dmg 合计约 876MB，落在 1GB 配额内；
-// 再叠加 Linux 的 8 个 deb 就是 1.16GB，必然超限，所以默认不含 Linux。
+// Windows 8 个加 macOS 4 个 dmg 合计约 604MB，落在 900MB 默认预算与 1GB 配额内；
+// 再叠加 Linux 的 8 个 deb 约 0.89GB，余量太小，所以默认不含 Linux。
 const DEFAULT_PLATFORMS = 'windows,macos';
-// Gitee 社区版单仓库附件总量 1GB；默认预算 900MB，留出余量给说明文件与统计误差。
+// Gitee 社区版单仓库附件总量 1GB；留出 100MB 余量给说明文件与统计误差。
 const DEFAULT_MAX_BYTES = 900 * 1024 * 1024;
 const HARD_ATTACH_LIMIT_BYTES = 1024 * 1024 * 1024;
 const SINGLE_ASSET_LIMIT_BYTES = 100 * 1024 * 1024;
@@ -55,7 +57,7 @@ const UPLOAD_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 3;
 const PAGE_SIZE = 100;
 const CHECKSUM_ASSET = 'SHA256SUMS.txt';
-const MIRROR_NOTICE = 'Gitee 镜像提供 Windows 与 macOS 安装包以及 SHA256SUMS.txt。Linux 安装包请在 GitHub Releases 下载。';
+const MIRROR_NOTICE = 'Gitee 镜像提供 Windows 与 macOS 安装包、SHA256SUMS.txt 与 update-manifest.json。Linux 安装包请在 GitHub Releases 下载。';
 
 const SUPPORTED_PLATFORMS = ['windows', 'linux', 'macos'];
 
@@ -79,7 +81,7 @@ function assetMatchers(version) {
 // 也不能在清理旧版本时被删掉。
 function isManagedAssetName(name, version) {
   if (!name) return false;
-  if (name === CHECKSUM_ASSET) return true;
+  if (name === CHECKSUM_ASSET || name === MANIFEST_ASSET) return true;
   if (!version) return false;
   const matchers = assetMatchers(version);
   return SUPPORTED_PLATFORMS.some((platform) => matchers[platform].test(name));
@@ -166,7 +168,7 @@ function selectAssets(dirEntries, options) {
   for (const entry of dirEntries) {
     const name = typeof entry === 'string' ? entry : entry.name;
     if (!name) continue;
-    if (name === CHECKSUM_ASSET) {
+    if (name === CHECKSUM_ASSET || name === MANIFEST_ASSET) {
       uploads.push(name);
       continue;
     }
@@ -650,7 +652,7 @@ async function runSync(options) {
   const skipped = [];
   for (const file of files) {
     const remote = remoteByName.get(file.name);
-    // 同名附件默认跳过，保证重复跑不会白传 876MB。但两种情况必须删了重传：
+    // 同名附件默认跳过，保证重复跑不会白传 604MB。但两种情况必须删了重传：
     // 显式 --replace-existing（force_release 重建），或者 Gitee 报的体积与本地
     // 不一致——那说明站点上留着旧包和旧 SHA256SUMS，下载后校验必然对不上。
     const remoteSize = remote && Number.isFinite(Number(remote.size)) ? Number(remote.size) : 0;
@@ -888,6 +890,7 @@ module.exports = {
   HARD_ATTACH_LIMIT_BYTES,
   SINGLE_ASSET_LIMIT_BYTES,
   CHECKSUM_ASSET,
+  MANIFEST_ASSET,
   MIRROR_NOTICE,
   assetMatchers,
   isManagedAssetName,

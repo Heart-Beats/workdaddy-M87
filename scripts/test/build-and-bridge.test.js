@@ -33,14 +33,16 @@ test('构建清单覆盖 daemon 加载的全部运行时模块', () => {
 });
 
 test('包名映射只有一个来源', () => {
-  assert.equal(profiles.packageNameFor('workbuddy-cn'), 'workdaddy');
-  assert.equal(profiles.packageNameFor('workbuddy-ai'), 'workdaddyai');
-  assert.equal(profiles.packageNameFor('codebuddy-cn'), 'codedaddycn');
-  assert.equal(profiles.packageNameFor('codebuddy-intl'), 'codedaddy');
+  // 统一后缀：国内版 -CN，国际版 -AI。
+  assert.equal(profiles.packageNameFor('workbuddy-cn'), 'workdaddy-cn');
+  assert.equal(profiles.packageNameFor('workbuddy-ai'), 'workdaddy-ai');
+  assert.equal(profiles.packageNameFor('codebuddy-cn'), 'codedaddy-cn');
+  assert.equal(profiles.packageNameFor('codebuddy-intl'), 'codedaddy-ai');
   assert.equal(profiles.packageNameFor('unknown-profile'), '', '未知 profile 返回空串，由调用方决定拒绝');
-  // update-service 不能再维护一份自己的映射表。
-  assert.match(updateServiceSource, /const \{ PACKAGE_NAMES, packageNameFor \} = require\('\.\/profiles\.js'\);/);
-  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'workdaddy'/, '更新服务不得复制包名表');
+  // update-service 不能再维护一份自己的映射表：包名与发布资产前缀都从 profiles.js 取。
+  assert.match(updateServiceSource, /const \{ PACKAGE_NAMES, packageNameFor, assetPrefixFor \} = require\('\.\/profiles\.js'\);/);
+  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'workdaddy-cn'/, '更新服务不得复制包名表');
+  assert.doesNotMatch(updateServiceSource, /'workbuddy-cn': 'WorkDaddy-CN'/, '更新服务不得复制发布资产前缀表');
   // daemon 的三处下载/回退前缀必须统一取 packageNameFor。
   assert.doesNotMatch(daemonSource, /PROFILE\.id === 'workbuddy-ai' \? 'workdaddyai' : 'workdaddy'/, '禁止恢复不完整的包名回退');
   const prefixes = daemonSource.match(/const updatePrefix = \(packageNameFor\(PROFILE\.id\)\) \+ '-';/g) || [];

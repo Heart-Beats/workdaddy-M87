@@ -31,10 +31,10 @@ test('官方更名只改宿主显示名，产品包名与安装目录保持不�
   assert.equal(PROFILES['codebuddy-cn'].appName, 'CodeDaddy CN');
   assert.equal(PROFILES['codebuddy-intl'].appName, 'CodeDaddy');
   assert.deepEqual(PACKAGE_NAMES, {
-    'workbuddy-cn': 'workdaddy',
-    'workbuddy-ai': 'workdaddyai',
-    'codebuddy-cn': 'codedaddycn',
-    'codebuddy-intl': 'codedaddy',
+    'workbuddy-cn': 'workdaddy-cn',
+    'workbuddy-ai': 'workdaddy-ai',
+    'codebuddy-cn': 'codedaddy-cn',
+    'codebuddy-intl': 'codedaddy-ai',
   });
   assert.deepEqual(PROFILES['codebuddy-cn'].binaryNames, ['CodeBuddy CN.exe', 'CodeBuddy.exe']);
   assert.deepEqual(PROFILES['codebuddy-intl'].binaryNames, ['CodeBuddy.exe']);

@@ -127,6 +127,86 @@ test('删除是唯一的同步语义：面板删除按当前连接裁范围，�
   assert.ok(restore, '恢复接口必须按 lineage 解除同步排除');
 });
 
+// 面板删除直接改 SQLite / 会话文件，宿主自己的列表不会感知：删除成功后必须立刻
+// 刷新宿主列表（WorkBuddy 走官方 collection 刷新，CodeDaddy 重载 IDE workbench），
+// 否则删掉的会话会一直留在宿主侧边栏里，直到重开客户端或缓存过期。
+function deleteEndpointSandbox(overrides = {}) {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8').replace(/\r\n/g, '\n');
+  const start = source.indexOf("if (req.method === 'POST' && p === '/api/sessions/delete') {");
+  const end = source.indexOf('\n  }\n  // 清理空壳会话：POST /api/sessions/cleanup-empty', start);
+  assert.ok(start > 0 && end > start, '删除接口处理器必须可定位');
+  const block = source.slice(start, end + 4);
+  const calls = { refreshed: [], reloaded: [], deleted: [] };
+  const responses = [];
+  const sandbox = {
+    DATA_DIR: path.join(os.tmpdir(), 'workdaddy-delete-endpoint'),
+    calls,
+    responses,
+    crypto: require('node:crypto'),
+    isValidSessionId: (id) => /^[A-Za-z0-9_-]{1,128}$/.test(String(id || '')),
+    normalizeSessionIdBatch: (ids) => (Array.isArray(ids) ? ids.map(String) : []),
+    json: (res, code, obj) => { responses.push({ code, obj }); },
+    log: () => {},
+    assertAccountSwitchIdle: async () => () => {},
+    assertSessionAccountIdentity: () => {},
+    resolveDeleteScope: async () => ({
+      rows: [{ id: 'sess-a', user_id: 'uid-a' }, { id: 'sess-b', user_id: 'uid-b' }],
+      kept: [{ id: 'sess-k', user_id: 'uid-k', lineageId: 'lin-k' }],
+      accounts: [{ uid: 'uid-a', nickname: 'A' }, { uid: 'uid-b', nickname: 'B' }],
+      bytes: 1024,
+    }),
+    sessionDataPreflight: async () => ({ ok: true }),
+    deleteSessionCopiesTransactional: async (rows) => {
+      calls.deleted.push(rows.map((row) => row.id));
+      return { deleted: rows.length, filesRemoved: 3, rulesRemoved: 1 };
+    },
+    removeAutoCopySessionMember: () => {},
+    SESSION_SEARCH: { initialize: async () => {} },
+    currentAccount: () => ({ uid: 'uid-a' }),
+    refreshWorkBuddySessionList: async (uid, reason) => { calls.refreshed.push({ uid, reason }); return true; },
+    reloadIdeWorkbenchWindows: (reason) => { calls.reloaded.push(reason); return true; },
+  };
+  Object.assign(sandbox, overrides);
+  vm.createContext(sandbox);
+  vm.runInContext('this.handleDelete = function (req, res, p, readBody) {' + block + '\n};', sandbox);
+  return sandbox;
+}
+
+function runDelete(sandbox, body) {
+  const res = {};
+  return sandbox.handleDelete({ method: 'POST' }, res, '/api/sessions/delete', async () => body)
+    .then(() => sandbox.responses[sandbox.responses.length - 1]);
+}
+
+test('面板删除成功后立即刷新宿主列表，预览与刷新失败不改变删除结果', async () => {
+  const sandbox = deleteEndpointSandbox();
+  const preview = await runDelete(sandbox, { ids: ['sess-a'], scope: 'connected', preview: true });
+  assert.equal(preview.code, 200);
+  assert.ok(preview.obj.previewToken);
+  assert.equal(sandbox.calls.deleted.length, 0);
+  assert.equal(sandbox.calls.refreshed.length, 0, '预览不能刷新宿主列表');
+  assert.equal(sandbox.calls.reloaded.length, 0, '预览不能重载 IDE 窗口');
+
+  const done = await runDelete(sandbox, { ids: ['sess-a'], scope: 'connected', previewToken: preview.obj.previewToken });
+  assert.equal(done.code, 200);
+  assert.equal(done.obj.ok, true);
+  assert.equal(done.obj.deleted, 2);
+  assert.equal(done.obj.cascaded, 1);
+  assert.equal(done.obj.keptDisconnected, 1);
+  assert.deepEqual(sandbox.calls.refreshed, [{ uid: 'uid-a', reason: 'sessions-delete' }], 'WorkBuddy 删除后必须立即刷新官方列表');
+  assert.deepEqual(sandbox.calls.reloaded, ['sessions-delete'], 'CodeDaddy 删除后必须刷新 IDE 窗口');
+
+  // 刷新失败不能把已经成功的删除变成失败：宿主列表下次刷新会自洽。
+  const failing = deleteEndpointSandbox({
+    refreshWorkBuddySessionList: async () => { throw new Error('CDP 未连接'); },
+    reloadIdeWorkbenchWindows: () => { throw new Error('无已连接窗口'); },
+  });
+  const failingPreview = await runDelete(failing, { ids: ['sess-a'], scope: 'connected', preview: true });
+  const failedRefresh = await runDelete(failing, { ids: ['sess-a'], scope: 'connected', previewToken: failingPreview.obj.previewToken });
+  assert.equal(failedRefresh.code, 200, '刷新失败不能影响删除结果');
+  assert.equal(failedRefresh.obj.deleted, 2);
+});
+
 // 把 /api/sessions/purge-deleted 的处理器原样放进沙箱，配合真实 lib 的 lineage
 // 展开与删除登记，验证账号校验、跨账号级联与 allAccounts 显式放行。
 function purgeSandbox(dataDir, overrides = {}) {

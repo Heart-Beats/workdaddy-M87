@@ -141,7 +141,7 @@ NODE
 "$BUILD_NODE" -e "require(process.argv[1]); require('node:sqlite')" "$COMMON_SCRIPTS/node_modules/ws"
 
 build_package() {
-  local profile="$1" package_name="$2" install_root="$3" display_name="$4" output_name="$5"
+  local profile="$1" package_name="$2" install_root="$3" display_name="$4" output_name="$5" replaces_packages="${6:-}"
   if [ -n "${WORKDADDY_BUILD_PROFILE:-}" ] && [ "$WORKDADDY_BUILD_PROFILE" != "$profile" ]; then return; fi
   local stage="$TEMP/stage-$profile"
   local scripts="$stage$install_root/scripts"
@@ -191,6 +191,21 @@ exit 0
 POSTRM
   chmod 755 "$stage/DEBIAN/postrm"
 
+  # 包名统一为「产品 + 区域后缀」后，原先不带后缀的 Debian 包名（workdaddy / codedaddy）
+  # 变成 workdaddy-cn / codedaddy-ai；声明 Conflicts/Replaces/Provides 让 dpkg -i 新包时
+  # 自动卸掉旧包并接管同名文件，用户下载新包直接覆盖旧包即可完成升级。
+  local control_extra=""
+  if [ -n "$replaces_packages" ]; then
+    local old_list=""
+    for old_name in $replaces_packages; do
+      old_list="${old_list:+$old_list, }$old_name"
+    done
+    control_extra="Conflicts: $old_list
+Replaces: $old_list
+Provides: $old_list
+"
+  fi
+
   cat > "$stage/DEBIAN/control" <<EOF
 Package: $package_name
 Version: $VERSION
@@ -199,7 +214,7 @@ Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: WorkDaddy Maintainers <M87shaonv@users.noreply.github.com>
 Depends: libc6 (>= 2.28), libstdc++6, bash, curl, ca-certificates, procps, util-linux, xdg-utils, zenity
-Description: $display_name desktop enhancement for WorkBuddy
+${control_extra}Description: $display_name desktop enhancement for WorkBuddy
  Local CDP integration for the separately installed $display_name client.
 EOF
 
@@ -339,8 +354,8 @@ PY
   echo "Linux 安装包: $out"
 }
 
-build_package cn workdaddy /opt/workdaddy 'WorkDaddy' "WorkDaddy_${VERSION}_${DEB_ARCH}.deb"
+build_package cn workdaddy-cn /opt/workdaddy 'WorkDaddy' "WorkDaddy-CN_${VERSION}_${DEB_ARCH}.deb" workdaddy
 build_package ai workdaddy-ai /opt/workdaddy-ai 'WorkDaddy AI' "WorkDaddy-AI_${VERSION}_${DEB_ARCH}.deb"
 
 build_package codebuddy-cn codedaddy-cn /opt/codedaddy-cn 'CodeDaddy CN' "CodeDaddy-CN_${VERSION}_${DEB_ARCH}.deb"
-build_package codebuddy-intl codedaddy /opt/codedaddy 'CodeDaddy' "CodeDaddy_${VERSION}_${DEB_ARCH}.deb"
+build_package codebuddy-intl codedaddy-ai /opt/codedaddy 'CodeDaddy' "CodeDaddy-AI_${VERSION}_${DEB_ARCH}.deb" codedaddy

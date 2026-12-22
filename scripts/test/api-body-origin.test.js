@@ -288,9 +288,9 @@ test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程'
   assert.match(smokeScript, /wbs-root/);
   assert.match(smokeScript, /api\/shutdown/);
 
-  // 既有的 16 资产 / 8 便携包流程原样保留。
-  assert.match(workflow, /期望 16 个发布资产/);
-  assert.match(workflow, /\$zips\.Count -ne 8/);
+  // 既有的 8 资产 / 4 便携包流程原样保留。
+  assert.match(workflow, /期望 8 个发布资产/);
+  assert.match(workflow, /\$zips\.Count -ne 4/);
 });
 // 安全回归：模型管理（含探测/reveal/脱敏）已从源码移除后，通用诊断 PII 脱敏仍须留在服务端。
 // 模型探测的 SSRF 闸门与 apiKey 脱敏断言随 /api/models 与 lib 模型函数一并移除。

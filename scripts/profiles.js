@@ -78,7 +78,7 @@ const workbuddyAiDefaults = officialProfileDefaults('workbuddy-ai');
 
 const PROFILES = {
   'workbuddy-cn': {
-    id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
+    id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy-cn', assetPrefix: 'WorkDaddy-CN', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
     appPath: appPath('WorkBuddy', officialBinaryNames('workbuddy-cn')[0]),
     // Electron 真正的进程是可执行目录里的 WorkBuddy-app.exe（启动桩不响应 CDP）；
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
@@ -98,7 +98,7 @@ const PROFILES = {
     targetHints: workbuddyCnDefaults.targetHints,
   },
   'workbuddy-ai': {
-    id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddyai', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
+    id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddy-ai', assetPrefix: 'WorkDaddy-AI', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
     appPath: appPath('WorkBuddy AI', officialBinaryNames('workbuddy-ai')[0], 'WorkBuddyAI'),
     // 国际版安装器进程名可能是 WorkBuddyAI.exe，Electron 实体进程是 WorkBuddyAI-app.exe；
@@ -115,7 +115,7 @@ const PROFILES = {
     targetHints: workbuddyAiDefaults.targetHints,
   },
   'codebuddy-cn': {
-    id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddycn', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddy-cn', assetPrefix: 'CodeDaddy-CN', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy CN', 'CodeBuddy CN.exe'),
     binaryNames: ['CodeBuddy CN.exe', 'CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -134,7 +134,7 @@ const PROFILES = {
     targetHints: ['codebuddy cn', 'workbuddy code cn'],
   },
   'codebuddy-intl': {
-    id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
+    id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy-ai', assetPrefix: 'CodeDaddy-AI', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
     appPath: appPath('CodeBuddy'),
     binaryNames: ['CodeBuddy.exe'],
     historyRoot: path.dirname(path.dirname(extensionAuth)),
@@ -302,6 +302,7 @@ const BUILD_PRODUCTS = Object.fromEntries(Object.entries(PROFILES).map(([id, pro
   productName: profile.appName,
   fileBase: profile.fileBase,
   packageName: profile.packageName,
+  assetPrefix: profile.assetPrefix,
   windowsInstallDir: profile.appName,
   macBundleId: profile.macBundleId,
   dmgLayout: DMG_LAYOUTS[id],
@@ -310,6 +311,8 @@ const BUILD_PRODUCTS = Object.fromEntries(Object.entries(PROFILES).map(([id, pro
 // 包名唯一来源：update-service、daemon 的下载/回退前缀、构建脚本都从这里取。
 // 以前 daemon 有三处 `PROFILE.id === 'workbuddy-ai' ? ... : 'workdaddy'` 的局部回退，
 // 一旦 profile 缺 packageName，CodeDaddy 会去匹配 workdaddy-* 资产。
+// 命名统一为「产品 + 区域后缀」：国内版 -CN（workdaddy-cn / codedaddy-cn），
+// 国际版 -AI（workdaddy-ai / codedaddy-ai）；macOS dmg 与 Windows 包内文件名沿用该值。
 const PACKAGE_NAMES = Object.freeze(Object.fromEntries(
   Object.entries(PROFILES).map(([id, profile]) => [id, profile.packageName])
 ));
@@ -317,6 +320,20 @@ const PACKAGE_NAMES = Object.freeze(Object.fromEntries(
 function packageNameFor(profileId) {
   const id = String(profileId || '').trim();
   return PACKAGE_NAMES[id] || '';
+}
+
+// 发布资产前缀（Windows Setup/Portable、Linux deb 文件名）与 packageName 一一对应，
+// 只是换成大写展示形式：WorkDaddy-CN / WorkDaddy-AI / CodeDaddy-CN / CodeDaddy-AI。
+// 5.2.0.16 之前的客户端只认旧名字（WorkDaddy / WorkDaddy-AI / CodeDaddy-CN / CodeDaddy
+// 与小写包名），由 update-service.js 的前缀白名单（大小写不敏感）兼容历史 Release；
+// 旧安装覆盖由同 AppId 的安装器与同安装根的 deb（Conflicts/Replaces 接管旧包名）保证。
+const ASSET_PREFIXES = Object.freeze(Object.fromEntries(
+  Object.entries(PROFILES).map(([id, profile]) => [id, profile.assetPrefix])
+));
+
+function assetPrefixFor(profileId) {
+  const id = String(profileId || '').trim();
+  return ASSET_PREFIXES[id] || '';
 }
 
 // 包内文件基名（Launcher.exe / Start-*.cmd / *.portable 的前缀）必须跟随产品，
@@ -577,7 +594,7 @@ function profileDataDir(profile, configured) {
 module.exports = {
   isCodeBuddyBinary, PROFILES, CAPABILITY_MATRIX, BUILD_PRODUCTS, BUILD_RUNTIME_FILES,
   BUILD_PLUGIN_DIR, BUILD_PLUGIN_FILES,
-  PACKAGE_NAMES, packageNameFor, productFileBaseFor,
+  PACKAGE_NAMES, packageNameFor, ASSET_PREFIXES, assetPrefixFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
   applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,
   resolveWorkBuddyAuthFile,

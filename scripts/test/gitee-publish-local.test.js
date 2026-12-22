@@ -30,34 +30,27 @@ const { CHECKSUM_ASSET } = require('../gitee-release-sync.js');
 const VERSION = '5.2.0.10';
 const TAG = 'v' + VERSION;
 const ASSETS = [
-  'workdaddy-Setup-5.2.0.10.exe',
-  'workdaddy-Portable-5.2.0.10.zip',
-  'workdaddyai-Setup-5.2.0.10.exe',
-  'workdaddyai-Portable-5.2.0.10.zip',
-  'codedaddycn-Setup-5.2.0.10.exe',
-  'codedaddycn-Portable-5.2.0.10.zip',
-  'codedaddy-Setup-5.2.0.10.exe',
-  'codedaddy-Portable-5.2.0.10.zip',
+  'WorkDaddy-CN-Setup-5.2.0.10.exe',
+  'WorkDaddy-CN-Portable-5.2.0.10.zip',
   'WorkDaddy-AI-Setup-5.2.0.10.exe',
   'WorkDaddy-AI-Portable-5.2.0.10.zip',
   'CodeDaddy-CN-Setup-5.2.0.10.exe',
   'CodeDaddy-CN-Portable-5.2.0.10.zip',
-  'WorkDaddy-Code-CN-Setup-5.2.0.10.exe',
-  'WorkDaddy-Code-CN-Portable-5.2.0.10.zip',
-  'WorkDaddy-Code-Setup-5.2.0.10.exe',
-  'WorkDaddy-Code-Portable-5.2.0.10.zip',
-  'WorkDaddy_5.2.0.10_amd64.deb',
-  'WorkDaddy_5.2.0.10_arm64.deb',
+  'CodeDaddy-AI-Setup-5.2.0.10.exe',
+  'CodeDaddy-AI-Portable-5.2.0.10.zip',
+  'WorkDaddy-CN_5.2.0.10_amd64.deb',
+  'WorkDaddy-CN_5.2.0.10_arm64.deb',
   'WorkDaddy-AI_5.2.0.10_amd64.deb',
   'WorkDaddy-AI_5.2.0.10_arm64.deb',
-  'CodeDaddy_5.2.0.10_amd64.deb',
-  'CodeDaddy_5.2.0.10_arm64.deb',
   'CodeDaddy-CN_5.2.0.10_amd64.deb',
   'CodeDaddy-CN_5.2.0.10_arm64.deb',
-  'workdaddy-5.2.0.10.dmg',
-  'workdaddyai-5.2.0.10.dmg',
-  'codedaddycn-5.2.0.10.dmg',
-  'codedaddy-5.2.0.10.dmg',
+  'CodeDaddy-AI_5.2.0.10_amd64.deb',
+  'CodeDaddy-AI_5.2.0.10_arm64.deb',
+  'workdaddy-cn-5.2.0.10.dmg',
+  'workdaddy-ai-5.2.0.10.dmg',
+  'codedaddy-cn-5.2.0.10.dmg',
+  'codedaddy-ai-5.2.0.10.dmg',
+  'update-manifest.json',
   CHECKSUM_ASSET,
 ];
 
@@ -110,23 +103,29 @@ test('参数解析与令牌来源', () => {
 
 test('GitHub Release 资产按构建矩阵核对齐全才允许发布', () => {
   const ok = planGiteeAssets({ release: fakeRelease(), version: VERSION, platforms: 'windows,macos' });
-  assert.equal(ok.names.length, 20, 'Windows 16 个 + macOS 4 个 dmg');
-  assert.ok(ok.names.includes('WorkDaddy-AI-Setup-5.2.0.10.exe'), '旧名别名包必须纳入');
-  assert.ok(ok.names.includes('WorkDaddy-Code-CN-Setup-5.2.0.10.exe'), '新品牌国内版别名必须纳入');
-  assert.ok(ok.names.includes('WorkDaddy-Code-Portable-5.2.0.10.zip'), '新品牌国际版别名必须纳入');
-  assert.ok(ok.names.includes('workdaddy-5.2.0.10.dmg'), 'macOS dmg 必须纳入');
+  assert.equal(ok.names.length, 12, 'Windows 8 个 + macOS 4 个 dmg，无别名副本');
+  assert.ok(ok.names.includes('WorkDaddy-AI-Setup-5.2.0.10.exe'), '国外版资产必须纳入');
+  assert.ok(ok.names.includes('WorkDaddy-CN-Setup-5.2.0.10.exe'), '国内版主包必须纳入');
+  assert.ok(ok.names.includes('workdaddy-cn-5.2.0.10.dmg'), 'macOS dmg 必须纳入');
   assert.ok(!ok.names.some((name) => name.endsWith('.deb')), 'Linux deb 不能进 Gitee');
   assert.ok(!ok.names.includes(CHECKSUM_ASSET), '校验文件由本地按实际文件重新生成');
+  assert.ok(!ok.names.includes('update-manifest.json'), '更新清单由本地按实际文件重新生成');
 
   assert.throws(
     () => planGiteeAssets({ release: fakeRelease({ draft: true }), version: VERSION, platforms: 'windows,macos' }),
     /仍是草稿/
   );
   const missing = fakeRelease();
-  missing.assets = missing.assets.filter((asset) => asset.name !== 'workdaddy-5.2.0.10.dmg');
+  missing.assets = missing.assets.filter((asset) => asset.name !== 'workdaddy-cn-5.2.0.10.dmg');
   assert.throws(
     () => planGiteeAssets({ release: missing, version: VERSION, platforms: 'windows,macos' }),
-    /资产不完整.*workdaddy-5\.2\.0\.10\.dmg/
+    /资产不完整.*workdaddy-cn-5\.2\.0\.10\.dmg/
+  );
+  const missingManifest = fakeRelease();
+  missingManifest.assets = missingManifest.assets.filter((asset) => asset.name !== 'update-manifest.json');
+  assert.throws(
+    () => planGiteeAssets({ release: missingManifest, version: VERSION, platforms: 'windows,macos' }),
+    /资产不完整.*update-manifest\.json/
   );
 });
 
@@ -189,6 +188,62 @@ test('本地资产与官方摘要一致才复用，不一致时回退 GitHub 下
     assert.ok(lines.includes(expected + '  ' + name), '校验行必须按实际上传内容计算: ' + name);
   }
   assert.ok(checksumText.endsWith('\n'), 'SHA256SUMS.txt 以换行结尾');
+});
+
+test('Gitee 镜像按实际上传文件重建 update-manifest.json 并先于 SHA256SUMS.txt 上传', async (t) => {
+  const dir = tempDir(t);
+  const localDir = path.join(dir, 'local');
+  const cacheDir = path.join(dir, 'cache');
+  fs.mkdirSync(localDir);
+  const names = [
+    'WorkDaddy-CN-Setup-5.2.0.10.exe',
+    'WorkDaddy-CN-Portable-5.2.0.10.zip',
+    'WorkDaddy-AI-Setup-5.2.0.10.exe',
+    'WorkDaddy-AI-Portable-5.2.0.10.zip',
+    'CodeDaddy-CN-Setup-5.2.0.10.exe',
+    'CodeDaddy-CN-Portable-5.2.0.10.zip',
+    'CodeDaddy-AI-Setup-5.2.0.10.exe',
+    'CodeDaddy-AI-Portable-5.2.0.10.zip',
+    'workdaddy-cn-5.2.0.10.dmg',
+    'workdaddy-ai-5.2.0.10.dmg',
+    'codedaddy-cn-5.2.0.10.dmg',
+    'codedaddy-ai-5.2.0.10.dmg',
+  ];
+  const payloads = new Map();
+  const assetsByName = new Map();
+  for (const name of names) {
+    const payload = Buffer.from('gitee-local:' + name);
+    payloads.set(name, payload);
+    fs.writeFileSync(path.join(localDir, name), payload);
+    assetsByName.set(name, {
+      name,
+      size: payload.length + 99, // 与 GitHub 不一致，模拟本地重建包
+      digest: 'sha256:' + 'f'.repeat(64),
+      browser_download_url: 'https://example.test/' + name,
+    });
+  }
+  const logs = [];
+  const result = await resolvePublishAssets({
+    options: { assetDirs: [localDir], fromGithub: false, dryRun: false },
+    plan: { version: VERSION, names: names.slice().sort(), assetsByName },
+    tag: TAG,
+    assetDirs: [localDir],
+    cacheDir,
+    log: (line) => logs.push(line),
+    fetchImpl: async () => { throw new Error('显式本地目录不应下载'); },
+  });
+  const fileNames = result.files.map((file) => file.name);
+  assert.equal(fileNames[fileNames.length - 1], CHECKSUM_ASSET, 'SHA256SUMS.txt 必须最后上传');
+  assert.equal(fileNames[fileNames.length - 2], 'update-manifest.json', '清单必须紧挨校验文件之前上传');
+  assert.ok(fileNames.includes('update-manifest.json'));
+  const manifest = JSON.parse(fs.readFileSync(result.manifestPath, 'utf8'));
+  assert.equal(manifest.version, VERSION);
+  const cnSetup = manifest.products['workbuddy-cn'].windows.setup;
+  assert.equal(cnSetup.asset, 'WorkDaddy-CN-Setup-5.2.0.10.exe');
+  const expectedHash = require('node:crypto').createHash('sha256').update(payloads.get(cnSetup.asset)).digest('hex');
+  assert.equal(cnSetup.sha256, expectedHash, '清单摘要必须按实际上传字节计算');
+  assert.equal(manifest.products['codebuddy-intl'].macos.dmg.asset, 'codedaddy-ai-5.2.0.10.dmg');
+  assert.equal(manifest.products['workbuddy-cn'].linux, undefined, '镜像不含 Linux deb，清单不能编造条目');
 });
 
 test('显式 --asset-dir 允许上传本地重建包并提示摘要差异', async (t) => {
@@ -329,7 +384,7 @@ test('预演入口不要求令牌且不触发 Gitee 请求', async () => {
   });
   assert.equal(code, 0, errors.join('\n'));
   assert.ok(logs.some((line) => line.includes('预演 tag=' + TAG)));
-  assert.ok(logs.some((line) => line.includes('需从 GitHub 下载 20 个')));
+  assert.ok(logs.some((line) => line.includes('需从 GitHub 下载 12 个')));
   assert.equal(errors.length, 0);
 });
 

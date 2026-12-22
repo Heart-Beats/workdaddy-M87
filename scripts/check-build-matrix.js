@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 'use strict';
 
-// 构建矩阵守卫：在 CI 和本地构建前确认「四个产品 → 16 个发布资产」这条链路
-// 没有被悄悄改坏。发布过 WorkDaddy-AI / CodeDaddy-CN 旧名别名的客户端只认
-// 带连字符的名字，漏掉别名会让老用户永远收不到更新；WorkDaddy-Code-CN /
-// WorkDaddy-Code 是官方 CodeBuddy 系列更名后对应的新品牌别名。
+// 构建矩阵守卫：在 CI 和本地构建前确认「四个产品 → 8 个 Windows 发布资产」这条链路
+// 没有被悄悄改坏。四个产品统一命名：国内版 -CN（WorkDaddy-CN / CodeDaddy-CN），
+// 国际版 -AI（WorkDaddy-AI / CodeDaddy-AI）；Windows Setup/Portable、Linux deb 与
+// macOS dmg（小写包名）共用同一套后缀，每个产品只发布一套文件，不产出别名副本。
+// 5.2.0.16 之前的旧名字（WorkDaddy / CodeDaddy 与历史小写包名）由 update-service.js
+// 的前缀白名单兼容，客户端无需改名也能选中历史 Release。
 //
 // 用法：
 //   node scripts/check-build-matrix.js [--version x.y.z[.w]] [--json]
@@ -17,26 +19,18 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:\.\d+)?$/;
 const EXPECTED_PROFILES = ['workbuddy-cn', 'workbuddy-ai', 'codebuddy-cn', 'codebuddy-intl'];
-// 旧名别名：5.2.0.7 之前发布的带连字符名字，老客户端只认它们。
-const LEGACY_ALIASES = { workdaddyai: 'WorkDaddy-AI', codedaddycn: 'CodeDaddy-CN' };
-// 品牌别名：CodeBuddy CN / CodeBuddy 更名为 WorkBuddy Code CN / WorkBuddy Code 后，
-// 发布页按新品牌名提供的同字节副本（Install 与 Portable 各一份）。
-const BRAND_ALIASES = { codedaddycn: 'WorkDaddy-Code-CN', codedaddy: 'WorkDaddy-Code' };
-// 统一别名映射：packageName -> 全部发布前缀（主包本身不在此列）。
-const ASSET_ALIASES = {};
-for (const map of [LEGACY_ALIASES, BRAND_ALIASES]) {
-  for (const [packageName, alias] of Object.entries(map)) {
-    if (!ASSET_ALIASES[packageName]) ASSET_ALIASES[packageName] = [];
-    ASSET_ALIASES[packageName].push(alias);
-  }
-}
-// Linux 安装包按 Debian 命名：<产品名>_<版本>_<架构>.deb。产品名必须与
-// build-linux-deb.sh 的 build_package 调用保持一致。
-const LINUX_DEB_NAMES = {
-  workdaddy: 'WorkDaddy',
-  workdaddyai: 'WorkDaddy-AI',
-  codedaddycn: 'CodeDaddy-CN',
-  codedaddy: 'CodeDaddy',
+// 统一的包名与资产前缀：国内版 -CN，国际版 -AI；资产前缀是包名的大写展示形式。
+const EXPECTED_PACKAGE_NAMES = {
+  'workbuddy-cn': 'workdaddy-cn',
+  'workbuddy-ai': 'workdaddy-ai',
+  'codebuddy-cn': 'codedaddy-cn',
+  'codebuddy-intl': 'codedaddy-ai',
+};
+const EXPECTED_ASSET_PREFIXES = {
+  'workbuddy-cn': 'WorkDaddy-CN',
+  'workbuddy-ai': 'WorkDaddy-AI',
+  'codebuddy-cn': 'CodeDaddy-CN',
+  'codebuddy-intl': 'CodeDaddy-AI',
 };
 const LINUX_DEB_ARCHES = ['amd64', 'arm64'];
 // 可选相对依赖必须逐条登记在这里，才能豁免「不在构建清单」的检查。
@@ -58,30 +52,28 @@ function daemonVersion() {
   return match ? match[1] : null;
 }
 
+// Windows：<资产前缀>-Setup-<版本>.exe / <资产前缀>-Portable-<版本>.zip。
+// 前缀是统一后缀的产品名（国内版 -CN、国际版 -AI），每个产品只产出一套，没有别名副本。
 function buildAssetNames(products, version) {
   const names = [];
   for (const id of EXPECTED_PROFILES) {
     const product = products[id];
     if (!product) continue;
+    const prefix = product.assetPrefix;
     for (const kind of ['Setup', 'Portable']) {
-      names.push(`${product.packageName}-${kind}-${version}.${kind === 'Setup' ? 'exe' : 'zip'}`);
-    }
-    const aliases = ASSET_ALIASES[product.packageName] || [];
-    for (const alias of aliases) {
-      for (const kind of ['Setup', 'Portable']) {
-        names.push(`${alias}-${kind}-${version}.${kind === 'Setup' ? 'exe' : 'zip'}`);
-      }
+      names.push(`${prefix}-${kind}-${version}.${kind === 'Setup' ? 'exe' : 'zip'}`);
     }
   }
   return names;
 }
 
+// Linux 安装包按 Debian 命名：<产品名>_<版本>_<架构>.deb，产品名与资产前缀同源。
 function buildLinuxAssetNames(products, version) {
   const names = [];
   for (const id of EXPECTED_PROFILES) {
     const product = products[id];
     if (!product) continue;
-    const base = LINUX_DEB_NAMES[product.packageName];
+    const base = product.assetPrefix;
     if (!base) continue;
     for (const arch of LINUX_DEB_ARCHES) names.push(`${base}_${version}_${arch}.deb`);
   }
@@ -139,26 +131,42 @@ function checkBuildMatrix(options = {}) {
     const product = products[id] || {};
     if (!product.productName) errors.push(`${id}: 缺少 productName`);
     if (!product.packageName) errors.push(`${id}: 缺少 packageName`);
-    if (product.packageName && !/^[a-z][a-z0-9]*$/.test(product.packageName)) {
-      errors.push(`${id}: 包名必须是小写标识（得到 ${product.packageName}）`);
+    if (product.packageName && !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(product.packageName)) {
+      errors.push(`${id}: 包名必须是小写标识（可用连字符，得到 ${product.packageName}）`);
+    }
+    if (EXPECTED_PACKAGE_NAMES[id] && product.packageName && product.packageName !== EXPECTED_PACKAGE_NAMES[id]) {
+      errors.push(`${id}: 包名必须是统一后缀 ${EXPECTED_PACKAGE_NAMES[id]}（国内版 -CN、国际版 -AI，得到 ${product.packageName}）`);
     }
     if (typeof profiles.packageNameFor === 'function' && product.packageName && profiles.packageNameFor(id) !== product.packageName) {
       errors.push(`${id}: packageNameFor() 与 BUILD_PRODUCTS 不一致`);
+    }
+    if (!product.assetPrefix) {
+      errors.push(`${id}: 缺少 assetPrefix`);
+    } else if (EXPECTED_ASSET_PREFIXES[id] && product.assetPrefix !== EXPECTED_ASSET_PREFIXES[id]) {
+      errors.push(`${id}: 资产前缀必须是统一后缀 ${EXPECTED_ASSET_PREFIXES[id]}（国内版 -CN、国际版 -AI，得到 ${product.assetPrefix}）`);
+    }
+    if (product.packageName && product.assetPrefix && product.assetPrefix.toLowerCase() !== product.packageName) {
+      errors.push(`${id}: assetPrefix 必须与 packageName 同源（${product.assetPrefix} 应等于 ${product.packageName} 的大写形式）`);
+    }
+    if (typeof profiles.assetPrefixFor === 'function' && product.assetPrefix && profiles.assetPrefixFor(id) !== product.assetPrefix) {
+      errors.push(`${id}: assetPrefixFor() 与 BUILD_PRODUCTS 不一致`);
     }
   }
 
   const packageNames = ids.map((id) => products[id] && products[id].packageName).filter(Boolean);
   if (new Set(packageNames).size !== packageNames.length) errors.push('包名必须唯一');
+  const assetPrefixes = ids.map((id) => products[id] && products[id].assetPrefix).filter(Boolean);
+  if (new Set(assetPrefixes).size !== assetPrefixes.length) errors.push('资产前缀必须唯一');
 
   const validVersion = version && VERSION_PATTERN.test(version);
   const assets = validVersion ? buildAssetNames(products, version) : [];
   const linuxAssets = validVersion ? buildLinuxAssetNames(products, version) : [];
   const macAssets = validVersion ? buildMacAssetNames(products, version) : [];
   const allAssets = [...assets, ...linuxAssets, ...macAssets];
-  if (assets.length && assets.length !== 16) errors.push(`发布资产必须是 16 个（8 主包 + 8 别名），实际 ${assets.length}`);
+  if (assets.length && assets.length !== 8) errors.push(`Windows 发布资产必须是 8 个（4 产品 × Setup/Portable，无别名副本），实际 ${assets.length}`);
   if (linuxAssets.length && linuxAssets.length !== 8) errors.push(`Linux 发布资产必须是 8 个（4 产品 × 2 架构），实际 ${linuxAssets.length}`);
   if (macAssets.length && macAssets.length !== 4) errors.push(`macOS 发布资产必须是 4 个，实际 ${macAssets.length}`);
-  if (allAssets.length && allAssets.length !== 28) errors.push(`三平台发布资产必须是 28 个（16 Windows + 8 Linux + 4 macOS），实际 ${allAssets.length}`);
+  if (allAssets.length && allAssets.length !== 20) errors.push(`三平台发布资产必须是 20 个（8 Windows + 8 Linux + 4 macOS），实际 ${allAssets.length}`);
   if (new Set(allAssets).size !== allAssets.length) errors.push('发布资产名重复');
 
   const runtimeFiles = new Set(profiles.BUILD_RUNTIME_FILES || []);
@@ -173,14 +181,14 @@ function checkBuildMatrix(options = {}) {
   const installer = read('scripts/build-win-installer.ps1');
   const releaseScript = read('scripts/build-win-release.ps1');
   const workflow = read('.github/workflows/release-windows.yml');
-  if (!/ASSET_ALIASES/.test(installer) || !/foreach \(\$alias/.test(installer)) {
-    errors.push('build-win-installer.ps1 必须按 ASSET_ALIASES 遍历生成旧名与品牌别名');
+  if (!/assetPrefix/.test(installer) || !/AssetPrefix/.test(installer)) {
+    errors.push('build-win-installer.ps1 必须按 assetPrefix 生成 Setup/Portable 资产名');
   }
-  if (!/Copy-Item/.test(installer)) {
-    errors.push('build-win-installer.ps1 必须复制别名（含 Portable）');
+  if (/Copy-Item/.test(installer)) {
+    errors.push('build-win-installer.ps1 不能再复制别名副本');
   }
-  if (!/aliasPrefixes/.test(releaseScript) || !/check-build-matrix/.test(releaseScript) || !/期望 16 个发布资产/.test(workflow)) {
-    errors.push('发布流程必须校验 16 个安装包（含旧名与品牌别名）');
+  if (!/assetPrefix/.test(releaseScript) || !/期望 8 个发布资产/.test(workflow)) {
+    errors.push('发布流程必须校验 8 个安装包（每产品一套 Setup/Portable，无别名副本）');
   }
   if (!/\*-Setup-\*\.exe/.test(workflow) || !/\*-Portable-\*\.zip/.test(workflow)) {
     errors.push('发布流程必须按通配符上传全部 Setup/Portable');
@@ -220,9 +228,7 @@ function checkBuildMatrix(options = {}) {
     linuxAssets,
     macAssets,
     allAssets,
-    aliases: ASSET_ALIASES,
-    legacyAliases: LEGACY_ALIASES,
-    brandAliases: BRAND_ALIASES,
+    assetPrefixes: EXPECTED_ASSET_PREFIXES,
     errors,
   };
 }
@@ -262,5 +268,5 @@ if (require.main === module) process.exitCode = main();
 
 module.exports = {
   checkBuildMatrix, buildAssetNames, buildLinuxAssetNames, buildMacAssetNames,
-  EXPECTED_PROFILES, LEGACY_ALIASES, BRAND_ALIASES, ASSET_ALIASES, LINUX_DEB_NAMES, LINUX_DEB_ARCHES, OPTIONAL_RUNTIME_FILES,
+  EXPECTED_PROFILES, EXPECTED_PACKAGE_NAMES, EXPECTED_ASSET_PREFIXES, LINUX_DEB_ARCHES, OPTIONAL_RUNTIME_FILES,
 };

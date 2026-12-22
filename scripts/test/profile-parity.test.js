@@ -64,16 +64,16 @@ test('面板外观必须跟随主题，不能固定为浅色', () => {
   assert.match(injectSource, /body\.cb-dark/, 'CodeDaddy 深色选择器必须覆盖 CodeBuddy 的 body.cb-dark');
 });
 
-test('四产品发行包名固定为小写标识', () => {
+test('四产品发行包名统一带区域后缀', () => {
   assert.deepEqual(
     Object.fromEntries(Object.entries(BUILD_PRODUCTS).map(([id, product]) => [id, product.packageName])),
     {
-      'workbuddy-cn': 'workdaddy',
-      'workbuddy-ai': 'workdaddyai',
-      'codebuddy-cn': 'codedaddycn',
-      'codebuddy-intl': 'codedaddy',
+      'workbuddy-cn': 'workdaddy-cn',
+      'workbuddy-ai': 'workdaddy-ai',
+      'codebuddy-cn': 'codedaddy-cn',
+      'codebuddy-intl': 'codedaddy-ai',
     },
-    '构建产物前缀必须与四产品矩阵一致，不能退回 WorkDaddy/CodeDaddy-CN 这类旧包名'
+    '构建产物前缀必须与四产品矩阵一致：国内版 -CN、国际版 -AI'
   );
 });
 

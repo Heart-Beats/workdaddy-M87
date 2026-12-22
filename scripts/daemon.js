@@ -68,6 +68,10 @@ const {
   compareVersions,
   releaseVersion,
   selectReleaseAsset,
+  UPDATE_MANIFEST_ASSET,
+  parseUpdateManifest,
+  resolveReleaseAsset,
+  releaseAssetPrefixesFor,
   linuxDebPrefixesFor,
   parseChecksums,
   verifySha256,
@@ -1137,6 +1141,10 @@ const updateState = {
   latest: null,
   hasUpdate: false,
   assetName: null,
+  // 安装包是否来自 Release 里的 update-manifest.json（清单映射按 profile 精确给出，
+  // 产品改名后无需靠资产名前缀白名单校验）；assetProfileId 记录清单选择时的 profile。
+  assetFromManifest: false,
+  assetProfileId: null,
   dmgSha256: null,
   downloaded: false,
   verified: false,
@@ -1481,6 +1489,8 @@ function updateCachePayload() {
     dmgUrl: updateState.dmgUrl,
     dmgSize: updateState.dmgSize,
     assetName: updateState.assetName,
+    assetFromManifest: updateState.assetFromManifest === true,
+    assetProfileId: updateState.assetProfileId || null,
     assetSha256: updateState.assetSha256,
     dmgSha256: updateState.dmgSha256,
     checksumsUrl: updateState.checksumsUrl,
@@ -1502,6 +1512,8 @@ function applyCachedUpdateCheck(cache) {
   updateState.dmgUrl = cache.dmgUrl || null;
   updateState.dmgSize = Number(cache.dmgSize) || 0;
   updateState.assetName = cache.assetName || null;
+  updateState.assetFromManifest = cache.assetFromManifest === true;
+  updateState.assetProfileId = cache.assetProfileId || null;
   updateState.assetSha256 = cache.assetSha256 || null;
   updateState.dmgSha256 = cache.dmgSha256 || cache.assetSha256 || null;
   updateState.checksumsUrl = cache.checksumsUrl || null;
@@ -1528,19 +1540,30 @@ function restoreDownloadedUpdateState() {
   // 便携版残留或已装完的旧缓存都不能被当成待安装更新，否则会误覆盖安装目录。
   const cachedLatest = String(cache.latest || '').replace(/^v/i, '');
   if (!cachedLatest || semverCompare(cachedLatest, DAEMON_VERSION) <= 0) return false;
-  // Linux deb 资产名是 <产品名>_<版本>_<架构>.deb，与 Windows/macOS 的
-  // <packageName>- 前缀不同，必须按产品前缀白名单分别校验。
-  const matchesProfile = assetName.startsWith(packageNameFor(PROFILE.id) + '-') ||
-    linuxDebPrefixesFor(PROFILE.id).some((prefix) => assetName.startsWith(prefix + '_'));
+  // Linux deb 资产名是 <资产前缀>_<版本>_<架构>.deb，与 Windows/macOS 的
+  // <前缀>- 不同，必须按产品前缀白名单分别校验；Windows 现行资产名是统一后缀
+  // （WorkDaddy-AI-Setup-…），历史旧名（WorkDaddy / 小写包名）也必须继续识别。
+  const lowerAssetName = assetName.toLowerCase();
+  // 清单选择的安装包按 assetProfileId 精确归属本产品，不再依赖资产名前缀；
+  // 历史 Release（无清单）仍按前缀白名单校验。
+  const manifestMatch = cache.assetFromManifest === true && cache.assetProfileId === PROFILE.id;
+  const matchesProfile = releaseAssetPrefixesFor(PROFILE.id)
+    .some((prefix) => lowerAssetName.startsWith(prefix.toLowerCase() + '-')) ||
+    linuxDebPrefixesFor(PROFILE.id).some((prefix) => lowerAssetName.startsWith(prefix.toLowerCase() + '_')) ||
+    manifestMatch;
   if (!matchesProfile) return false;
   const expectedSha = normalizeAssetSha256(cache.assetSha256) || normalizeAssetSha256(cache.dmgSha256);
   if (!expectedSha) return false;
+  // 下载器把远端资产统一落盘为 <packageName>-<版本><ext>，与远端资产名不一定
+  // 相同（例如远端 WorkDaddy-AI-Setup-… 落盘为 workdaddy-ai-5.2.0.16.exe）。
   const candidates = [path.join(UPDATE_DIR, assetName)];
-  // macOS/Linux 的下载目标名由产品名 + 版本生成，与 release 资产名不一定一致。
-  if (!IS_WIN && cache.latest) {
-    const ext = IS_LINUX ? '.deb' : '.dmg';
-    const derived = (packageNameFor(PROFILE.id)) + '-' + String(cache.latest).replace(/^v/i, '') + ext;
-    if (!candidates.includes(path.join(UPDATE_DIR, derived))) candidates.push(path.join(UPDATE_DIR, derived));
+  if (cachedLatest) {
+    const extMatch = assetName.match(/\.(exe|zip|dmg|deb)$/i);
+    const ext = extMatch ? '.' + extMatch[1].toLowerCase() : '';
+    if (ext) {
+      const derived = (packageNameFor(PROFILE.id)) + '-' + cachedLatest + ext;
+      if (!candidates.includes(path.join(UPDATE_DIR, derived))) candidates.push(path.join(UPDATE_DIR, derived));
+    }
   }
   for (const finalPath of candidates) {
     let exists = false;
@@ -1624,7 +1647,7 @@ function checkUpdateWindows(force) {
         } catch (_) {
           throw new Error(source.id + ' Releases 响应解析失败');
         }
-        return makeUpdateCandidate(source, release, orderIndex);
+        return applyManifestCandidate(source, release, makeUpdateCandidate(source, release, orderIndex));
       })
       .catch((error) => {
         if (isUpdateSourceEmpty(error)) {
@@ -1651,6 +1674,8 @@ function checkUpdateWindows(force) {
           updateState.dmgUrl = null;
           updateState.dmgSize = 0;
           updateState.assetName = null;
+          updateState.assetFromManifest = false;
+          updateState.assetProfileId = null;
           updateState.assetSha256 = null;
           updateState.dmgSha256 = null;
           updateState.checksumsUrl = null;
@@ -1698,6 +1723,8 @@ function checkUpdateWindows(force) {
       updateState.notes = String(latestCandidate.rel.body || '').slice(0, 4000);
       updateState.publishedAt = selectedCandidate.rel.published_at || selectedCandidate.rel.created_at || null;
       updateState.assetName = selectedAsset ? selectedAsset.name : null;
+      updateState.assetFromManifest = !!(selectedAsset && selectedCandidate.assetFromManifest);
+      updateState.assetProfileId = selectedAsset ? PROFILE.id : null;
       updateState.dmgUrl = selectedCandidate.dmgUrl;
       updateState.dmgSize = Number(selectedCandidate.dmgSize) || 0;
       updateState.checksumsUrl = checksumsAsset ? checksumsAsset.browser_download_url : null;
@@ -2901,6 +2928,116 @@ function makeUpdateCandidate(source, rel, order) {
     dmgUrl: asset ? `${source.downloadRoot}/${rel.tag_name}/${asset.name}` : null,
     dmgSize: asset ? (Number(asset.size) || 0) : 0,
     dmgSha256: asset ? (normalizeAssetSha256(asset.digest) || parseSha256Map(notes)[asset.name] || parseSha256(notes)) : null,
+    assetFromManifest: false,
+  };
+}
+
+// 清单文件很小，但 Release 资产地址会 302 到对象存储；每一跳都重新按
+// validateAssetUrl 校验协议、端口与主机白名单，最多 5 跳，禁止循环。
+function httpsGetFollow(url, timeoutMs, maxHops = 5) {
+  return new Promise((resolve, reject) => {
+    const visited = [];
+    const hop = (current, left) => {
+      if (!validateAssetUrl(current)) {
+        reject(new Error('更新清单地址不在允许的白名单'));
+        return;
+      }
+      if (visited.includes(current)) {
+        reject(new Error('更新清单重定向循环'));
+        return;
+      }
+      visited.push(current);
+      httpsGet(current, timeoutMs).then(({ status, body, headers }) => {
+        if (status >= 300 && status < 400 && headers && headers.location) {
+          if (left <= 0) {
+            reject(new Error('更新清单重定向次数超过上限'));
+            return;
+          }
+          let next;
+          try {
+            next = new URL(headers.location, current).toString();
+          } catch (_) {
+            reject(new Error('更新清单重定向地址无效'));
+            return;
+          }
+          hop(next, left - 1);
+          return;
+        }
+        resolve({ status, body, finalUrl: current });
+      }).catch(reject);
+    };
+    hop(String(url || ''), maxHops);
+  });
+}
+
+// 读取 Release 里的 update-manifest.json。没有清单（5.2.0.16 之前的 Release）、
+// 网络失败、内容不合法或版本不匹配时返回 null，调用方回退旧的前缀白名单。
+async function fetchUpdateManifest(source, rel) {
+  const assets = Array.isArray(rel && rel.assets) ? rel.assets : [];
+  const manifestAsset = assets.find((asset) =>
+    asset && asset.name === UPDATE_MANIFEST_ASSET &&
+    typeof asset.browser_download_url === 'string' &&
+    asset.browser_download_url.startsWith(source.downloadRoot + '/') &&
+    validateAssetUrl(asset.browser_download_url)
+  );
+  if (!manifestAsset) return null;
+  try {
+    const { status, body } = await httpsGetFollow(manifestAsset.browser_download_url, UPDATE_REQ_TIMEOUT);
+    if (status !== 200) {
+      updateDebug('manifest-fetch-failed', { source: source.id, status });
+      return null;
+    }
+    const manifest = parseUpdateManifest(body);
+    const expectedVersion = releaseVersion(rel);
+    if (!manifest || manifest.version !== expectedVersion) {
+      updateDebug('manifest-invalid', {
+        source: source.id, expected: expectedVersion, got: manifest && manifest.version,
+      });
+      return null;
+    }
+    updateDebug('manifest-loaded', { source: source.id, version: manifest.version });
+    return manifest;
+  } catch (error) {
+    updateDebug('manifest-fetch-failed', {
+      source: source.id, error: error && error.message ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+// 清单优先的候选补充：有清单时按 profile/平台/架构直接取资产名、体积与 SHA-256，
+// 不再要求资产名符合任何正则；清单缺失则保留 makeUpdateCandidate 的前缀匹配结果。
+async function applyManifestCandidate(source, rel, candidate) {
+  if (!candidate) return candidate;
+  const manifest = await fetchUpdateManifest(source, rel);
+  if (!manifest) return candidate;
+  const resolved = resolveReleaseAsset(rel, {
+    profileId: PROFILE.id,
+    portable: IS_PORTABLE_WIN,
+    deb: IS_LINUX,
+    dmg: !IS_WIN && !IS_LINUX,
+    arch: process.arch,
+    manifest,
+  });
+  const empty = { ...candidate, asset: null, dmgUrl: null, dmgSize: 0, dmgSha256: null, assetFromManifest: false };
+  if (!resolved) {
+    // 清单存在且版本匹配时以清单为准：没有本产品/平台条目说明该源没提供对应
+    // 安装包（例如 Gitee 镜像不含 Linux deb），不再按旧正则猜测。
+    return empty;
+  }
+  const url = `${source.downloadRoot}/${rel.tag_name}/${resolved.asset.name}`;
+  if (!url.startsWith(source.downloadRoot + '/') || !validateAssetUrl(url)) return empty;
+  const notes = candidate.notes || '';
+  return {
+    ...candidate,
+    asset: resolved.asset,
+    dmgUrl: url,
+    dmgSize: Number(resolved.size) || Number(resolved.asset.size) || 0,
+    dmgSha256: resolved.sha256 ||
+      normalizeAssetSha256(resolved.asset.digest) ||
+      parseSha256Map(notes)[resolved.asset.name] ||
+      parseSha256(notes),
+    assetFromManifest: resolved.fromManifest === true,
   };
 }
 
@@ -2925,7 +3062,8 @@ function checkUpdate(force) {
     if (status !== 200) {
       throw new Error('Releases API ' + status + (status === 404 ? ' 仓库暂无 Release' : ''));
     }
-    return makeUpdateCandidate(source, JSON.parse(body), orderIndex);
+    const release = JSON.parse(body);
+    return applyManifestCandidate(source, release, makeUpdateCandidate(source, release, orderIndex));
   }).catch((err) => {
     if (isUpdateSourceEmpty(err)) {
       emptySources += 1;
@@ -2948,6 +3086,8 @@ function checkUpdate(force) {
           updateState.dmgUrl = null;
           updateState.dmgSize = 0;
           updateState.assetName = null;
+          updateState.assetFromManifest = false;
+          updateState.assetProfileId = null;
           updateState.dmgSha256 = null;
           updateState.notes = '';
           updateState.checkedAt = Date.now();
@@ -2978,6 +3118,8 @@ function checkUpdate(force) {
       updateState.dmgSize = packageCandidate ? packageCandidate.dmgSize : 0;
       updateState.dmgSha256 = packageCandidate ? packageCandidate.dmgSha256 : null;
       updateState.assetName = packageCandidate && packageCandidate.asset ? packageCandidate.asset.name : null;
+      updateState.assetFromManifest = !!(packageCandidate && packageCandidate.asset && packageCandidate.assetFromManifest);
+      updateState.assetProfileId = packageCandidate && packageCandidate.asset ? PROFILE.id : null;
       updateState.checkedAt = Date.now();
       updateState.status = 'idle';
       updateState.message = updateState.hasUpdate ? '发现新版本 v' + latestCandidate.latest : '已是最新版本';
@@ -3002,6 +3144,8 @@ function checkUpdate(force) {
         updateState.dmgUrl = c.dmgUrl;
         updateState.dmgSize = Number(c.dmgSize) || 0;
         updateState.assetName = c.assetName || null;
+        updateState.assetFromManifest = c.assetFromManifest === true;
+        updateState.assetProfileId = c.assetProfileId || null;
         updateState.dmgSha256 = normalizeAssetSha256(c.dmgSha256) || normalizeAssetSha256(c.assetSha256) || parseSha256Map(c.notes)[c.assetName] || parseSha256(c.notes);
         updateState.notes = c.notes;
         updateState.checkedAt = c.checkedAt || Date.now();
@@ -3622,8 +3766,17 @@ async function applyUpdateOnce() {
       markAttemptFailure(error, 'unsupported-artifact');
       return Promise.reject(error);
     }
-    const expectedAsset = updatePrefix + `Setup-${updateState.latest}.exe`;
-    if (String(updateState.assetName || '').toLowerCase() !== expectedAsset.toLowerCase()) {
+    // 远端资产名是统一后缀名（WorkDaddy-AI-Setup-…）或历史旧名
+    // （WorkDaddy-Setup-… / workdaddy-Setup-…），统一按本产品的前缀白名单核对产品与版本，
+    // 不能写死小写 packageName，否则旧式命名会被误判成别的产品。
+    const expectedSuffix = `Setup-${updateState.latest}.exe`.toLowerCase();
+    const assetNameLower = String(updateState.assetName || '').toLowerCase();
+    // 来自发布清单的安装包由清单按 profile 精确给出，改名后不依赖前缀白名单；
+    // 历史 Release（无清单）继续按前缀白名单核对。
+    const manifestMatch = updateState.assetFromManifest === true && updateState.assetProfileId === PROFILE.id;
+    const matchesProfileAsset = releaseAssetPrefixesFor(PROFILE.id)
+      .some((prefix) => assetNameLower === (prefix + '-' + expectedSuffix).toLowerCase()) || manifestMatch;
+    if (!matchesProfileAsset) {
       const error = new Error('安装包名称与目标 profile 或版本不一致');
       markAttemptFailure(error, 'artifact-identity');
       return Promise.reject(error);
@@ -26367,6 +26520,11 @@ function handleApi(req, res) {
             removeAutoCopySessionMember(DATA_DIR, row.lineageId, String(row.user_id || ''), String(row.id || ''));
           } catch (_) {}
         }
+        // 面板删除直接改会话库与消息文件，宿主自己的列表不会感知：WorkBuddy 走
+        // 官方 collection 刷新，CodeDaddy 重载 IDE workbench（扩展宿主 indexCache
+        // 不因外部写入 index.json 失效）。不刷新时删掉的会话仍留在宿主侧边栏里。
+        await refreshWorkBuddySessionList(String((currentAccount() || {}).uid || '').trim(), 'sessions-delete').catch(() => {});
+        try { reloadIdeWorkbenchWindows('sessions-delete'); } catch (_) {}
         await SESSION_SEARCH.initialize().catch(() => {});
         log(`[sessions-delete] 已删除 ${result.deleted} 个会话 DB + ${result.filesRemoved} 项文件 级联 ${cascaded} 保留断联副本 ${scope.kept.length}`);
         return json(res, 200, {

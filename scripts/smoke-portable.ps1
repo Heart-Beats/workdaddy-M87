@@ -74,7 +74,7 @@ function Stop-SmokeInstance([string]$DataDir, [int]$Port, $Process) {
 # 不经过 Out-String：它会按控制台缓冲区宽度折行，把长 JSON 折断。
 # 也不用 @(ConvertFrom-Json ...)：Windows PowerShell 5.1 把解析出的数组当单个对象
 # 输出，@() 包完只剩 1 项，四个产品会被读成一个。用 foreach 语句展开，5.1 与 7 一致。
-$productsJson = & node -e "const { BUILD_PRODUCTS } = require(process.argv[1]); console.log(JSON.stringify(Object.entries(BUILD_PRODUCTS).map(([id, p]) => ({ id, fileBase: p.fileBase, packageName: p.packageName }))))" (Join-Path $repoRoot 'scripts\profiles.js')
+$productsJson = & node -e "const { BUILD_PRODUCTS } = require(process.argv[1]); console.log(JSON.stringify(Object.entries(BUILD_PRODUCTS).map(([id, p]) => ({ id, fileBase: p.fileBase, packageName: p.packageName, assetPrefix: p.assetPrefix }))))" (Join-Path $repoRoot 'scripts\profiles.js')
 if ($LASTEXITCODE -ne 0) { throw '无法从 profiles.js 读取产品清单' }
 $products = @()
 foreach ($entry in (ConvertFrom-Json ((@($productsJson) -join "`n")))) { $products += $entry }
@@ -160,6 +160,7 @@ $index = 0
 
 foreach ($product in $products) {
   $base = [string]$product.fileBase
+  $assetPrefix = [string]$product.assetPrefix
   $profileId = [string]$product.id
   $uiPort = 47820 + $index
   $cdpPort = 9340 + $index
@@ -178,11 +179,18 @@ foreach ($product in $products) {
   }
 
   $zip = $null
-  if ($Version) {
-    $candidate = Join-Path $ReleaseDir ("{0}-Portable-{1}.zip" -f $base, $Version)
+  if ($Version -and $assetPrefix) {
+    # 现行发布资产名用统一后缀产品名（WorkDaddy-CN-Portable-<ver>.zip），
+    # 与包内 fileBase（WorkDaddy）不同，先按 assetPrefix 精确匹配。
+    $candidate = Join-Path $ReleaseDir ("{0}-Portable-{1}.zip" -f $assetPrefix, $Version)
     if (Test-Path -LiteralPath $candidate) { $zip = Get-Item -LiteralPath $candidate }
   }
+  if (-not $zip -and $assetPrefix) {
+    $zip = Get-ChildItem -LiteralPath $ReleaseDir -File -Filter ("{0}-Portable-*.zip" -f $assetPrefix) -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  }
   if (-not $zip) {
+    # 兼容历史 Release 的小写包名与旧产品名前缀目录。
     $zip = Get-ChildItem -LiteralPath $ReleaseDir -File -Filter ("{0}-Portable-*.zip" -f $base) -ErrorAction SilentlyContinue |
       Sort-Object LastWriteTime -Descending | Select-Object -First 1
   }
