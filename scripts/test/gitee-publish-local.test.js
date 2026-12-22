@@ -42,6 +42,10 @@ const ASSETS = [
   'WorkDaddy-AI-Portable-5.2.0.10.zip',
   'CodeDaddy-CN-Setup-5.2.0.10.exe',
   'CodeDaddy-CN-Portable-5.2.0.10.zip',
+  'WorkDaddy-Code-CN-Setup-5.2.0.10.exe',
+  'WorkDaddy-Code-CN-Portable-5.2.0.10.zip',
+  'WorkDaddy-Code-Setup-5.2.0.10.exe',
+  'WorkDaddy-Code-Portable-5.2.0.10.zip',
   'WorkDaddy_5.2.0.10_amd64.deb',
   'WorkDaddy_5.2.0.10_arm64.deb',
   'WorkDaddy-AI_5.2.0.10_amd64.deb',
@@ -106,8 +110,10 @@ test('参数解析与令牌来源', () => {
 
 test('GitHub Release 资产按构建矩阵核对齐全才允许发布', () => {
   const ok = planGiteeAssets({ release: fakeRelease(), version: VERSION, platforms: 'windows,macos' });
-  assert.equal(ok.names.length, 16);
+  assert.equal(ok.names.length, 20, 'Windows 16 个 + macOS 4 个 dmg');
   assert.ok(ok.names.includes('WorkDaddy-AI-Setup-5.2.0.10.exe'), '旧名别名包必须纳入');
+  assert.ok(ok.names.includes('WorkDaddy-Code-CN-Setup-5.2.0.10.exe'), '新品牌国内版别名必须纳入');
+  assert.ok(ok.names.includes('WorkDaddy-Code-Portable-5.2.0.10.zip'), '新品牌国际版别名必须纳入');
   assert.ok(ok.names.includes('workdaddy-5.2.0.10.dmg'), 'macOS dmg 必须纳入');
   assert.ok(!ok.names.some((name) => name.endsWith('.deb')), 'Linux deb 不能进 Gitee');
   assert.ok(!ok.names.includes(CHECKSUM_ASSET), '校验文件由本地按实际文件重新生成');
@@ -323,7 +329,7 @@ test('预演入口不要求令牌且不触发 Gitee 请求', async () => {
   });
   assert.equal(code, 0, errors.join('\n'));
   assert.ok(logs.some((line) => line.includes('预演 tag=' + TAG)));
-  assert.ok(logs.some((line) => line.includes('需从 GitHub 下载 16 个')));
+  assert.ok(logs.some((line) => line.includes('需从 GitHub 下载 20 个')));
   assert.equal(errors.length, 0);
 });
 

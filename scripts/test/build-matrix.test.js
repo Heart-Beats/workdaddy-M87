@@ -1,35 +1,53 @@
 'use strict';
 
-// 构建矩阵：四个产品 → 8 个主产物 + 4 个旧名别名。任何一次改名都必须
+// 构建矩阵：四个产品 → 8 个主产物 + 4 个旧名别名 + 4 个品牌别名。任何一次改名都必须
 // 同时更新客户端识别、安装器复制与发布校验，否则老用户会断更。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 
-const { checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES, LEGACY_ALIASES } = require('../check-build-matrix.js');
+const {
+  checkBuildMatrix, buildAssetNames, EXPECTED_PROFILES,
+  LEGACY_ALIASES, BRAND_ALIASES, ASSET_ALIASES,
+} = require('../check-build-matrix.js');
 const profiles = require('../profiles.js');
 
 const repoRoot = path.join(__dirname, '..', '..');
 
-test('四个产品与 12 个发布资产完全匹配', () => {
+test('四个产品与 16 个发布资产完全匹配', () => {
   const result = checkBuildMatrix();
   assert.equal(result.ok, true, result.errors.join('; '));
   assert.deepEqual(result.profiles.sort(), [...EXPECTED_PROFILES].sort());
-  assert.equal(result.assets.length, 12);
+  assert.equal(result.assets.length, 16, 'Windows 发布资产：8 主包 + 8 别名');
   assert.equal(result.linuxAssets.length, 8);
   assert.equal(result.macAssets.length, 4);
-  assert.equal(result.allAssets.length, 24);
-  assert.equal(new Set(result.allAssets).size, 24, '资产名不能重复');
+  assert.equal(result.allAssets.length, 28, '三平台 16 Windows + 8 Linux + 4 macOS');
+  assert.equal(new Set(result.allAssets).size, 28, '资产名不能重复');
+  assert.deepEqual(result.aliases, ASSET_ALIASES, '发布流程必须读取统一的别名映射');
 });
 
-test('AI/CN 必须同时产出新旧两套名字', () => {
+test('AI/CN 必须同时产出新旧两套名字，CodeDaddy 必须产出 WorkDaddy-Code 品牌别名', () => {
   const result = checkBuildMatrix({ version: '9.9.9.9' });
-  for (const alias of Object.values(LEGACY_ALIASES)) {
-    assert.ok(result.assets.includes(`${alias}-Setup-9.9.9.9.exe`), `${alias} Setup 别名缺失`);
-    assert.ok(result.assets.includes(`${alias}-Portable-9.9.9.9.zip`), `${alias} Portable 别名缺失`);
+  for (const aliases of Object.values(ASSET_ALIASES)) {
+    for (const alias of aliases) {
+      assert.ok(result.assets.includes(`${alias}-Setup-9.9.9.9.exe`), `${alias} Setup 别名缺失`);
+      assert.ok(result.assets.includes(`${alias}-Portable-9.9.9.9.zip`), `${alias} Portable 别名缺失`);
+    }
   }
   assert.deepEqual(Object.keys(LEGACY_ALIASES).sort(), ['codedaddycn', 'workdaddyai']);
+  assert.deepEqual(BRAND_ALIASES, { codedaddycn: 'WorkDaddy-Code-CN', codedaddy: 'WorkDaddy-Code' });
+  assert.deepEqual(ASSET_ALIASES, {
+    workdaddyai: ['WorkDaddy-AI'],
+    codedaddycn: ['CodeDaddy-CN', 'WorkDaddy-Code-CN'],
+    codedaddy: ['WorkDaddy-Code'],
+  });
+  // 品牌别名必须一一对应原主包：WorkDaddy-Code-CN 归 codebuddy-cn，WorkDaddy-Code 归 codebuddy-intl。
+  assert.ok(result.assets.includes('codedaddycn-Setup-9.9.9.9.exe'));
+  assert.ok(result.assets.includes('WorkDaddy-Code-CN-Setup-9.9.9.9.exe'));
+  assert.ok(result.assets.includes('codedaddy-Portable-9.9.9.9.zip'));
+  assert.ok(result.assets.includes('WorkDaddy-Code-Portable-9.9.9.9.zip'));
+  assert.ok(!result.assets.includes('WorkDaddy-Code-CN-Setup-9.9.9.9.zip'));
 });
 
 test('资产清单与 BUILD_PRODUCTS/packageNameFor 同源', () => {
@@ -40,7 +58,7 @@ test('资产清单与 BUILD_PRODUCTS/packageNameFor 同源', () => {
     assert.ok(names.includes(`${products[id].packageName}-Setup-1.2.3.exe`), `${id}: 缺少 Setup`);
     assert.ok(names.includes(`${products[id].packageName}-Portable-1.2.3.zip`), `${id}: 缺少 Portable`);
   }
-  assert.equal(names.length, 12);
+  assert.equal(names.length, 16);
 });
 
 test('非法版本直接判定失败，而不是产出半套资产', () => {

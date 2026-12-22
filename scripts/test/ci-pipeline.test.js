@@ -42,11 +42,11 @@ test('PR 会跑一次真实便携包构建并校验内容', () => {
   assert.match(workflow, /scripts\/profile-id\.txt/, '冒烟包必须写入 profile 标记');
 });
 
-test('发布前校验 12 个包、别名哈希与 ZIP 运行时文件', () => {
+test('发布前校验 16 个包、别名哈希与 ZIP 运行时文件', () => {
   assert.match(workflow, /Verify built packages and legacy aliases/);
-  assert.match(workflow, /期望 12 个发布资产/);
-  assert.match(workflow, /旧名别名与主包哈希不一致/);
-  assert.match(workflow, /\$zips\.Count -ne 6/, '4 个主包 + 2 个旧名别名 = 6 个便携包');
+  assert.match(workflow, /期望 16 个发布资产/);
+  assert.match(workflow, /别名与主包哈希不一致/);
+  assert.match(workflow, /\$zips\.Count -ne 8/, '4 个主包 + 4 个别名 = 8 个便携包');
   // 包内根入口已按 fileBase 改名，发布校验里写死 Start-WorkDaddy.cmd 会让
   // 另外三个产品必然报「缺少文件」。冒烟步骤只构建 workbuddy-cn，写死是对的，
   // 所以这里只检查发布校验这一段。
@@ -59,7 +59,7 @@ test('发布前校验 12 个包、别名哈希与 ZIP 运行时文件', () => {
   assert.match(publishZip, /Start-\$base\.cmd/, '必需清单必须按包名前缀推导');
   assert.match(publishZip, /\$profileMapJson[\s\S]*?BUILD_PRODUCTS/, '产品与 fileBase 的映射必须取自 profiles.js');
   assert.match(publishZip, /的 profile-id 是/, 'profile-id 内容必须与包名对应，防止装错产品');
-  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 24 个三平台安装包/);
+  assert.match(workflow, /SHA256SUMS\.txt 必须覆盖 28 个三平台安装包/);
 });
 
 test('发布流水线同时构建 Linux 与 macOS 安装包', () => {
@@ -97,7 +97,7 @@ test('macOS DMG 创建对 hdiutil Resource busy 抖动做有限重试', () => {
 
 test('发布后核对 Release 资产数量与名单', () => {
   assert.match(workflow, /Verify published release assets/);
-  assert.match(workflow, /应有 25 个资产（24 包 \+ SHA256SUMS）/);
+  assert.match(workflow, /应有 29 个资产（28 包 \+ SHA256SUMS）/);
   assert.match(workflow, /出现未登记资产/);
   assert.match(workflow, /GITHUB_STEP_SUMMARY/, '发布结果要写进 job summary');
 });
@@ -154,7 +154,7 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
   assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 149, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 151, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');

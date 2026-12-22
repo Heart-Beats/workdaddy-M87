@@ -9,11 +9,14 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { PACKAGE_NAMES, packageNameFor } = require('./profiles.js');
 
-// 历史 Release 仍在使用带连字符的资产名；新客户端必须能同时识别旧名，
-// 否则升级到 5.2.0.5 之后的版本时会报“没有适用安装包”。
-const LEGACY_ASSET_PREFIXES = {
+// 历史 Release 仍在使用带连字符的资产名；新客户端必须能同时识别旧名与
+// 品牌更名后的别名，否则升级到 5.2.0.5 之后的版本时会报“没有适用安装包”。
+// CodeBuddy CN / CodeBuddy 更名为 WorkBuddy Code CN / WorkBuddy Code 后，
+// 发布页同时提供 WorkDaddy-Code-CN-* / WorkDaddy-Code-* 同字节副本。
+const RELEASE_ASSET_PREFIXES = {
   workdaddyai: ['WorkDaddy-AI', 'WorkDaddyAI'],
-  codedaddycn: ['CodeDaddy-CN', 'CodeDaddyCN'],
+  codedaddycn: ['CodeDaddy-CN', 'CodeDaddyCN', 'WorkDaddy-Code-CN'],
+  codedaddy: ['WorkDaddy-Code'],
 };
 
 // Linux 安装包命名与 Windows/macOS 不同：<产品名>_<版本>_<架构>.deb。
@@ -105,7 +108,7 @@ function selectReleaseAsset(release, options) {
   const isDmg = opts.dmg === true;
   const suffix = isDmg ? '' : (opts.portable ? 'Portable' : 'Setup');
   const ext = isDmg ? 'dmg' : (opts.portable ? 'zip' : 'exe');
-  const prefixes = [packageName].concat(LEGACY_ASSET_PREFIXES[packageName] || []);
+  const prefixes = [packageName].concat(RELEASE_ASSET_PREFIXES[packageName] || []);
   const pattern = new RegExp(
     '^(?:' + prefixes.map(escapeRegExp).join('|') + ')-' +
     (isDmg ? '' : suffix + '-') + escapeRegExp(version) + '\\.' + ext + '$',

@@ -186,6 +186,36 @@ test('Windows release assets accept both current and legacy product names', () =
   assert.equal(selectReleaseAsset(dmgRelease, { profileId: 'workbuddy-ai', dmg: true }).name, 'workdaddyai-5.2.0.5.dmg');
 });
 
+test('Windows release assets recognize WorkBuddy Code brand aliases without cross-matching', () => {
+  const base = 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.15/';
+  const brandRelease = {
+    tag_name: 'v5.2.0.15',
+    assets: [
+      { name: 'WorkDaddy-Code-CN-Setup-5.2.0.15.exe', browser_download_url: base + 'WorkDaddy-Code-CN-Setup-5.2.0.15.exe' },
+      { name: 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip', browser_download_url: base + 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip' },
+      { name: 'WorkDaddy-Code-Setup-5.2.0.15.exe', browser_download_url: base + 'WorkDaddy-Code-Setup-5.2.0.15.exe' },
+      { name: 'WorkDaddy-Code-Portable-5.2.0.15.zip', browser_download_url: base + 'WorkDaddy-Code-Portable-5.2.0.15.zip' },
+    ],
+  };
+  assert.equal(selectReleaseAsset(brandRelease, { profileId: 'codebuddy-cn' }).name, 'WorkDaddy-Code-CN-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset(brandRelease, { profileId: 'codebuddy-cn', portable: true }).name, 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip');
+  assert.equal(selectReleaseAsset(brandRelease, { profileId: 'codebuddy-intl' }).name, 'WorkDaddy-Code-Setup-5.2.0.15.exe');
+  assert.equal(selectReleaseAsset(brandRelease, { profileId: 'codebuddy-intl', portable: true }).name, 'WorkDaddy-Code-Portable-5.2.0.15.zip');
+
+  // 前缀必须整段匹配：国际版不能抢国内版包，国内版也不能把 WorkDaddy-Code 当成自己的。
+  const swapped = {
+    tag_name: 'v5.2.0.15',
+    assets: [
+      { name: 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip', browser_download_url: base + 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip' },
+      { name: 'WorkDaddy-Code-Setup-5.2.0.15.exe', browser_download_url: base + 'WorkDaddy-Code-Setup-5.2.0.15.exe' },
+    ],
+  };
+  assert.equal(selectReleaseAsset(swapped, { profileId: 'codebuddy-cn' }), null, '国内版不能误选 WorkDaddy-Code Setup');
+  assert.equal(selectReleaseAsset(swapped, { profileId: 'codebuddy-intl', portable: true }), null, '国际版不能误选 WorkDaddy-Code-CN Portable');
+  assert.equal(selectReleaseAsset(swapped, { profileId: 'codebuddy-cn', portable: true }).name, 'WorkDaddy-Code-CN-Portable-5.2.0.15.zip');
+  assert.equal(selectReleaseAsset(swapped, { profileId: 'codebuddy-intl' }).name, 'WorkDaddy-Code-Setup-5.2.0.15.exe');
+});
+
 test('Linux release assets select the matching product and Debian architecture', () => {
   const base = 'https://github.com/M87shaonv/workdaddy-M87/releases/download/v5.2.0.8/';
   const release = {

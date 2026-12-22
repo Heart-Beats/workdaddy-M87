@@ -171,6 +171,11 @@ try {
   $buildProducts = ConvertFrom-Json ($buildProductJson -join "`n")
   $profileIds = @($buildProducts.PSObject.Properties.Name)
   if ($profileIds.Count -ne 4) { throw "构建矩阵必须恰好包含四种产品，实际为 $($profileIds.Count)。" }
+  # 别名映射与 check-build-matrix.js 同源：一个 packageName 可对应多组别名。
+  $aliasMapPath = (Join-Path $scriptsRoot 'check-build-matrix.js').Replace('\', '/')
+  $aliasMapJson = & $nodeCommand.Source -e "process.stdout.write(JSON.stringify(require('$aliasMapPath').ASSET_ALIASES))"
+  if ($LASTEXITCODE -ne 0) { throw '无法读取发布别名映射。' }
+  $aliasMap = ConvertFrom-Json ($aliasMapJson -join "`n")
 
   # Git Bash 探测统一复用 release-local.js 的 findGitBash：它会从 GIT_BASH_PATH、
   # 常见安装目录、PATH 中的 git.exe 逐级回推，并排除 WSL 的 System32\bash.exe。
@@ -224,15 +229,20 @@ try {
   New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
   $packages = @()
   $expectedPackages = @()
-  $legacyPrefixes = @{ 'workdaddyai' = 'WorkDaddy-AI'; 'codedaddycn' = 'CodeDaddy-CN' }
+  $aliasPrefixes = @{}
+  foreach ($aliasProperty in $aliasMap.PSObject.Properties) {
+    $aliasPrefixes[$aliasProperty.Name] = @($aliasProperty.Value | ForEach-Object { [string]$_ })
+  }
   foreach ($profile in $profileIds) {
     $packageName = $buildProducts.PSObject.Properties[$profile].Value.packageName
     $expectedPackages += "${packageName}-Setup-${Version}.exe"
     $expectedPackages += "${packageName}-Portable-${Version}.zip"
-    if ($legacyPrefixes.ContainsKey($packageName)) {
-      $legacyPrefix = $legacyPrefixes[$packageName]
-      $expectedPackages += "${legacyPrefix}-Setup-${Version}.exe"
-      $expectedPackages += "${legacyPrefix}-Portable-${Version}.zip"
+    if ($aliasPrefixes.ContainsKey($packageName)) {
+      foreach ($aliasPrefix in $aliasPrefixes[$packageName]) {
+        if (-not $aliasPrefix) { continue }
+        $expectedPackages += "${aliasPrefix}-Setup-${Version}.exe"
+        $expectedPackages += "${aliasPrefix}-Portable-${Version}.zip"
+      }
     }
     Invoke-WindowsZipBuild -Bash $bash -Profile $profile -ReleaseVersion $Version -CachedPython $PythonPath -GoExecutable $GoPath
     $packages += Invoke-WindowsInstallerBuild -Profile $profile -PackageName $packageName -ReleaseVersion $Version -Compiler $iscc
@@ -241,7 +251,7 @@ try {
     Where-Object { $_.Name -like "*-Setup-$Version.exe" -or $_.Name -like "*-Portable-$Version.zip" } |
     ForEach-Object { $_.Name })
   if ($actualPackages.Count -ne $expectedPackages.Count -or @(Compare-Object $expectedPackages $actualPackages).Count -ne 0) {
-    throw "发布产物必须与矩阵中的 Setup/Portable（含旧名别名）完全一致，实际: $($actualPackages -join ', ')"
+    throw "发布产物必须与矩阵中的 Setup/Portable（含旧名与品牌别名）完全一致，实际: $($actualPackages -join ', ')"
   }
 
   Write-Host "`n============================================================"

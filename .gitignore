@@ -58,6 +58,8 @@ measure-*.js
 # 便携包产物（由 build-win-zip.sh 生成，仓库内用 scripts/ 下的同名入口）
 /Start-WorkDaddy.cmd
 /Stop-WorkDaddy.cmd
+/Start-WorkDaddyAI.cmd
+/Stop-WorkDaddyAI.cmd
 /Start-CodeDaddyCN.cmd
 /Stop-CodeDaddyCN.cmd
 WorkDaddy.portable

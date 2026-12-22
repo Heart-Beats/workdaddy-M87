@@ -62,6 +62,10 @@ const ALL_ASSETS = [
   'WorkDaddy-AI-Portable-5.2.0.10.zip',
   'CodeDaddy-CN-Setup-5.2.0.10.exe',
   'CodeDaddy-CN-Portable-5.2.0.10.zip',
+  'WorkDaddy-Code-CN-Setup-5.2.0.10.exe',
+  'WorkDaddy-Code-CN-Portable-5.2.0.10.zip',
+  'WorkDaddy-Code-Setup-5.2.0.10.exe',
+  'WorkDaddy-Code-Portable-5.2.0.10.zip',
   'WorkDaddy_5.2.0.10_amd64.deb',
   'WorkDaddy_5.2.0.10_arm64.deb',
   'WorkDaddy-AI_5.2.0.10_amd64.deb',
@@ -104,9 +108,9 @@ test('Gitee 下载地址与 daemon 的更新口径逐字一致', () => {
 
 test('Windows 资产筛选只取本版本的 Setup/Portable 与校验文件', () => {
   const selected = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows' });
-  assert.equal(selected.uploads.length, 13, '12 个 Windows 资产加 SHA256SUMS.txt');
+  assert.equal(selected.uploads.length, 17, '16 个 Windows 资产加 SHA256SUMS.txt');
   const windows = selected.uploads.filter((name) => name !== CHECKSUM_ASSET);
-  assert.equal(windows.length, 12);
+  assert.equal(windows.length, 16);
   for (const name of windows) {
     assert.match(name, /-(?:Setup|Portable)-5\.2\.0\.10\.(?:exe|zip)$/i);
   }
@@ -122,7 +126,7 @@ test('Linux 与 macOS 平台可以单独开启', () => {
   const mac = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'macos' });
   assert.equal(mac.uploads.filter((name) => name.endsWith('.dmg')).length, 4);
   const all = selectAssets(ALL_ASSETS, { version: VERSION, platforms: 'windows,linux,macos' });
-  assert.equal(all.uploads.length, 25);
+  assert.equal(all.uploads.length, 29);
 });
 
 test('其它版本与未知文件不会被误传', () => {
@@ -152,13 +156,13 @@ test('全量镜像必然超配额，必须在传之前失败', () => {
 
   const windows = files.filter((file) => isManagedAssetName(file.name, VERSION) &&
     (file.name === CHECKSUM_ASSET || !file.name.endsWith('.deb')) && !file.name.endsWith('.dmg'));
-  assert.ok(assertBudget(windows) < 500 * 1024 * 1024, 'Windows 12 个资产必须落在 500MB 以内');
+  assert.ok(assertBudget(windows) < 600 * 1024 * 1024, 'Windows 16 个资产必须落在 600MB 以内');
 
-  // 现在的镜像范围：Windows 12 个加 macOS 4 个 dmg，必须还能通过预算校验。
+  // 现在的镜像范围：Windows 16 个加 macOS 4 个 dmg（约 876MB），必须仍在 900MB 预算内。
   const mirrored = files.filter((file) => isManagedAssetName(file.name, VERSION) && !file.name.endsWith('.deb'));
   const mirroredBytes = assertBudget(mirrored);
-  assert.ok(mirroredBytes > 600 * 1024 * 1024, 'Windows 加 macOS 合计应超过 600MB');
-  assert.ok(mirroredBytes < 800 * 1024 * 1024, 'Windows 加 macOS 合计必须留在 1GB 配额的安全区');
+  assert.ok(mirroredBytes > 800 * 1024 * 1024, 'Windows 加 macOS 合计应超过 800MB');
+  assert.ok(mirroredBytes < 900 * 1024 * 1024, 'Windows 加 macOS 合计必须留在 900MB 默认预算内');
 
   assert.throws(
     () => assertBudget([{ name: 'workdaddy-Portable-5.2.0.10.zip', size: 120 * 1024 * 1024 }]),
@@ -578,7 +582,7 @@ test('CI 发布链不再同步 Gitee，改由本地脚本上传', () => {
 test('脚本默认值说明配额取舍', () => {
   const source = readSource('scripts/gitee-release-sync.js');
   assert.match(source, /单仓库附件总量 1GB/, '必须写明 Gitee 配额事实');
-  assert.match(source, /1\.02GB/, '必须写明三平台全量超配额');
+  assert.match(source, /1\.16GB/, '必须写明三平台全量超配额');
   assert.match(source, /GITEE_TOKEN/, '令牌来源必须写明');
 });
 

@@ -10,7 +10,7 @@
 //
 // 流程：
 //   1. 等 CI 把 GitHub Release 发布完成后，在本机执行本脚本；
-//   2. 按版本调用 `scripts/build-win-release.ps1` 生成 release/windows 下的 12 个包；
+//   2. 按版本调用 `scripts/build-win-release.ps1` 生成 release/windows 下的 16 个包（含旧名与品牌别名）；
 //   3. 调用 `scripts/gitee-publish-local.js --asset-dir release/windows`：
 //      Windows 包直接复用刚构建的本地文件，macOS dmg 缺失时从 GitHub Release 并发下载。
 //
