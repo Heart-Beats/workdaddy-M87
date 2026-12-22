@@ -261,6 +261,42 @@ test('输入框灵感按钮：改灯泡图标、固定图标钮、无原生 titl
   assert.match(nativeSvg, /M12 3a6 6 0 0 0-3\.6 10\.8/, '线性灯泡图标');
 });
 
+test('CodeDaddy 原生灵感按钮悬浮时图标不偏移：静止与悬浮都按图标态居中', () => {
+  // 原生工具栏按钮多带 wbs-composer-native：旧版静止态被通用原生规则设成左对齐，
+  // 悬浮又被后出现的图标态 :hover 拉回居中，图标会横向跳一下。按真实 CSS 级联算赢家。
+  const rules = injectSource.match(/'[^'\n]*\{[^{}]*\}'/g) || [];
+  const classes = ['wbs-stash-inline', 'wbs-stash-icon-only', 'wbs-composer-native'];
+  function effectiveJustify(hover) {
+    let winner = null;
+    rules.forEach((quoted, order) => {
+      const text = quoted.slice(1, -1);
+      const brace = text.indexOf('{');
+      if (brace < 0) return;
+      const decl = /(?:^|;)justify-content\s*:\s*([^;!]+)(!important)?/.exec(text.slice(brace + 1, -1));
+      if (!decl) return;
+      for (const selector of text.slice(0, brace).split(',')) {
+        if (!selector.includes('wbs-stash-inline') && !selector.includes('wbs-composer-native')) continue;
+        const notClasses = Array.from(selector.matchAll(/:not\(\.([\w-]+)\)/g), (m) => m[1]);
+        const simple = selector.replace(/:not\([^)]*\)/g, '');
+        const selected = Array.from(simple.matchAll(/\.([\w-]+)/g), (m) => m[1]);
+        if (!selected.every((name) => classes.includes(name))) continue;
+        if (notClasses.some((name) => classes.includes(name))) continue;
+        if (simple.includes(':hover') && !hover) continue;
+        const important = !!decl[2];
+        const specificity = selected.length + notClasses.length + (simple.match(/:hover/g) || []).length;
+        if (!winner || (important && !winner.important) ||
+          (important === winner.important && (specificity > winner.specificity ||
+            (specificity === winner.specificity && order > winner.order)))) {
+          winner = { value: decl[1].trim(), important, specificity, order };
+        }
+      }
+    });
+    return winner && winner.value;
+  }
+  assert.equal(effectiveJustify(false), 'center', '静止时原生图标钮居中');
+  assert.equal(effectiveJustify(true), 'center', '悬浮时原生图标钮保持居中');
+});
+
 test('浮层无底部存入行，行内仅正文与发送/删除两个小图标按钮', () => {
   const markup = slice(injectSource, 'function inspPopMarkup() {', 'function positionInspPopover() {', 'inspPopMarkup');
   assert.match(markup, /id="wbs-insp-pop-list"/, '浮层列表容器');

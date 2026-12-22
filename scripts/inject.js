@@ -43233,7 +43233,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 灵感暂存图标按钮：固定 28px 仅图标，不随 hover 滑出文字（native 工具栏 24px）
     '.wbs-stash-inline.wbs-stash-icon-only,.wbs-stash-inline.wbs-stash-icon-only:hover{width:28px!important;min-width:28px;max-width:28px;padding:0 6px!important;justify-content:center;gap:0;border-radius:8px}',
     '.wbs-stash-inline.wbs-stash-icon-only .wbs-stash-txt{display:none!important}',
-    '.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native,.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native:hover{width:24px!important;min-width:24px!important;max-width:24px;height:24px!important;padding:0!important;border-radius:5px!important}',
+    '.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native,.wbs-stash-inline.wbs-stash-icon-only.wbs-composer-native:hover{width:24px!important;min-width:24px!important;max-width:24px;height:24px!important;padding:0!important;border-radius:5px!important;justify-content:center}',
     '.wbs-stash-inline.wbs-stash-icon-only.wbs-stash-inline-inline{position:static;left:auto;right:auto;top:auto}',
     // 灵感暂存：输入框灵感浮层行样式；仅当前会话、无来源会话标签与范围切换。
     '.wbs-insp-tip{font-size:12px;line-height:1.5;font-weight:400;color:var(--wb-icon-tertiary,#999);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:190px}',
