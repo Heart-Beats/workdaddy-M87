@@ -317,6 +317,8 @@ const {
   readAccountAutomations,
   readAccountAutomationsForDisplay,
   taskAccountUids: automationTaskAccountUids,
+  normalizeAccountScopeInput: automationNormalizeAccountScopeInput,
+  applyTaskAccountScopeForSave: applyAutomationTaskAccountScopeForSave,
   selectScheduledTaskAccount,
   isScheduledTask: automationIsScheduledTask,
   readAutomationSyncSettings,
@@ -17523,8 +17525,9 @@ function buildAutomationAccountContext(display) {
   // 却跑不了需要 token 的步骤。这里用 currentAccount 已经读到的记录字段判断，
   // 不再额外扫一遍 auth 目录。
   const degradedReason = account.degradedReason || '';
+  const accountUid = unknown ? '' : String(account.uid || '').trim();
   if (!unknown && !degradedReason) {
-    return { unknown: false, scoped: 0, reason: '', degraded: false, degradedReason: '', runnableScopedTasks: 0, blockedScopedTasks: 0 };
+    return { unknown: false, uid: accountUid, scoped: 0, reason: '', degraded: false, degradedReason: '', runnableScopedTasks: 0, blockedScopedTasks: 0 };
   }
   let runnableScopedTasks = 0;
   let blockedScopedTasks = 0;
@@ -17541,6 +17544,7 @@ function buildAutomationAccountContext(display) {
   }
   return {
     unknown,
+    uid: accountUid,
     scoped: unknown ? Number(display.scoped) || 0 : 0,
     runnableScopedTasks,
     blockedScopedTasks,
@@ -22020,7 +22024,7 @@ function buildAutomationSnapshot(raw = readAutomationRawSnapshot()) {
       builtinManaged: raw.markers[task.id] === true || raw.markers[task.id] && raw.markers[task.id].managed === true,
     })),
     runs: raw.runs,
-    accountContext: raw.accountContext || { unknown: false, scoped: 0, reason: '', degraded: false, degradedReason: '' },
+    accountContext: raw.accountContext || { unknown: false, uid: '', scoped: 0, reason: '', degraded: false, degradedReason: '' },
   };
 }
 
@@ -22893,7 +22897,13 @@ function handleApi(req, res) {
     return readBody(req).then((body) => {
       try {
         if (body && body.kind != null) throw new Error('任务包或索引不能作为本地任务执行');
-        const task = validateTask(body && body.task ? body.task : body, PROFILE.id);
+        const inputTask = body && body.task ? body.task : body;
+        const hasInputScope = !!(inputTask && typeof inputTask === 'object' && Object.prototype.hasOwnProperty.call(inputTask, AUTOMATION_ACCOUNT_SCOPE_KEY));
+        const hasBodyScope = !!(body && body !== inputTask && typeof body === 'object' && Object.prototype.hasOwnProperty.call(body, AUTOMATION_ACCOUNT_SCOPE_KEY));
+        const scopeInput = automationNormalizeAccountScopeInput(
+          hasInputScope ? inputTask[AUTOMATION_ACCOUNT_SCOPE_KEY] : hasBodyScope ? body[AUTOMATION_ACCOUNT_SCOPE_KEY] : undefined
+        );
+        const task = validateTask(inputTask, PROFILE.id);
         const allTasks = readAutomations(DATA_DIR);
         const currentUid = String((currentAccount() || {}).uid || '').trim();
         const index = allTasks.findIndex((item) => item.id === task.id && readAccountAutomations(DATA_DIR, currentUid).some((visible) => visible.id === item.id));
@@ -22912,9 +22922,7 @@ function handleApi(req, res) {
         if (sameIdIndex >= 0 && index < 0) throw new Error('任务 ID 已被其他账号使用');
         if (index >= 0 && !isSupportedTaskSchema(allTasks[index])) throw new Error('任务使用更新的协议 请升级 WorkDaddy 后再编辑');
         if (index < 0 && allTasks.length >= 200) throw new Error('自动化任务数量已达到上限');
-        const stored = index >= 0 && allTasks[index][AUTOMATION_ACCOUNT_SCOPE_KEY]
-          ? { ...task, [AUTOMATION_ACCOUNT_SCOPE_KEY]: allTasks[index][AUTOMATION_ACCOUNT_SCOPE_KEY] }
-          : index >= 0 ? task : scopeTaskToAccount(task, currentUid);
+        const stored = applyAutomationTaskAccountScopeForSave(task, index >= 0 ? allTasks[index] : null, currentUid, scopeInput);
         if (index >= 0) allTasks[index] = stored; else allTasks.unshift(stored);
         writeAutomations(DATA_DIR, allTasks);
         invalidateAutomationsCache();
