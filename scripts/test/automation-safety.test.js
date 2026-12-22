@@ -172,10 +172,20 @@ test('连续登录奖励领取任务结构合法，接口与每日闸门齐备�
   assert.match(raw, /"key": "growthStreakClaimDay"/, '必须用账号级状态记录当天已检查');
   assert.match(raw, /"scope": "account"/);
 
-  assert.match(daemonSource, /PROFILE\.capabilities\.growthDaily === true \? \['buddy-travel\.json', 'daily-account-checkin\.json', 'daily-growth-streak-claim\.json'\]/,
-    '成长任务必须由能力项驱动：只安装到具备 growthDaily 的 WorkDaddy 与 CodeDaddy CN，国际版不安装');
-  assert.doesNotMatch(daemonSource, /PROFILE\.id === 'workbuddy-cn' \|\| PROFILE\.id === 'codebuddy-cn' \? \['buddy-travel/,
-    '不能用产品 id 硬编码决定内置任务安装');
+  assert.match(daemonSource, /const presetFiles = builtinAutomationPresetFiles\(PROFILE\);/,
+    '内置模板名单必须由能力项计算，不能按产品 id 硬编码');
+  const { PROFILES } = require('../profiles.js');
+  assert.deepEqual(automation.builtinAutomationPresetFiles(PROFILES['workbuddy-cn']),
+    ['close-buddy-popups.json', 'buddy-travel.json', 'daily-account-checkin.json', 'daily-growth-streak-claim.json'],
+    'WorkDaddy 安装全部四个内置模板');
+  assert.deepEqual(automation.builtinAutomationPresetFiles(PROFILES['codebuddy-cn']),
+    ['close-buddy-popups.json', 'buddy-travel.json', 'daily-account-checkin.json', 'daily-growth-streak-claim.json'],
+    'CodeDaddy CN 安装全部四个内置模板');
+  assert.deepEqual(automation.builtinAutomationPresetFiles(PROFILES['workbuddy-ai']),
+    ['daily-account-checkin.json'],
+    'WorkBuddy AI 没有成长计划但已上线每日签到，只安装静默签到模板');
+  assert.deepEqual(automation.builtinAutomationPresetFiles(PROFILES['codebuddy-intl']), [],
+    'CodeDaddy 国际版既无签到也无成长服务，不安装任何内置模板');
   assert.match(injectSource, /"daily-growth-streak-claim": \{\s*"name": \["每日领取连续登录奖励"\],\s*"description": \["使用官方连续登录奖励接口/,
     'inject 内置任务文案必须包含该 id');
 });
@@ -217,7 +227,7 @@ test('签到与猫猫旅行任务带按账号每日闸门和请求冷却，重�
   assert.deepEqual(streakCooldown.values, ['{{runtime.time.epochMs}}', 1800000]);
 });
 
-test('内置任务默认开启，升级采用新定时，国产域名按产品改写', (t) => {
+test('内置任务默认开启，升级采用新定时，请求域名按产品改写', (t) => {
   const { installBuiltinTask } = require('../automation.js');
   const { PROFILES } = require('../profiles.js');
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-builtin-install-'));
@@ -255,6 +265,27 @@ test('内置任务默认开启，升级采用新定时，国产域名按产品�
     const preset = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'builtin', 'automations', name), 'utf8').replace(/^\uFEFF/, ''));
     assert.equal(preset.enabled, true, `${name} 必须默认开启`);
   }
+});
+
+test('WorkBuddy AI 首次分发每日签到模板时能越过旧清场标记并装上', (t) => {
+  const { installBuiltinTask, reAdmitBuiltinTask } = automation;
+  const { PROFILES } = require('../profiles.js');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-builtin-ai-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(__dirname, '..', 'builtin', 'automations', 'daily-account-checkin.json');
+  // 旧版本 builtinAutomations:false 启动清场后只留下托管标记，任务本体已被删。
+  fs.writeFileSync(path.join(root, 'automation-builtins.json'), JSON.stringify({
+    'daily-account-checkin': { managed: true, revision: 3, contentHash: 'old' },
+  }));
+  assert.equal(installBuiltinTask(root, file, PROFILES['workbuddy-ai']).status, 'skipped', '没有重新接纳时会被旧标记挡住');
+  assert.equal(reAdmitBuiltinTask(root, 'daily-account-checkin'), true, '任务本体不存在时清掉旧标记');
+  assert.equal(installBuiltinTask(root, file, PROFILES['workbuddy-ai']).status, 'installed');
+  const tasks = JSON.parse(fs.readFileSync(path.join(root, 'automations.json'), 'utf8'));
+  const task = tasks.find((item) => item.id === 'daily-account-checkin');
+  assert.ok(task && task.enabled === true, '签到模板装上后默认开启');
+  assert.equal(reAdmitBuiltinTask(root, 'daily-account-checkin'), false, '任务已存在时重新接纳不得动标记');
+  assert.match(daemonSource, /if \(PROFILE\.capabilities\.builtinAutomations === false\) \{\s*const raw = JSON\.parse[\s\S]{0,220}reAdmitBuiltinTask\(DATA_DIR/,
+    '启动流程必须在国际版安装预设前先清掉旧清场标记');
 });
 
 test('逐账号手动保活任务已下架，启动时清理旧副本且不再安装', () => {

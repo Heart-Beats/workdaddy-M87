@@ -33,6 +33,30 @@ test('官方成功和明确已签到才记为成功，失败不得记成功', ()
   ]) assert.equal(classifyCheckinResult(input).ok, false, JSON.stringify(input));
 });
 
+test('WorkBuddy AI 国际版签到：官方域名、重复领取与活动结束文案都按真实返回处理', () => {
+  const intlToken = tokenFor({ iss: 'https://www.workbuddy.ai/auth/realms/copilot' });
+  assert.equal(tokenIssuerOrigin(intlToken), 'https://www.workbuddy.ai');
+  assert.deepEqual(checkinEndpointsForToken(intlToken, { apiHost: 'https://www.workbuddy.ai', region: 'intl' }), [
+    'https://www.workbuddy.ai/billing/meter/daily-checkin',
+    'https://www.workbuddy.ai/v2/billing/meter/daily-checkin',
+  ]);
+  // 实测 WorkBuddy AI 5.12.5：首次领取 HTTP 200 + code 0；重复领取 HTTP 400 + code 10001。
+  const claimed = classifyCheckinResult({
+    httpOk: true, code: 0,
+    message: 'OK',
+  });
+  assert.equal(claimed.ok, true);
+  assert.equal(claimed.already, false);
+  const repeat = classifyCheckinResult({ httpOk: false, code: 10001, message: '今天已签到，请明天再来' });
+  assert.equal(repeat.ok, true, '国际版重复领取必须记为已签到成功');
+  assert.equal(repeat.already, true);
+  for (const message of ['Event ended', 'Check-in is disabled', 'not eligible', 'Activity expired']) {
+    const ended = classifyCheckinResult({ httpOk: false, code: 1002, message });
+    assert.equal(ended.ok, false, message);
+    assert.equal(ended.inactive, true, message);
+  }
+});
+
 test('token issuer 使用官方域名白名单，未知域名不发送凭据', () => {
   assert.equal(tokenIssuerOrigin(tokenFor({ iss: 'HTTPS://WWW.CODEBUDDY.CN/auth' })), 'https://www.codebuddy.cn');
   assert.equal(tokenIssuerOrigin(tokenFor({ iss: 'https://copilot.tencent.com/auth' })), 'https://copilot.tencent.com');
