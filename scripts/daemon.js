@@ -7011,7 +7011,8 @@ function healWorkBuddyTarget(binary, configuredTarget) {
     const healed = buildOfficialTargetFromBinary({
       binary: entry,
       profileId: PROFILE.id,
-      version: (configuredTarget && configuredTarget.version) || '',
+      // 版本由实际安装目录与 install-manifest.json 解析，不能沿用旧记录或启动桩版本。
+      version: '',
       platform: 'win32',
     });
     if (configuredTarget && configuredTarget.cdp) healed.cdp = configuredTarget.cdp;

@@ -239,6 +239,116 @@ function isOfficialBinaryName(profileId, processName) {
   return officialBinaryNames(profileId).some((candidate) => candidate.toLowerCase() === name);
 }
 
+function parseInstallVersion(value) {
+  const version = clean(value);
+  return /^\d+(?:\.\d+){1,3}$/.test(version) ? version : '';
+}
+
+function compareInstallVersions(a, b) {
+  const left = parseInstallVersion(a).split('.').map(Number);
+  const right = parseInstallVersion(b).split('.').map(Number);
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    const diff = (left[index] || 0) - (right[index] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+// 官方安装更新后版本落在 versions/<版本>/ 实体目录与 resources/install-manifest.json，
+// 安装根启动桩的文件版本不会跟着变。记录里的版本必须取实际安装版本，不能沿启动桩。
+function resolveOfficialInstallVersion(binary, options = {}) {
+  const platform = options.platform || process.platform;
+  const pathApi = platformPath(platform);
+  const fsImpl = options.fs || fs;
+  const text = clean(binary);
+  if (!text) return '';
+  // 可执行文件本身就在 versions/<版本>/ 下时，路径段就是实际版本。
+  const segments = text.split(/[\\/]+/).filter(Boolean);
+  for (let index = segments.length - 2; index >= 0; index -= 1) {
+    if (segments[index].toLowerCase() !== 'versions') continue;
+    const fromPath = parseInstallVersion(segments[index + 1]);
+    if (fromPath) return fromPath;
+  }
+  const versionsDir = pathApi.join(pathApi.dirname(text), 'versions');
+  let entries = [];
+  try { entries = fsImpl.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { return ''; }
+  const versions = (Array.isArray(entries) ? entries : [])
+    .filter((entry) => {
+      if (typeof entry === 'string') return true;
+      if (!entry || typeof entry.name !== 'string') return false;
+      return typeof entry.isDirectory === 'function' ? entry.isDirectory() : true;
+    })
+    .map((entry) => parseInstallVersion(typeof entry === 'string' ? entry : entry.name))
+    .filter(Boolean)
+    .sort(compareInstallVersions);
+  if (!versions.length) return '';
+  const latestDir = versions[versions.length - 1];
+  try {
+    const manifest = JSON.parse(fsImpl.readFileSync(
+      pathApi.join(versionsDir, latestDir, 'resources', 'install-manifest.json'), 'utf8'
+    ));
+    const manifestVersion = parseInstallVersion(manifest && (manifest.appVersion || manifest.version));
+    if (manifestVersion) return manifestVersion;
+  } catch (_) { /* 清单不可读时退回版本目录名 */ }
+  return latestDir;
+}
+
+// 官方进程名同时覆盖安装根启动桩与 versions/<版本>/ 下的 Electron 实体进程，
+// 消费方直接读 target.processNames 时也不能漏掉真正持有窗口与 CDP 的 -app 进程。
+function mergeProcessNames(names) {
+  const seen = new Set();
+  const result = [];
+  for (const raw of names) {
+    const name = clean(raw);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(name);
+  }
+  return result.slice(0, 4);
+}
+
+function officialTargetProcessNames(binary, profileId, platform, existing = []) {
+  const pathApi = platformPath(platform);
+  const selected = pathApi.basename(clean(binary));
+  if (!selected) return mergeProcessNames(existing);
+  if (!isOfficialBinaryName(profileId, selected)) return mergeProcessNames([selected, ...existing]);
+  return mergeProcessNames([...officialBinaryNames(profileId), selected, ...existing]);
+}
+
+// 读取官方目标时校正与实际安装不一致的版本与进程名；返回变更字段，不直接写盘。
+function refreshOfficialTargetFields(target, options = {}) {
+  if (!target || target.clientType !== 'official') return null;
+  const platform = options.platform || process.platform;
+  const profileId = clean(target.profileId || target.profile);
+  if (!CUSTOM_PROFILES.has(profileId)) return null;
+  const binary = clean(target.binary || target.executable || target.path);
+  if (!binary || !isAbsolute(binary, platform)) return null;
+  const next = { ...target };
+  let changed = false;
+  if (!options.skipVersion) {
+    const actualVersion = resolveOfficialInstallVersion(binary, { platform, fs: options.fs });
+    if (actualVersion && actualVersion !== clean(target.version)) {
+      next.version = actualVersion;
+      changed = true;
+    }
+  }
+  const existing = Array.isArray(target.processNames)
+    ? target.processNames
+    : (target.processName ? [target.processName] : []);
+  const expectedNames = officialTargetProcessNames(binary, profileId, platform, existing);
+  const currentKey = existing.map((name) => clean(name).toLowerCase()).join('\n');
+  const expectedKey = expectedNames.map((name) => name.toLowerCase()).join('\n');
+  if (expectedNames.length && currentKey !== expectedKey) {
+    next.processNames = expectedNames;
+    delete next.processName;
+    changed = true;
+  }
+  return changed ? next : null;
+}
+
 // 官方 profile 的固定数据路径：数据根由 profile 决定，认证文件优先 5.13 的新位置
 // （<dataRoot>/auth/<文件> 存在或留有 .migrated 标记），否则沿用旧 CodeBuddyExtension
 // 认证目录。与 profiles.js 共用同一份 profile 默认值。
@@ -495,14 +605,15 @@ function buildOfficialTargetFromBinary(options = {}) {
   }
   const paths = officialProfilePaths(profileId, { ...options, platform });
   const defaults = officialProfileDefaults(profileId);
+  const actualVersion = resolveOfficialInstallVersion(binary, { ...options, platform }) || clean(options.version);
   return validateTarget({
     schemaVersion: 1,
     clientType: 'official',
     profileId,
     binary,
-    version: clean(options.version),
+    version: actualVersion,
     lockVersion: false,
-    processNames: [pathApi.basename(binary)],
+    processNames: officialTargetProcessNames(binary, profileId, platform),
     dataRoot: paths.dataRoot,
     authFile: paths.authFile,
     sessionDb: paths.sessionDb,
@@ -530,40 +641,49 @@ function readWorkBuddyTarget({
   const configuredProfile = target && clean(target.profileId || target.profile);
   if (configuredProfile && profileId && configuredProfile !== clean(profileId)) return emptyTarget(true, 'file');
   if (target && (target.schemaVersion || target.processName || target.processNames || target.dataRoot || target.apiHost || target.cdp)) {
-    const merged = { ...target };
+    // 旧版本把官方客户端误写成企业版 target 时，按实际数据根原地自愈并尽力写回。
+    const healed = healMisclassifiedEnterpriseTarget({ ...target }, {
+      env, platform, home, localAppData, xdgDataHome,
+    });
+    const healedTarget = healed ? { ...target, ...healed } : { ...target };
+    // 官方目标记录与自更新后的实际安装对齐；环境变量覆盖不是持久配置，不据此改写文件。
+    // 一致时返回 null，不重复写盘。
+    const envOverride = !!(envBinary || envVersion);
+    const refreshed = envOverride ? null : refreshOfficialTargetFields(healedTarget, { platform });
+    const persisted = refreshed ? { ...healedTarget, ...refreshed } : healedTarget;
+    // 环境变量只覆盖本次读取结果；写回磁盘的 persisted 始终只来自文件本身。
+    const merged = { ...persisted };
     if (envBinary) {
       merged.binary = envBinary;
       merged.processNames = inferredProcessNames(envBinary, platform);
       delete merged.processName;
     }
     if (envVersion) merged.version = envVersion;
-    // 旧版本把官方客户端误写成企业版 target 时，按实际数据根原地自愈并尽力写回。
-    const healed = healMisclassifiedEnterpriseTarget(merged, {
-      env, platform, home, localAppData, xdgDataHome,
-    });
-    if (healed) {
-      Object.assign(merged, healed);
-      if (dataDir) {
-        try {
-          writeWorkBuddyTarget({
-            dataDir,
-            profileId: clean(profileId) || healed.profileId,
-            target: healed,
-            platform,
-          });
-        } catch (_) { /* 写回失败不影响本次读取 */ }
-      }
-    }
     // 读取须容忍跨平台目标：Windows 管理机上可能读出为 macOS 客户端写入的
     // target（进程名非 .exe），按当前平台严格校验会误报；先按当前平台尝试，
     // 失败则按另一平台校验，仅平台相关约束（.exe / 绝对路径形态）被放宽。
-    try {
-      return { ...validateTarget(merged, { platform }), configured: true, source: envBinary ? 'environment' : 'file' };
-    } catch (error) {
-      const fallbackPlatform = platform === 'win32' ? 'darwin' : 'win32';
-      if (fallbackPlatform === platform) throw error;
-      return { ...validateTarget(merged, { platform: fallbackPlatform }), configured: true, source: envBinary ? 'environment' : 'file' };
+    const validateOnAnyPlatform = (candidate) => {
+      try {
+        return { target: validateTarget(candidate, { platform }), platform };
+      } catch (error) {
+        const fallbackPlatform = platform === 'win32' ? 'darwin' : 'win32';
+        if (fallbackPlatform === platform) throw error;
+        return { target: validateTarget(candidate, { platform: fallbackPlatform }), platform: fallbackPlatform };
+      }
+    };
+    const validated = validateOnAnyPlatform(merged).target;
+    if (dataDir && (healed || refreshed)) {
+      try {
+        const stored = validateOnAnyPlatform(persisted);
+        writeWorkBuddyTarget({
+          dataDir,
+          profileId: clean(profileId) || stored.target.profileId,
+          target: stored.target,
+          platform: stored.platform,
+        });
+      } catch (_) { /* 写回失败不影响本次读取 */ }
     }
+    return { ...validated, configured: true, source: envBinary ? 'environment' : 'file' };
   }
   if (envBinary) return { configured: true, binary: envBinary, version: envVersion, source: 'environment' };
   if (!target) return emptyTarget();
@@ -688,6 +808,9 @@ module.exports = {
   officialBinaryNames,
   officialProfileDefaults,
   officialProfilePaths,
+  officialTargetProcessNames,
+  refreshOfficialTargetFields,
+  resolveOfficialInstallVersion,
   resolveFromConfig,
   readWorkBuddyTarget,
   removeWorkBuddyTarget,
