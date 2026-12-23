@@ -132,7 +132,7 @@ daddy 小窗（深色 / 浅色）：
 
 ## 许可与声明
 
-项目沿用 **GNU Affero General Public License v3.0 or later** 许可，原始许可与版权声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)，AGPL 全文见 [LICENSE.AGPL-3.0.txt](LICENSE.AGPL-3.0.txt)。界面指标参考 agy-capsule、wb-capsule 等开源项目，详情见 [NOTICE](NOTICE)。
+项目沿用 **GNU Affero General Public License v3.0 or later** 许可，AGPL 全文见 [LICENSE](LICENSE) 与 [LICENSE.AGPL-3.0.txt](LICENSE.AGPL-3.0.txt)，原上游许可声明与第三方归属见 [NOTICE](NOTICE)。界面指标参考 agy-capsule、wb-capsule 等开源项目，详情见 [NOTICE](NOTICE)。
 
 本项目为非商业开源项目，安装包与源码免费提供，不销售安装包或商业授权。与官方无隶属关系，相关商标与资源归其权利人所有，请自行评估使用风险并遵守服务条款。
 
