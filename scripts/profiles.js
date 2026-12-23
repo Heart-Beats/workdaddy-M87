@@ -108,7 +108,7 @@ const PROFILES = {
     authFile: workbuddyAiPaths.authFile,
     sessionDb: workbuddyAiPaths.sessionDb,
     // 模型配置文件：国际版用 ~/.workbuddy-ai/models.json，国内版用 ~/.workbuddy/models.json，
-    // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
+    // 两者独立（勿改共用）。此路径属于目标记录字段，用于识别企业版/自定义目标。
     modelsFile: workbuddyAiPaths.modelsFile,
     apiHost: workbuddyAiDefaults.apiHost,
     hostAuthHosts: ['www.workbuddy.ai', 'www.codebuddy.ai'],
@@ -562,29 +562,6 @@ function getProfile(id = process.env.WBSWITCH_PROFILE || 'workbuddy-cn', options
 
 function listProfiles() { return Object.values(PROFILES).map((p) => ({ ...p, capabilities: { ...p.capabilities }, targetHints: [...p.targetHints] })); }
 
-function listInstalledModelSources(activeId) {
-  const active = PROFILES[activeId];
-  return Object.keys(PROFILES)
-    .filter((id) => id !== activeId)
-    .map((id) => PROFILES[id])
-    .map((profile) => {
-      const installed = fs.existsSync(profile.appPath);
-      const available = fs.existsSync(profile.modelsFile);
-      // 防御：仅当两端模型文件实际指向同一路径时才视为共享（正常情况
-      // CN/AI 各用各的 models.json，可互相导入；若未来某端路径缺失需容错）
-      const shared = !!(active && active.modelsFile && profile.modelsFile &&
-        path.resolve(active.modelsFile) === path.resolve(profile.modelsFile));
-      return {
-        profileId: profile.id,
-        name: profile.name,
-        modelsFile: profile.modelsFile,
-        installed,
-        available,
-        shared,
-      };
-    });
-}
-
 function profileDataDir(profile, configured) {
   if (configured) return configured;
   if (profile.id === 'workbuddy-cn') return sharedDataDir();
@@ -596,6 +573,6 @@ module.exports = {
   BUILD_PLUGIN_DIR, BUILD_PLUGIN_FILES,
   PACKAGE_NAMES, packageNameFor, ASSET_PREFIXES, assetPrefixFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
-  applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir,
+  applyWorkBuddyTarget, getProfile, listProfiles, profileDataDir, sharedDataDir,
   resolveWorkBuddyAuthFile,
 };
