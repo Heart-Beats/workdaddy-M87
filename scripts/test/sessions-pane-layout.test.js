@@ -34,28 +34,43 @@ test('组头不渲染可见 / 总数计数，折叠三角排在最前', () => {
   assert.doesNotMatch(code, /data-sess-part="group-count"/, '组头不能再拼计数节点');
   assert.doesNotMatch(code, /groupCountText/, '计数变量不能留着当死代码');
   assert.match(code, /var groupToggleHtml = arr\.length \? sessGroupToggle\(groupKey, groupExpandedNow\) : ''/, '有会话的组常驻折叠三角');
-  assert.match(code, /groupToggleHtml \+\s*\n?\s*\(batch/, '折叠三角必须排在组头最前');
+  assert.match(code, /groupToggleHtml \+\s*'<span class="wbs-sess-group-name">/, '折叠三角必须排在组名之前');
 });
 
-test('批量操作整块移除，导出与删除下放到行和组头', () => {
-  // 批量条 入口、全选、已选 N、同步、导出、删除、取消）整块拆掉：
-  // 一条会话的同步走行内胶囊与连接图，导出/删除走行尾与组头。
-  assert.doesNotMatch(injectSource, /id="wbs-sess-batchbar"/, '批量条容器必须移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-batch"/, '批量操作入口必须移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-check-all"/, '全选按钮跟着批量条一起移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-batch-count"/, '已选 N 计数跟着移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-copy"/, '批量同步按钮移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-export"/, '批量导出按钮移除');
-  assert.doesNotMatch(injectSource, /id="wbs-sess-delete"/, '批量删除按钮移除');
-  // 行尾顺序：连接胶囊 → 导出 → 删除 → 大小。
+test('批量选择回到概要行，选择后可批量导出和删除，旧的批量操作条不恢复', () => {
+  // 入口是概要行的「批量选择」按钮，进入后组头 / 行尾出勾选框，概要行右侧出现导出与删除。
+  // 批量同步按钮已移除：批量动作组只有导出、删除、退出选择。
+  assert.doesNotMatch(injectSource, /id="wbs-sess-batchbar"/, '旧批量条容器不能回来');
+  assert.doesNotMatch(injectSource, /id="wbs-sess-check-all"/, '旧批量条全选按钮不能回来');
+  assert.doesNotMatch(injectSource, /<button[^>]*id="wbs-sess-copy"[^>]*>同步<\/button>/, '批量模式不再放同步按钮');
+  assert.match(injectSource, /id="wbs-sess-export"[^>]*title="导出所选会话"[^>]*hidden>' \+ EXPORT_ICON \+ '<\/button>/, '概要行要有默认隐藏的批量导出图标按钮');
+  assert.match(injectSource, /id="wbs-sess-delete"[^>]*title="删除所选会话"[^>]*hidden>' \+\s*'<svg[^']*polyline points="3 6 5 6 21 6"/, '概要行要有默认隐藏的批量删除垃圾桶图标按钮');
+  // 两个动作只放图标：固定 26px 方形、无左右内边距；删除仅悬浮时转红。
+  assert.match(injectSource, /\.wbs-sess-status \.wbs-sess-batchicon\{width:26px;padding:0\}/, '图标按钮为 26px 方形');
+  assert.doesNotMatch(injectSource, /\.wbs-sess-batchdel\{color:#d84a4a/, '删除图标平时保持普通图标色');
+  assert.match(injectSource, /\.wbs-sess-status \.wbs-sess-batchdel:hover:not\(:disabled\)\{color:#d84a4a/, '删除图标仅悬浮时转红');
+  assert.match(injectSource, /id="wbs-sess-batch"[^>]*aria-pressed="false">批量选择<\/button>/, '概要行要有批量选择按钮');
+  // 选择模式显隐与置灰：进入后显示，未选中时禁用。
+  assert.match(injectSource, /ex\.hidden = !sessionsState\.batchMode;/, '导出按钮跟随批量模式显隐');
+  assert.match(injectSource, /dl\.hidden = !sessionsState\.batchMode;/, '删除按钮跟随批量模式显隐');
+  assert.match(injectSource, /ex\.disabled = !n \|\|/, '未选中时导出置灰');
+  assert.match(injectSource, /dl\.disabled = !n;/, '未选中时删除置灰');
+  // 导出与删除沿用统一入口：导出弹窗 + 两级删除确认。
+  assert.match(injectSource, /openSessionExportDialog\(ids, ''\)/, '导出走统一导出弹窗');
+  assert.match(injectSource, /openDeleteModal\(ids\)/, '批量删除走两级确认');
+  // 行尾顺序：连接胶囊 → 导出 → 删除 → 大小 → 勾选框（仅批量模式）。
   const rowStart = injectSource.indexOf("(batch ? '' : sessLinkControl('session'");
   assert.ok(rowStart > 0, '行尾渲染必须可定位');
-  const row = injectSource.slice(rowStart, rowStart + 260);
+  const row = injectSource.slice(rowStart, rowStart + 420);
   assert.match(row, /sessLinkControl\('session'[\s\S]*sessRowExport\(s\) \+ sessRowDelete\(s\)/, '行尾顺序为 连接 → 导出 → 删除');
-  // 组头：连接 → 导出 → 删除 → 大小 → 最近活动。
+  assert.ok(row.indexOf('wbs-sess-size') < row.indexOf('wbs-sess-check'), '勾选框必须落在会话行最右');
+  // 组头：连接 → 导出 → 删除 → 大小 → 最近活动 → 勾选框（仅批量模式）。
   assert.match(injectSource, /workspaceLink \+ sessGroupExport\(groupKey, 'workspace'\) \+ sessGroupDelete\(groupKey, 'workspace'\)/, '工作区组头要有导出与删除');
-  assert.match(injectSource, /sessGroupExport\(taskKey, 'task'\) \+ sessGroupDelete\(taskKey, 'task'\) \+ sessGroupSize\(tasks\)/, '任务组头同样给导出与删除');
+  assert.match(injectSource, /sessGroupExport\(taskKey, 'task'\) \+ sessGroupDelete\(taskKey, 'task'\)/, '任务组头同样给导出与删除');
   assert.match(injectSource, /sessGroupSize\(arr\)/, '工作区组头要有大小合计');
+  const headStart = injectSource.indexOf('groupToggleHtml +');
+  const head = injectSource.slice(headStart, injectSource.indexOf("'</div>'", headStart));
+  assert.ok(head.indexOf('sessGroupActivity(arr)') < head.indexOf('class="wbs-ws-check"'), '工作区勾选框必须落在组头最右');
   // 概要与分组的删除都走同一个预览 + token 路径，不新增后端接口。
   assert.match(injectSource, /function openDeleteModal\(/, '删除必须仍走两级确认');
 });
@@ -71,10 +86,20 @@ test('概要行最左是全局折叠三角，只报会话数与总大小', () =>
   assert.match(status, /id="wbs-sess-fold"[^>]*aria-expanded="true"/, '折叠按钮落在概要行');
   assert.match(status, /class="wbs-sess-grouptoggle wbs-sess-fold"/, '与组头共用同一个按钮类');
   assert.match(status, /viewBox="0 0 16 16"[\s\S]{0,320}M3\.6 6 8 10\.4 12\.4 6/, '图标与组头同一条三角路径');
-  // 顺序：折叠按钮在最左，统计文字在其后。
+  // 顺序：折叠按钮在最左，统计文字其后，批量选择按钮在最右。
   assert.ok(status.indexOf('wbs-sess-fold') < status.indexOf('wbs-sess-count'), '折叠按钮必须排在统计前面');
-  // 概要保持常驻：不再是 hidden，也不被批量模式顶掉（批量条已移除）。
+  assert.ok(status.indexOf('wbs-sess-count') < status.indexOf('id="wbs-sess-batch"'), '批量选择按钮排在统计之后');
+  // 概要保持常驻：不再是 hidden，批量模式下也不能消失（退出按钮在这里）。
   assert.doesNotMatch(status, /<div class="wbs-sess-status" hidden>/, '概要行不能默认隐藏');
+  assert.match(injectSource, /if \(statusRow\) statusRow\.hidden = false;/, '进入批量后概要行必须保留');
+  assert.match(injectSource, /statusRow\.hidden = !countEl\.innerHTML;/, '状态行只在没有统计内容时隐藏');
+  assert.match(status, /wbs-sess-actiongrp[\s\S]*id="wbs-sess-export"[\s\S]*id="wbs-sess-delete"[\s\S]*id="wbs-sess-batch"/, '批量动作组依次为导出、删除、批量选择');
+  assert.doesNotMatch(status, /id="wbs-sess-copy"/, '动作组不放同步按钮');
+  assert.match(injectSource, /\.wbs-sess-status \.wbs-sess-actiongrp\{[^']*margin-left:auto/, '动作组靠右');
+  // 按钮右缘与下方列表内容右缘对齐：滚动条占位由 syncSessStatusRail 扣掉。
+  assert.match(injectSource, /function syncSessStatusRail\(\)/, '要有概要行右缘对齐函数');
+  assert.match(injectSource, /statusRow\.style\.paddingRight = gutter \? gutter \+ 'px' : ''/, '按列表滚动条占位内收');
+  assert.match(injectSource, /syncSessStatusRail\(\);/, '渲染后同步对齐');
 
   const summary = injectSource.slice(injectSource.indexOf('    function updateSessionSummary(countEl) {'), injectSource.indexOf('    function isSharedPoolEnabledUI() {'));
   assert.match(summary, /共 <strong>' \+ sessionCopyCountText/, '要报会话数');
@@ -82,6 +107,7 @@ test('概要行最左是全局折叠三角，只报会话数与总大小', () =>
   assert.doesNotMatch(summary, /已连接/, '不再报已连接数量');
   assert.match(summary, /共享池已开启/, '共享池开启时给状态标签');
   assert.match(summary, /只保留单份存储/, '共享池开启时说明单份存储');
+  assert.match(summary, /wbs-sess-batch-count/, '批量选择时概要行显示已选数量');
   // 分隔不用圆点等特殊字符。
   assert.doesNotMatch(injectSource, /content:"·"/, '概要行不能再用圆点分隔符');
 });
