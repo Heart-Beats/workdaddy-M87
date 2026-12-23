@@ -2472,9 +2472,25 @@ function createFabQuietMode(options) {
     var height = fab.offsetHeight * 0.5;
     var right = parseFloat(fab.style.right) || 22;
     var bottom = parseFloat(fab.style.bottom) || 22;
-    var edge = options.rightEdge ? options.rightEdge() : win.innerWidth;
-    return { width: width, height: height, right: right - (win.innerWidth - edge), edge: edge,
-      left: win.innerWidth - right - width, centerY: win.innerHeight - bottom - height / 2 };
+    var side = options.dockSide ? options.dockSide() : 'right';
+    var bounds = options.bounds ? options.bounds() : { left: 0, right: win.innerWidth };
+    var edge = side === 'left' ? bounds.left : bounds.right;
+    var left = win.innerWidth - right - width;
+    var rightX = left + width;
+    // inset: 机器人距所贴会话区边缘的距离（停靠时为 FAB_EDGE_GAP）。
+    var inset = side === 'left' ? left - edge : edge - rightX;
+    return { width: width, height: height, side: side, edge: edge, left: left, right: rightX,
+      bottom: bottom, inset: inset, centerY: win.innerHeight - bottom - height / 2 };
+  }
+  function applyQuietGeometry() {
+    var box = geometry();
+    // 贴右边时向右收出，贴左边时向左收出；只露头部 4px，多余部分由 clip 收起。
+    var shift = box.inset + box.width / 2 + box.height / 2 - 4;
+    fab.style.setProperty('--wbs-fab-quiet-shift', (box.side === 'left' ? -shift : shift) + 'px');
+    // A chat edge inside the window cannot rely on viewport clipping.
+    // Convert the overflow back to the robot's unscaled coordinates.
+    fab.style.setProperty('--wbs-fab-quiet-clip', Math.max(0, box.width + box.height - 8) + 'px');
+    fab.classList.toggle('is-dock-left', box.side === 'left');
   }
   function cancel() {
     if (timer !== null) clearTimeout(timer);
@@ -2489,12 +2505,7 @@ function createFabQuietMode(options) {
     timer = setTimeout(function () {
       timer = null;
       if (!alive || near || (fab.classList.contains('hidden') || fab.classList.contains('is-area-hidden')) || options.isDragging() || fab.contains(doc.activeElement)) return;
-      var box = geometry();
-      // 左转后头顶朝左：头部只露 4px，多余部分由下方 clip 收起。
-      fab.style.setProperty('--wbs-fab-quiet-shift', (box.right + box.width / 2 + box.height / 2 - 4) + 'px');
-      // A chat edge inside the window cannot rely on viewport clipping.
-      // Convert the overflow back to the robot's unscaled coordinates.
-      fab.style.setProperty('--wbs-fab-quiet-clip', Math.max(0, box.width + box.height - 8) + 'px');
+      applyQuietGeometry();
       fab.classList.add('is-quiet');
     }, IDLE_MS);
   }
@@ -2503,8 +2514,10 @@ function createFabQuietMode(options) {
     var box = geometry();
     var docked = fab.classList.contains('is-quiet');
     // 停靠时只响应露出的头部附近；恢复后扩大保活范围，方便移向按钮点击。
-    var next = event.clientX >= (docked ? box.edge - 18 : box.left - 24) && event.clientX <= box.edge + 4 &&
-      Math.abs(event.clientY - box.centerY) <= box.width / 2 + (docked ? 12 : 24);
+    var next = box.side === 'left'
+      ? event.clientX >= box.edge - 4 && event.clientX <= (docked ? box.edge + 18 : box.right + 24)
+      : event.clientX >= (docked ? box.edge - 18 : box.left - 24) && event.clientX <= box.edge + 4;
+    next = next && Math.abs(event.clientY - box.centerY) <= box.width / 2 + (docked ? 12 : 24);
     if (next !== near) { near = next; wake(); }
   }, { capture: true, passive: true });
   options.listen(win, 'pointerout', function (event) {
@@ -2520,6 +2533,10 @@ function createFabQuietMode(options) {
   wake();
   return {
     wake: wake,
+    refresh: function () {
+      fab.classList.toggle('is-dock-left', (options.dockSide ? options.dockSide() : 'right') === 'left');
+      if (fab.classList.contains('is-quiet')) applyQuietGeometry();
+    },
     isEnabled: function () { return enabled; },
     setEnabled: function (value) {
       enabled = !!value;
@@ -18172,7 +18189,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     scheduleForkButtons();
     setBuildTimeout(wrapQueueReorder, 800);
 
-    // ===== 悬浮按钮位置：拖动时可在窗口内移动，释放后水平吸附右边 =====
+    // ===== 悬浮按钮位置：水平限制在会话区内，松手吸附最近一侧，侧栏开合同步贴边 =====
     var fabPosPending = false;
     var fabDrag = null;
     var fabDragMoved = false;
@@ -18180,11 +18197,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var fabSnapTimer = null;
     var FAB_DRAG_THRESHOLD = 6;
     var FAB_EDGE_GAP = 22;
-    // 机器人属于整个窗口，不属于会话区：默认落在视口右下角，拖动范围也是整个
-    // 视口，可以拖到屏幕任意边缘。v4 之前把锚点与夹取绑到会话区矩形，机器人被
-    // 局限在对话窗口内，够不到顶栏、侧栏与其它屏幕边缘（回归）。
-    // v3 记录的 bottom 是会话区参照下的偏移，语义已变，这里换键丢弃。
+    // 机器人水平只能停在会话区内（不遮挡左/右侧栏），松手吸附会话区左缘或右缘；
+    // 垂直方向仍可在整个窗口内移动。侧栏开合会改变会话区边界，锚点随边界重算。
     var FAB_POSITION_KEY = 'wbs-fab-bottom-v4-' + PROFILE_ID;
+    var FAB_SIDE_KEY = 'wbs-fab-side-v1-' + PROFILE_ID;
     var FAB_RETIRED_POSITION_KEYS = [
       'wbs-fab-bottom-v3-' + PROFILE_ID,
       'wbs-fab-bottom-v2-' + PROFILE_ID,
@@ -18193,6 +18209,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function fabPositionKey() {
       return FAB_POSITION_KEY;
+    }
+
+    function readFabDockSide() {
+      try {
+        return localStorage.getItem(FAB_SIDE_KEY) === 'left' ? 'left' : 'right';
+      } catch (_) { return 'right'; }
+    }
+
+    var fabDockSide = readFabDockSide();
+
+    function rememberFabDockSide(side) {
+      fabDockSide = side === 'left' ? 'left' : 'right';
+      try { localStorage.setItem(FAB_SIDE_KEY, fabDockSide); } catch (_) {}
+      return fabDockSide;
     }
 
     function readFabBottom() {
@@ -18215,8 +18245,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return null;
     }
 
-    function fabAnchorOffsets() {
-      return { right:FAB_EDGE_GAP, bottom:FAB_EDGE_GAP };
+    function fabConversationBounds() {
+      var left = 0, right = window.innerWidth;
+      try {
+        var area = WBS_COMPAT.findConversationArea(document);
+        if (area && area.rect) {
+          if (area.rect.left > 0 && area.rect.left < right) left = area.rect.left;
+          if (area.rect.right > left && area.rect.right < right) right = area.rect.right;
+        }
+      } catch (_) {}
+      return { left: left, right: right };
+    }
+
+    function fabAnchorOffsets(width, side) {
+      var bounds = fabConversationBounds();
+      var dockSide = side === 'left' || side === 'right' ? side : fabDockSide;
+      var w = Number(width) > 0 ? Number(width) : 41;
+      // 元素以右下角为缩放原点：贴右缘时 style.right = 侧栏宽 + 22；
+      // 贴左缘要让视觉左缘距会话区左缘 22px，style.right = innerWidth - 左缘 - 22 - 视觉宽。
+      var right = dockSide === 'left'
+        ? window.innerWidth - bounds.left - FAB_EDGE_GAP - w
+        : window.innerWidth - bounds.right + FAB_EDGE_GAP;
+      return { right: right, side: dockSide, bottom: FAB_EDGE_GAP };
     }
 
     function clampFabBottom(bottom, height) {
@@ -18227,16 +18277,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return Math.max(floor, Math.min(max, Number(bottom) || floor));
     }
 
-    function clampFabRight(right, width) {
-      var floor = FAB_EDGE_GAP;
-      var max = Math.max(floor, window.innerWidth - width - FAB_EDGE_GAP);
+    function clampFabRight(right, width, bounds) {
+      // 水平夹在会话区内（左右各留 FAB_EDGE_GAP），不遮挡左右侧栏；垂直不分栏。
+      var area = bounds && typeof bounds.left === 'number' && typeof bounds.right === 'number'
+        ? bounds : fabConversationBounds();
+      var w = Number(width) > 0 ? Number(width) : 41;
+      var floor = window.innerWidth - area.right + FAB_EDGE_GAP;
+      var max = window.innerWidth - area.left - FAB_EDGE_GAP - w;
+      if (max < floor) max = floor;
       return Math.max(floor, Math.min(max, Number(right) || floor));
     }
 
     function applyFabPosition(fab, right, bottom) {
       if (!fab) return;
       var rect = fab.getBoundingClientRect();
-      var nextRight = clampFabRight(right, rect.width || 52);
+      var bounds = fabConversationBounds();
+      var nextRight = clampFabRight(right, rect.width || 52, bounds);
       var nextBottom = clampFabBottom(bottom, rect.height || 32);
       fab.style.position = 'fixed';
       fab.style.left = 'auto';
@@ -18263,6 +18319,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function ensureFabAnchorObserver() {
       var nodes = [], anchor = readFabAnchorNode();
       var seeds = [anchor].concat(Array.from(document.querySelectorAll('.detail-panel-container')));
+      try {
+        // 侧栏开合主要改会话区自身宽度，把会话区骨架也纳入观察才能及时重算锚点。
+        var fabArea = WBS_COMPAT.findConversationArea(document);
+        if (fabArea && fabArea.element) seeds.push(fabArea.element);
+      } catch (_) {}
       seeds.forEach(function (seed) {
         for (var node = seed; node && node !== document.body; node = node.parentElement) {
           if (nodes.indexOf(node) < 0) nodes.push(node);
@@ -18308,9 +18369,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (changed && fabQuietMode) fabQuietMode.wake();
       if (areaHidden || fab.classList.contains('hidden')) return;
       if (fabDrag) return;
-      var anchor = fabAnchorOffsets();
+      var rect = fab.getBoundingClientRect();
+      var anchor = fabAnchorOffsets(rect.width || 52);
       var saved = readFabBottom();
       applyFabPosition(fab, anchor.right, saved == null ? anchor.bottom : saved);
+      if (fabQuietMode && typeof fabQuietMode.refresh === 'function') fabQuietMode.refresh();
     }
     setBuildTimeout(scheduleFabPos, 600); // 首屏定位
 
@@ -34773,6 +34836,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         else document.documentElement.removeAttribute('data-wbs-panel-open');
       } catch (_e) {}
       fab.classList.toggle('hidden', open); // 打开时隐藏按钮
+      // 面板打开期间机器人不参与定位（侧栏/会话区可能已变），关闭后立即按当前会话区边界重排。
+      if (!open) scheduleFabPos();
       if (typeof automationStop !== 'undefined' && automationStop && typeof automationStopState !== 'undefined') {
         automationStop.hidden = open || !automationStopState.runId;
         if (!automationStop.hidden) syncAutomationStopPosition();
@@ -34852,14 +34917,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (e && e.stopPropagation) e.stopPropagation();
         var rect = fab.getBoundingClientRect();
         var bottom = clampFabBottom(window.innerHeight - rect.bottom, rect.height || 32);
-        // 释放后水平吸附回右边，垂直位置保留。
+        // 释放后水平吸附回最近的会话区边缘（左或右），垂直位置保留。
+        var side = fabDockSide;
+        if (fabDragMoved) {
+          var bounds = fabConversationBounds();
+          var centerX = rect.left + rect.width / 2;
+          side = centerX > (bounds.left + bounds.right) / 2 ? 'right' : 'left';
+          rememberFabDockSide(side);
+        }
         if (fabSnapTimer !== null) {
           clearTimeout(fabSnapTimer);
           fabSnapTimer = null;
         }
         fab.classList.remove('is-dragging');
         fab.classList.add('is-snapping');
-        applyFabPosition(fab, fabAnchorOffsets().right, bottom);
+        applyFabPosition(fab, fabAnchorOffsets(rect.width || 52, side).right, bottom);
         syncAutomationStopPosition();
         try { localStorage.setItem(fabPositionKey(), String(Math.round(bottom))); } catch (_) {}
         fabDrag = null;
@@ -34880,10 +34952,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       fab: fab, window: window, document: document, listen: listen,
       storage: localStorage, settingKey: 'wbs-fab-auto-dock-' + PROFILE_ID,
       isDragging: function () { return !!fabDrag; },
-      rightEdge: function () {
-        var area = WBS_COMPAT.findConversationArea(document);
-        return area && area.rect ? area.rect.right : window.innerWidth;
-      },
+      dockSide: function () { return fabDockSide; },
+      bounds: fabConversationBounds,
     });
     registerDisposer(fabQuietMode.destroy);
     setupFabDrag();
@@ -42427,6 +42497,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-fab.is-quiet .click{transform:rotate(-90deg)}',
     '.wbs-fab.is-quiet .wbs-fab-health-dot{visibility:hidden}',
     '.wbs-fab.is-quiet .wbs-fab-antenna,.wbs-fab.is-quiet .wbs-fab-antenna-dot{visibility:hidden}',
+    '.wbs-fab.is-quiet.is-dock-left{clip-path:inset(-100px -100px -100px var(--wbs-fab-quiet-clip,0px))}',
+    '.wbs-fab.is-quiet.is-dock-left .click{transform:rotate(90deg)}',
     '.wbs-fab .button:focus-visible{outline:3px solid var(--wb-accent-blue,#4f86ff);outline-offset:5px}',
     '@media(prefers-reduced-motion:reduce){.wbs-fab,.wbs-fab .click{transition:none!important}.wbs-fab .eye,.wbs-fab .wbs-robot-cutout{animation:none!important;transition:none!important}}',
     '.wbs-fab.is-dragging{cursor:grabbing;transition:none !important}',

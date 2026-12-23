@@ -5,8 +5,8 @@
 // 1) daddy 小窗钉住后曾被压到 z-index:9000，低于宿主顶栏
 //    #workbuddy-menubar-container 的 10000，于是小窗顶部被窗口按钮盖住。
 //    钉住只表示常显，层级仍必须在宿主之上、又低于本面板与模型菜单。
-// 2) 机器人拖动边界曾被绑到会话区矩形，机器人被局限在对话窗口里，
-//    够不到屏幕边缘。锚点与夹取必须回到整个视口。
+// 2) 机器人水平活动范围限制在会话区内（不遮挡左右侧栏），松手吸附会话区左缘或右缘；
+//    侧栏开合改变会话区边界时锚点随之重算。垂直方向仍可在整个窗口内移动。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -35,7 +35,14 @@ function fabPositionApi(overrides) {
   const sandbox = {
     PROFILE_ID: 'workbuddy-cn',
     window: { innerWidth: 1707, innerHeight: 912 },
-    localStorage: { getItem() { return null; }, removeItem() {} },
+    localStorage: {
+      getItem(key) {
+        if (/wbs-fab-side/.test(key) && opts.side) return opts.side;
+        return null;
+      },
+      setItem() {},
+      removeItem() {},
+    },
     Math,
     Number,
     isFinite,
@@ -52,8 +59,9 @@ function fabPositionApi(overrides) {
     },
     WBS_COMPAT: {
       findConversationArea() {
-        // 故意给一个比视口小、且四周都留边的会话区，模拟侧栏/详情面板展开。
-        return { rect: { left: 300, right: 1300, top: 120, bottom: 780 }, kind: 'main' };
+        // 默认给一个比视口小、且四周都留边的会话区，模拟侧栏/详情面板展开。
+        if ('area' in opts) return typeof opts.area === 'function' ? opts.area() : opts.area;
+        return { element: null, rect: { left: 300, right: 1300, top: 120, bottom: 780 }, kind: 'main' };
       },
     },
   };
@@ -85,25 +93,100 @@ test('钉住的小窗必须压在宿主顶栏之上，又低于本面板与模�
   assert.equal(z, 2147483000, '钉住层级与小窗基础层一致，既高于宿主又不抢面板');
 });
 
-test('机器人锚点是整个视口的右下角，不随会话区偏移', () => {
+test('机器人可吸附会话区左右两缘，不进入左右侧栏', () => {
   const fab = fabPositionApi();
+  // 默认贴右缘：会话区右缘 1300，视口 1707，右边距 = 407 + 22。
   const anchor = fab.fabAnchorOffsets();
-  assert.equal(anchor.right, 22);
+  assert.equal(anchor.right, 1707 - 1300 + 22);
+  assert.equal(anchor.side, 'right');
   assert.equal(anchor.bottom, 22);
+  // 贴左缘：会话区左缘 300，视觉宽 41，style.right = 1707 - 300 - 22 - 41，
+  // 换算回视觉左缘正好在会话区左缘内缩 22px。
+  const width = 41;
+  const leftAnchor = fab.fabAnchorOffsets(width, 'left');
+  assert.equal(leftAnchor.side, 'left');
+  assert.equal(leftAnchor.right, 1707 - 300 - 22 - width);
+  assert.equal(1707 - leftAnchor.right - width, 300 + 22);
+  // 上次停在左侧时，默认锚点也回到左侧。
+  const parkedLeft = fabPositionApi({ side: 'left' });
+  assert.equal(parkedLeft.fabAnchorOffsets(width).side, 'left');
+  assert.equal(parkedLeft.fabAnchorOffsets(width).right, 1707 - 300 - 22 - width);
+  // 会话区满宽时两缘各自贴视口边缘内缩 22px。
+  const full = fabPositionApi({ area: { element: null, rect: { left: 0, right: 1707, top: 0, bottom: 912 } } });
+  assert.equal(full.fabAnchorOffsets().right, 22);
+  assert.equal(full.fabAnchorOffsets(width, 'left').right, 1707 - 22 - width);
+  // 没有会话区（首页/登录页）或会话区无矩形时退化为视口边界。
+  assert.equal(fabPositionApi({ area: null }).fabAnchorOffsets().right, 22);
+  assert.equal(fabPositionApi({ area: { element: null, rect: null } }).fabAnchorOffsets().right, 22);
 });
 
-test('机器人可拖到屏幕四边，不被会话区矩形限制', () => {
+test('侧栏开合时会话区骨架进入锚点观察，宽度变化可触发重算', () => {
+  const start = injectSource.indexOf('    var fabAnchorObserver = null;');
+  const end = injectSource.indexOf('    function positionFab() {');
+  assert.ok(start > 0 && end > start, '锚点观察函数必须可单独切片');
+  const body = { id: 'body' };
+  const app = { id: 'app', parentElement: body };
+  const parent = { id: 'parent', parentElement: app };
+  const panel = { id: 'panel', parentElement: parent };
+  const shell = { id: 'shell', parentElement: parent };
+  const observed = [];
+  const sandbox = {
+    Array,
+    document: {
+      body,
+      querySelectorAll(selector) {
+        return selector === '.detail-panel-container' ? [panel] : [];
+      },
+    },
+    WBS_COMPAT: {
+      findConversationArea() {
+        return { element: shell, rect: { left: 0, right: 1000, top: 0, bottom: 700 } };
+      },
+    },
+    readFabAnchorNode() { return null; },
+    scheduleFabPos() {},
+    registerDisposer() {},
+    ResizeObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(node) { observed.push(node); }
+      disconnect() {}
+    },
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(
+    injectSource.slice(start, end) + '\nthis.__ensure = ensureFabAnchorObserver;',
+    sandbox,
+    { filename: 'fab-anchor-observer.extracted.js' }
+  );
+  sandbox.__ensure();
+  assert.ok(observed.includes(shell), '会话区骨架必须被观察');
+  assert.ok(observed.includes(panel), '详情面板祖先链仍被观察');
+  assert.notEqual(observed.length, 0);
+  const firstCount = observed.length;
+  sandbox.__ensure();
+  assert.equal(observed.length, firstCount, '观察对象未变化时不重复重建');
+});
+
+test('机器人水平限制在会话区内不遮挡侧栏，垂直仍可用满视口', () => {
   const fab = fabPositionApi();
   const w = 52, h = 32, gap = 22;
-  // 右缘：right 下界是视口边距，机器人能贴到屏幕右缘。
-  assert.equal(fab.clampFabRight(-999, w), gap, '能贴屏幕右缘');
-  // 左缘：right 上界按视口宽度算，机器人能越过会话区左边界贴到屏幕左缘。
-  assert.equal(fab.clampFabRight(9999, w), 1707 - w - gap, '能越过会话区贴屏幕左缘');
-  // 底缘与顶缘同理，上界不受会话区 top 限制。
+  // 默认会话区 left 300 / right 1300：右缘下界 1707-1300+22=429、左缘上界 1707-300-22-52=1333。
+  assert.equal(fab.clampFabRight(-999, w), 429, '右边界停在会话区右缘内缩 22px');
+  assert.equal(fab.clampFabRight(9999, w), 1333, '左边界停在会话区左缘内缩 22px');
+  // 会话区边缘随侧栏开合变化时，夹取边界跟着变化。
+  const rightSidebarOpen = fabPositionApi({ area: { element: null, rect: { left: 300, right: 1000, top: 0, bottom: 912 } } });
+  assert.equal(rightSidebarOpen.clampFabRight(-999, w), 1707 - 1000 + gap);
+  // 没有会话区时按视口夹取，仍能贴屏幕边缘。
+  const noArea = fabPositionApi({ area: null });
+  assert.equal(noArea.clampFabRight(-999, w), gap);
+  assert.equal(noArea.clampFabRight(9999, w), 1707 - w - gap);
+  // 垂直方向仍可用满视口，不受会话区 top 限制。
   assert.equal(fab.clampFabBottom(-999, h), gap, '能贴屏幕底缘');
-  assert.equal(fab.clampFabBottom(9999, h), 912 - h - gap, '能越过会话区贴屏幕顶缘');
-  // 会话区矩形（left 300 / top 120）如果还在生效，left 上界会是 1707-300-52-22=1333、
-  // top 上界会是 912-120-32-22=738，上面的断言就会失败。
+  assert.equal(fab.clampFabBottom(9999, h), 912 - h - gap, '能贴屏幕顶缘');
 });
 
 test('工作台顶部菜单栏是 DOM 安全区，避让高度取菜单栏下沿', () => {
@@ -160,11 +243,82 @@ test('小窗夹取与落点应用都读原生标题栏避让带', () => {
   assert.match(keepSlice, /Math\.max\(8, nativeTitlebarInset\(\)\)/, '内容上移时也不越过标题栏带');
 });
 
-test('机器人不再把会话区节点当作锚点观察对象', () => {
+test('静息吸边在左侧贴边时向左镜像收出，靠近左缘可展开', () => {
+  const start = injectSource.indexOf('function createFabQuietMode(options) {');
+  const end = injectSource.indexOf('// Keep the decision logic independent');
+  assert.ok(start > 0 && end > start, '静息吸边函数必须可单独切片');
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(...names) { names.forEach((name) => set.add(name)); },
+      remove(...names) { names.forEach((name) => set.delete(name)); },
+      contains(name) { return set.has(name); },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (set.has(name)) set.delete(name); else set.add(name);
+        } else if (force) set.add(name); else set.delete(name);
+      },
+    };
+  }
+  function setup(side, rightStyle) {
+    const styleProps = {};
+    const timers = [];
+    const handlers = {};
+    const fab = {
+      offsetWidth: 82,
+      offsetHeight: 64,
+      style: { right: rightStyle, bottom: '22px', setProperty(key, value) { styleProps[key] = value; } },
+      classList: makeClassList(),
+      contains() { return false; },
+    };
+    const sandbox = {
+      Math,
+      Number,
+      parseFloat,
+      setTimeout(fn) { timers.push(fn); return timers.length; },
+      clearTimeout() {},
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      injectSource.slice(start, end) + '\nthis.__createQuiet = createFabQuietMode;',
+      sandbox,
+      { filename: 'fab-quiet-mode.extracted.js' }
+    );
+    const quiet = sandbox.__createQuiet({
+      fab,
+      window: { innerWidth: 1707, innerHeight: 912 },
+      document: { activeElement: null },
+      listen(target, type, fn) { handlers[type] = (handlers[type] || []).concat(fn); },
+      storage: { getItem() { return '1'; }, setItem() {} },
+      settingKey: 'wbs-fab-auto-dock-test',
+      isDragging() { return false; },
+      dockSide() { return side; },
+      bounds() { return { left: 300, right: 1300 }; },
+    });
+    assert.equal(timers.length, 1, '闲置后应排入吸边定时器');
+    timers.pop()();
+    return { fab, styleProps, handlers, quiet };
+  }
+  // 左侧停靠：会话区左缘 300，视觉宽 41，style.right = 1707-300-22-41 = 1344。
+  const left = setup('left', '1344px');
+  assert.equal(left.fab.classList.contains('is-quiet'), true);
+  assert.equal(left.fab.classList.contains('is-dock-left'), true, '左侧吸边需标记镜像样式');
+  assert.equal(left.styleProps['--wbs-fab-quiet-shift'], '-54.5px', '左侧向左收出');
+  // 鼠标靠近会话区左缘时展开。
+  left.handlers.pointermove[0]({ pointerType: 'mouse', clientX: 302, clientY: 912 - 22 - 16 });
+  assert.equal(left.fab.classList.contains('is-quiet'), false, '靠近左缘必须展开');
+  // 右侧停靠：会话区右缘 1300，style.right = 1707-1300+22 = 429。
+  const right = setup('right', '429px');
+  assert.equal(right.fab.classList.contains('is-quiet'), true);
+  assert.equal(right.fab.classList.contains('is-dock-left'), false);
+  assert.equal(right.styleProps['--wbs-fab-quiet-shift'], '54.5px', '右侧向右收出');
+});
+
+test('锚点节点读取保持空实现，不依赖会话区矩形', () => {
   assert.doesNotMatch(
     injectSource.slice(
       injectSource.indexOf('    function readFabAnchorNode() {'),
-      injectSource.indexOf('    function fabAnchorOffsets() {')
+      injectSource.indexOf('    function fabConversationBounds() {')
     ),
     /findConversationArea/,
     '锚点读取不得再依赖会话区'
