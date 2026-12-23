@@ -4823,6 +4823,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ' 旧版文件可留空': ' (may be left blank for older files)', '密码不能为空 请妥善保管': 'Password cannot be empty; keep it safe.',
     '展开': 'Expand', '共': 'Total', '条 ': ' (', '备份': 'Backup',
     '无可同步的目标账号 已排除会话所属账号': 'No target accounts to sync to (the session owner account is excluded)',
+    '已选会话来自 {n} 个账号 属于目标账号的会话会自动跳过': 'Selected sessions come from {n} accounts. Sessions already in the target account are skipped automatically.',
+    '跳过 {n} 个已在目标账号的会话': 'Skipped {n} session(s) already in the target account',
     '删除后会话将从列表中移除 该账号下的本地消息文件将被永久删除 此操作不可恢复': 'The sessions are removed from the list and their local message files are permanently deleted; this cannot be undone.',
     '删除后会话将从列表中移除 本账号的会话及同步到其他账号的同源会话和本地消息文件都将被永久删除 此操作不可恢复': 'The sessions are removed from the list. These sessions and their synced counterparts in other accounts (local message files) are permanently deleted; this cannot be undone.',
     '清理已删除': 'Clean deleted',
@@ -31834,13 +31836,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (sessionsPane.__wbsCopyReqSerial !== reqSerial) return;
         var accts = (d && d.accounts) || [];
         var curUid = (d && d.current && d.current.uid) || '';
-        // 选中会话当前所属账号（复制到原账号无意义，排除）
-        var ownerUids = {};
+        // 多账号同步：只有全部选中会话都属于同一个账号时，该账号才没有可同步
+        // 内容（复制到原账号会被服务端跳过）。跨账号勾选时每个账号都能承接其他
+        // 账号的会话，不能把所有所属账号整组排除，否则多账号全选后没有目标可选；
+        // 属于目标账号的那几条由服务端按 skipped 计数跳过。
+        var selectedRows = [];
         sessionsState.list.forEach(function (s) {
-          if (ids.indexOf(s.id) !== -1 && s.user_id) ownerUids[s.user_id] = true;
+          if (ids.indexOf(s.id) !== -1) selectedRows.push(s);
         });
-        if (!Object.keys(ownerUids).length && curUid) ownerUids[curUid] = true; // 兜底：无归属信息时排除当前账号
-        var targets = accts.filter(function (a) { return !ownerUids[a.uid]; });
+        var ownerUids = {};
+        var ownersComplete = selectedRows.length > 0;
+        selectedRows.forEach(function (s) {
+          var owner = String(s.user_id || '').trim();
+          if (owner) ownerUids[owner] = true; else ownersComplete = false;
+        });
+        var ownerList = Object.keys(ownerUids);
+        var excludedUid = ownersComplete && ownerList.length === 1 ? ownerList[0] : '';
+        if (!ownerList.length && curUid) excludedUid = curUid; // 兜底：选中会话都没有归属信息时排除当前账号
+        var targets = accts.filter(function (a) { return a.uid !== excludedUid; });
         if (!targets.length) {
           body.innerHTML = '<div class="wbs-empty">无可同步的目标账号 已排除会话所属账号</div>';
         } else {
@@ -31849,7 +31862,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             targets.map(function (a) {
               return '<option value="' + escAttr(a.uid) + '">' + esc(resolveAccountLabel(a, a.uid)) + '</option>';
             }).join('') +
-            '</select>';
+            '</select>' +
+            (ownerList.length > 1
+              ? '<div class="wbs-sess-copy-note">' + esc('已选会话来自 {n} 个账号 属于目标账号的会话会自动跳过'.replace('{n}', String(ownerList.length))) + '</div>'
+              : '');
           okBtn.disabled = false;
         }
         okBtn.onclick = function () {
@@ -31871,7 +31887,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var folder = String(s.cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
               return folder !== currentWorkspaceName;
             });
+            var skippedCount = Number(result && result.skipped) || 0;
             toast(sessionCopySummaryText(result) +
+              (skippedCount > 0 ? ' ' + ('跳过 {n} 个已在目标账号的会话'.replace('{n}', String(skippedCount))) : '') +
               (crossWorkspace && (Number(result && result.copied) || 0) > 0
                 ? ' 跨工作区会话请在对应项目窗口的历史中查看' : ''), false, root);
             showSessModal(false);
