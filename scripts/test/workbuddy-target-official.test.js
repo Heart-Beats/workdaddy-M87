@@ -67,7 +67,7 @@ test('configureFromInstaller 把 WorkBuddy-app.exe 写成官方客户端且不�
   }
   assert.equal(saved.clientType, 'official');
   assert.equal(saved.binary, binary);
-  assert.deepEqual(saved.processNames, ['WorkBuddy-app.exe']);
+  assert.deepEqual(saved.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
   assert.equal(saved.dataRoot, path.win32.join(home, '.workbuddy'));
   assert.equal(saved.sessionDb, path.win32.join(home, '.workbuddy', 'workbuddy.db'));
 
@@ -92,7 +92,7 @@ test('configureFromInstaller 把 WorkBuddy-app.exe 写成官方客户端且不�
     process.stdout.write = originalWrite;
   }
   assert.equal(stub.clientType, 'official');
-  assert.deepEqual(stub.processNames, ['WorkBuddy.exe']);
+  assert.deepEqual(stub.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
 });
 
 test('buildOfficialTargetFromBinary 接受 WorkBuddy-app.exe / WorkBuddy.exe 并固定 profile 数据根', (t) => {
@@ -207,7 +207,7 @@ test('readWorkBuddyTarget 修复写坏的 enterprise target 并写回 target 文
   assert.deepEqual(read.targetHints, ['workbuddy']);
   assert.equal(read.binary, binary);
   assert.equal(read.version, '5.13.2');
-  assert.deepEqual(read.processNames, ['WorkBuddy-app.exe', 'WorkBuddyApp.exe']);
+  assert.deepEqual(read.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe', 'WorkBuddyApp.exe']);
   assert.deepEqual(read.cdp, { mode: 'argument', port: 9222 });
 
   const written = JSON.parse(fs.readFileSync(path.join(dataDir, 'workbuddy-target.json'), 'utf8'));
@@ -385,4 +385,197 @@ test('默认数据根没有 workbuddy.db 时不改写 enterprise target', (t) =>
   assert.equal(read.sessionDb, pathApi.join(wrongRoot, 'workbuddy.db'));
   assert.equal(read.capabilities.accounts, false);
   assert.equal(fs.readFileSync(file, 'utf8'), content);
+});
+
+function fakeOfficialInstall(t, { manifestVersion = '', versionDirs = ['5.13.2'] } = {}) {
+  const installRoot = tempDir(t, 'wd-official-install-root-');
+  for (const version of versionDirs) {
+    const versionDir = pathApi.join(installRoot, 'versions', version);
+    if (manifestVersion) {
+      touch(pathApi.join(versionDir, 'resources', 'install-manifest.json'),
+        JSON.stringify({ appVersion: manifestVersion === version ? version : manifestVersion }));
+    }
+    touch(pathApi.join(versionDir, 'WorkBuddy-app.exe'));
+  }
+  const stub = pathApi.join(installRoot, 'WorkBuddy.exe');
+  touch(stub);
+  return { installRoot, stub };
+}
+
+test('官方目标版本取实际安装目录与 install-manifest.json，不沿用启动桩旧版本', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const { installRoot, stub } = fakeOfficialInstall(t, {
+    manifestVersion: '5.13.2',
+    versionDirs: ['5.13.1', '5.13.2'],
+  });
+  const options = { platform: PLATFORM, home, localAppData, xdgDataHome, env: {} };
+
+  // 安装根启动桩自身文件版本仍是 5.13.1.0，但实际安装是 versions/5.13.2。
+  const fromStub = targetLib.buildOfficialTargetFromBinary({
+    ...options, binary: stub, profileId: 'workbuddy-cn', version: '5.13.1.0',
+  });
+  assert.equal(fromStub.binary, stub, 'binary 仍保持安装根启动桩');
+  assert.equal(fromStub.version, '5.13.2', '版本必须跟随实际安装而不是启动桩旧版本');
+  assert.deepEqual(fromStub.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
+
+  // 没有 install-manifest.json 时退回最大版本目录名。
+  const { stub: stubNoManifest } = fakeOfficialInstall(t, { versionDirs: ['5.12.9', '5.13.2'] });
+  const byDirName = targetLib.buildOfficialTargetFromBinary({
+    ...options, binary: stubNoManifest, profileId: 'workbuddy-cn', version: '5.12.9',
+  });
+  assert.equal(byDirName.version, '5.13.2');
+
+  // 传入的 binary 本身位于 versions/<版本>/ 时直接取路径段。
+  const versionedBinary = pathApi.join(installRoot, 'versions', '5.13.2', 'WorkBuddy-app.exe');
+  const fromVersioned = targetLib.buildOfficialTargetFromBinary({
+    ...options, binary: versionedBinary, profileId: 'workbuddy-cn', version: '5.13.1.0',
+  });
+  assert.equal(fromVersioned.binary, versionedBinary);
+  assert.equal(fromVersioned.version, '5.13.2');
+  assert.deepEqual(fromVersioned.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
+
+  // 取不到实际安装版本时才退回传入版本。
+  const isolated = tempDir(t, 'wd-official-isolated-');
+  const isolatedBinary = pathApi.join(isolated, 'WorkBuddy.exe');
+  touch(isolatedBinary);
+  const fallback = targetLib.buildOfficialTargetFromBinary({
+    ...options, binary: isolatedBinary, profileId: 'workbuddy-cn', version: '5.13.1.0',
+  });
+  assert.equal(fallback.version, '5.13.1.0');
+});
+
+test('官方目标进程名合并启动桩与 Electron 实体进程名', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const { installRoot } = fakeOfficialInstall(t, { manifestVersion: '5.13.2' });
+  const options = { platform: PLATFORM, home, localAppData, xdgDataHome, env: {} };
+  const ai = targetLib.buildOfficialTargetFromBinary({
+    ...options,
+    binary: pathApi.join(installRoot, 'versions', '5.13.2', 'WorkBuddyAI-app.exe'),
+    profileId: 'workbuddy-ai',
+    version: '5.13.2',
+  });
+  assert.deepEqual(ai.processNames, ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe']);
+});
+
+test('readWorkBuddyTarget 校正官方目标旧版本与进程名并只写回一次', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const dataDir = tempDir(t, 'wd-official-refresh-');
+  const { stub } = fakeOfficialInstall(t, { manifestVersion: '5.13.2' });
+  const file = path.join(dataDir, 'workbuddy-target.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schemaVersion: 1,
+    clientType: 'official',
+    profileId: 'workbuddy-cn',
+    binary: stub,
+    version: '5.13.1.0',
+    processNames: ['WorkBuddy.exe'],
+    dataRoot: pathApi.join(home, '.workbuddy'),
+    cdp: { mode: 'argument', port: 9222 },
+    capabilities: { accounts: false },
+  }, null, 2) + '\n');
+
+  const read = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-cn', platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+  });
+  assert.equal(read.binary, stub);
+  assert.equal(read.version, '5.13.2');
+  assert.deepEqual(read.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
+  const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(written.version, '5.13.2');
+  assert.deepEqual(written.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
+
+  // 内容已一致后再读不得反复写盘。
+  const old = new Date(Date.now() - 60 * 1000);
+  fs.utimesSync(file, old, old);
+  const before = fs.statSync(file).mtimeMs;
+  const second = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-cn', platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+  });
+  assert.equal(second.version, '5.13.2');
+  assert.deepEqual(second.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
+  assert.ok(Math.abs(fs.statSync(file).mtimeMs - before) < 1000, '一致时不应重复写回 target 文件');
+});
+
+test('readWorkBuddyTarget 校正国际版官方目标旧进程名', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const dataDir = tempDir(t, 'wd-official-refresh-ai-');
+  const { stub } = fakeOfficialInstall(t, { manifestVersion: '5.13.2' });
+  const aiStub = pathApi.join(pathApi.dirname(stub), 'WorkBuddyAI.exe');
+  touch(aiStub);
+  const file = path.join(dataDir, 'workbuddy-target.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schemaVersion: 1,
+    clientType: 'official',
+    profileId: 'workbuddy-ai',
+    binary: aiStub,
+    version: '5.13.1.0',
+    processNames: ['WorkBuddyAI.exe'],
+    dataRoot: pathApi.join(home, '.workbuddy-ai'),
+    cdp: { mode: 'argument', port: 9223 },
+    capabilities: { accounts: false },
+  }, null, 2) + '\n');
+  const read = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-ai', platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+  });
+  assert.equal(read.version, '5.13.2');
+  assert.deepEqual(read.processNames, ['WorkBuddyAI.exe', 'WorkBuddyAI-app.exe', 'WorkBuddy-app.exe']);
+});
+
+test('环境变量覆盖读取官方目标时不改写 target 文件', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const dataDir = tempDir(t, 'wd-official-env-');
+  const { installRoot, stub } = fakeOfficialInstall(t, { manifestVersion: '5.13.2' });
+  const override = pathApi.join(installRoot, 'versions', '5.13.2', 'WorkBuddy-app.exe');
+  const file = path.join(dataDir, 'workbuddy-target.json');
+  const contents = JSON.stringify({
+    schemaVersion: 1,
+    clientType: 'official',
+    profileId: 'workbuddy-cn',
+    binary: stub,
+    version: '5.13.1.0',
+    processNames: ['WorkBuddy.exe'],
+    dataRoot: pathApi.join(home, '.workbuddy'),
+    cdp: { mode: 'argument', port: 9222 },
+    capabilities: { accounts: false },
+  }, null, 2) + '\n';
+  fs.writeFileSync(file, contents);
+  const read = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-cn', platform: PLATFORM, home, localAppData, xdgDataHome,
+    env: { WBSWITCH_WORKBUDDY_BIN: override },
+  });
+  assert.equal(read.binary, override);
+  assert.equal(read.source, 'environment');
+  assert.equal(fs.readFileSync(file, 'utf8'), contents, '临时环境变量覆盖不能持久化进 target 文件');
+});
+
+test('环境变量覆盖叠加自愈写回时只写文件自身的修复结果', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const dataDir = tempDir(t, 'wd-official-env-heal-');
+  const defaultRoot = pathApi.join(home, '.workbuddy');
+  touch(pathApi.join(defaultRoot, 'workbuddy.db'), 'sqlite');
+  const { installRoot, stub } = fakeOfficialInstall(t, { manifestVersion: '5.13.2' });
+  const storedBinary = pathApi.join(installRoot, 'versions', '5.13.2', 'WorkBuddy-app.exe');
+  const wrongRoot = pathApi.join(home, '.workbuddy-app');
+  const file = path.join(dataDir, 'workbuddy-target.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schemaVersion: 1,
+    clientType: 'enterprise',
+    profileId: 'workbuddy-cn',
+    binary: storedBinary,
+    processNames: ['WorkBuddy-app.exe'],
+    dataRoot: wrongRoot,
+    sessionDb: pathApi.join(wrongRoot, 'workbuddy.db'),
+    cdp: { mode: 'environment', port: 9226 },
+    capabilities: { accounts: false },
+  }, null, 2) + '\n');
+  const read = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-cn', platform: PLATFORM, home, localAppData, xdgDataHome,
+    env: { WBSWITCH_WORKBUDDY_BIN: stub },
+  });
+  assert.equal(read.binary, stub, '本次读取按环境变量覆盖');
+  assert.equal(read.clientType, 'official', '自愈结果仍要体现在读取结果上');
+  const written = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(written.clientType, 'official', '自愈要写回文件');
+  assert.equal(written.dataRoot, defaultRoot);
+  assert.equal(written.binary, storedBinary, '写回不能用环境变量里的二进制覆盖文件记录');
 });

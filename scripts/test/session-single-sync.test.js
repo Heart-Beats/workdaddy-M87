@@ -281,9 +281,9 @@ function makeModalSandbox(options) {
     },
   };
   const state = {
-    list: [normalSession, taskSession],
+    list: options && options.sessions ? options.sessions : [normalSession, taskSession],
     selected: { 'task-1': true },
-    sharedPool: { enabled: !!options.sharedPoolEnabled },
+    sharedPool: { enabled: !!(options && options.sharedPoolEnabled) },
     accounts: [],
     uid: 'uid-a',
   };
@@ -313,7 +313,7 @@ function makeModalSandbox(options) {
       if (url === '/api/accounts') {
         return Promise.resolve({
           ok: true,
-          accounts: [
+          accounts: (options && options.accounts) || [
             { uid: 'uid-a', nickname: '账号 A' },
             { uid: 'uid-b', nickname: '账号 B' },
           ],
@@ -321,7 +321,7 @@ function makeModalSandbox(options) {
         });
       }
       if (url === '/api/sessions/copy') {
-        return Promise.resolve({ ok: true, copied: 1, skipped: 0, conflicts: 0 });
+        return Promise.resolve((options && options.copyResult) || { ok: true, copied: 1, skipped: 0, conflicts: 0 });
       }
       return Promise.reject(new Error('unexpected ' + url));
     },
@@ -396,6 +396,63 @@ test('共享池关闭时单条同步直接进入目标账号弹窗并提交复�
   assert.ok(record.toast.some(function (t) { return /同步完成/.test(t.msg); }));
 });
 
+test('同一账号的选中会话仍排除所属账号作为目标', async () => {
+  const { sandbox, els } = makeModalSandbox({ sharedPoolEnabled: false, sessions: [normalSession, taskSession] });
+  vm.runInContext("openCopyModal(['task-1']);", sandbox);
+  await flush();
+  await flush();
+
+  assert.match(els.bodyEl.innerHTML, /value="uid-b"/, '其他账号可作目标');
+  assert.doesNotMatch(els.bodyEl.innerHTML, /value="uid-a"/, '所属账号没有可同步内容，必须排除');
+  assert.doesNotMatch(els.bodyEl.innerHTML, /wbs-sess-copy-note/, '同一账号勾选不显示跨账号提示');
+});
+
+test('选中会话缺少归属信息时仍排除当前账号作为目标', async () => {
+  const noOwner = { id: 'sess-no-owner', title: '无归属会话', cwd: 'E:\\X', totalBytes: 10, last_activity_at: 1 };
+  const { sandbox, els } = makeModalSandbox({ sharedPoolEnabled: false, sessions: [noOwner] });
+  vm.runInContext("openCopyModal(['sess-no-owner']);", sandbox);
+  await flush();
+  await flush();
+
+  assert.match(els.bodyEl.innerHTML, /value="uid-b"/, '其他账号可作目标');
+  assert.doesNotMatch(els.bodyEl.innerHTML, /value="uid-a"/, '无归属信息时按当前账号兜底排除');
+  assert.doesNotMatch(els.bodyEl.innerHTML, /wbs-sess-copy-note/, '单账号兜底不显示跨账号提示');
+});
+
+test('跨账号勾选时每个账号都可作目标并提示会跳过已有会话', async () => {
+  const sessionB = { id: 'sess-b', user_id: 'uid-b', title: '账号 B 会话', cwd: 'E:\\B', totalBytes: 10, last_activity_at: 1 };
+  const { sandbox, els, record } = makeModalSandbox({
+    sharedPoolEnabled: false,
+    sessions: [normalSession, taskSession, sessionB],
+    accounts: [
+      { uid: 'uid-a', nickname: '账号 A' },
+      { uid: 'uid-b', nickname: '账号 B' },
+      { uid: 'uid-c', nickname: '账号 C' },
+    ],
+    copyResult: { ok: true, copied: 1, skipped: 1, conflicts: 0 },
+  });
+  vm.runInContext("openCopyModal(['task-1', 'sess-b']);", sandbox);
+  await flush();
+  await flush();
+
+  // 账号 A 与账号 B 都拥有部分选中会话，也都能承接另一部分：不能整组排除，
+  // 否则只有两个账号时跨账号全选根本没有目标可选。
+  assert.match(els.bodyEl.innerHTML, /value="uid-a"/, '账号 A 仍可承接账号 B 的会话');
+  assert.match(els.bodyEl.innerHTML, /value="uid-b"/, '账号 B 仍可承接账号 A 的会话');
+  assert.match(els.bodyEl.innerHTML, /value="uid-c"/, '第三方账号同时承接两边会话');
+  assert.match(els.bodyEl.innerHTML, /wbs-sess-copy-note/);
+  assert.match(els.bodyEl.innerHTML, /已选会话来自 2 个账号/);
+
+  els.targetSelect.value = 'uid-b';
+  els.okBtn.onclick();
+  await flush();
+  await flush();
+
+  const copyCall = record.api.find(function (item) { return item.url === '/api/sessions/copy'; });
+  assert.deepEqual(JSON.parse(copyCall.opts.body), { ids: ['task-1', 'sess-b'], targetUid: 'uid-b' });
+  assert.ok(record.toast.some(function (t) { return /跳过 1 个已在目标账号的会话/.test(t.msg); }), '结果提示要报告跳过的会话数');
+});
+
 // ===== 5. 新增界面文案必须有英文译文 =====
 test('共享池同步说明文案具备英文译文', () => {
   const start = injectSource.indexOf('var WBS_I18N_EN = {');
@@ -410,6 +467,8 @@ test('共享池同步说明文案具备英文译文', () => {
     '共享会话池开启时所有账号共用同一份会话 切换账号只转移归属 单条同步无法指定目标账号 关闭共享会话池不会删除或改动会话数据 各账号将恢复独立的会话列表',
     '关闭并继续',
     '共享会话池已关闭 可以继续同步',
+    '已选会话来自 2 个账号 属于目标账号的会话会自动跳过',
+    '跳过 1 个已在目标账号的会话',
   ];
   for (const key of keys) {
     const translated = en(key);

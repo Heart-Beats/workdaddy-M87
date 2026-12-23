@@ -2472,9 +2472,25 @@ function createFabQuietMode(options) {
     var height = fab.offsetHeight * 0.5;
     var right = parseFloat(fab.style.right) || 22;
     var bottom = parseFloat(fab.style.bottom) || 22;
-    var edge = options.rightEdge ? options.rightEdge() : win.innerWidth;
-    return { width: width, height: height, right: right - (win.innerWidth - edge), edge: edge,
-      left: win.innerWidth - right - width, centerY: win.innerHeight - bottom - height / 2 };
+    var side = options.dockSide ? options.dockSide() : 'right';
+    var bounds = options.bounds ? options.bounds() : { left: 0, right: win.innerWidth };
+    var edge = side === 'left' ? bounds.left : bounds.right;
+    var left = win.innerWidth - right - width;
+    var rightX = left + width;
+    // inset: 机器人距所贴会话区边缘的距离（停靠时为 FAB_EDGE_GAP）。
+    var inset = side === 'left' ? left - edge : edge - rightX;
+    return { width: width, height: height, side: side, edge: edge, left: left, right: rightX,
+      bottom: bottom, inset: inset, centerY: win.innerHeight - bottom - height / 2 };
+  }
+  function applyQuietGeometry() {
+    var box = geometry();
+    // 贴右边时向右收出，贴左边时向左收出；只露头部 4px，多余部分由 clip 收起。
+    var shift = box.inset + box.width / 2 + box.height / 2 - 4;
+    fab.style.setProperty('--wbs-fab-quiet-shift', (box.side === 'left' ? -shift : shift) + 'px');
+    // A chat edge inside the window cannot rely on viewport clipping.
+    // Convert the overflow back to the robot's unscaled coordinates.
+    fab.style.setProperty('--wbs-fab-quiet-clip', Math.max(0, box.width + box.height - 8) + 'px');
+    fab.classList.toggle('is-dock-left', box.side === 'left');
   }
   function cancel() {
     if (timer !== null) clearTimeout(timer);
@@ -2489,12 +2505,7 @@ function createFabQuietMode(options) {
     timer = setTimeout(function () {
       timer = null;
       if (!alive || near || (fab.classList.contains('hidden') || fab.classList.contains('is-area-hidden')) || options.isDragging() || fab.contains(doc.activeElement)) return;
-      var box = geometry();
-      // 左转后头顶朝左：头部只露 4px，多余部分由下方 clip 收起。
-      fab.style.setProperty('--wbs-fab-quiet-shift', (box.right + box.width / 2 + box.height / 2 - 4) + 'px');
-      // A chat edge inside the window cannot rely on viewport clipping.
-      // Convert the overflow back to the robot's unscaled coordinates.
-      fab.style.setProperty('--wbs-fab-quiet-clip', Math.max(0, box.width + box.height - 8) + 'px');
+      applyQuietGeometry();
       fab.classList.add('is-quiet');
     }, IDLE_MS);
   }
@@ -2503,8 +2514,10 @@ function createFabQuietMode(options) {
     var box = geometry();
     var docked = fab.classList.contains('is-quiet');
     // 停靠时只响应露出的头部附近；恢复后扩大保活范围，方便移向按钮点击。
-    var next = event.clientX >= (docked ? box.edge - 18 : box.left - 24) && event.clientX <= box.edge + 4 &&
-      Math.abs(event.clientY - box.centerY) <= box.width / 2 + (docked ? 12 : 24);
+    var next = box.side === 'left'
+      ? event.clientX >= box.edge - 4 && event.clientX <= (docked ? box.edge + 18 : box.right + 24)
+      : event.clientX >= (docked ? box.edge - 18 : box.left - 24) && event.clientX <= box.edge + 4;
+    next = next && Math.abs(event.clientY - box.centerY) <= box.width / 2 + (docked ? 12 : 24);
     if (next !== near) { near = next; wake(); }
   }, { capture: true, passive: true });
   options.listen(win, 'pointerout', function (event) {
@@ -2520,6 +2533,10 @@ function createFabQuietMode(options) {
   wake();
   return {
     wake: wake,
+    refresh: function () {
+      fab.classList.toggle('is-dock-left', (options.dockSide ? options.dockSide() : 'right') === 'left');
+      if (fab.classList.contains('is-quiet')) applyQuietGeometry();
+    },
     isEnabled: function () { return enabled; },
     setEnabled: function (value) {
       enabled = !!value;
@@ -4469,7 +4486,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '停止运行': 'Stop running',
     '账号': 'Accounts', '主题': 'Theme', '会话': 'Sessions', '模型': 'Models', '增强': 'Enhance', '自动化': 'Automation', '电脑': 'Computer', '关于': 'About', '设置': 'Settings',
     '导出': 'Export', '导入': 'Import', '删除': 'Delete', '编辑': 'Edit', '保存': 'Save', '内置': 'Built-in', '取消': 'Cancel', '确定': 'Confirm', '确认': 'Confirm', '复制': 'Copy', '切换': 'Switch', '启用': 'Enable', '停用': 'Disable', '停止': 'Stop', '立即运行': 'Run now', '新建任务': 'New task', '刷新': 'Refresh', '步骤 JSON': 'Steps JSON', '任务说明': 'Task description', '任务名称': 'Task name', '调度': 'Schedule', '手动运行': 'Manual', '手动': 'Manual', '每小时': 'Hourly', '每天': 'Daily', '选择任务': 'Select tasks', '查看接口': 'View capabilities', '拾取元素': 'Pick element', '复制 XPath': 'Copy XPath', '运行中': 'Running', '已成功': 'Succeeded', '失败': 'Failed', '未运行': 'Not run', '页面加载完成': 'Page loaded', '账号切换完成': 'Account switched', '新自动化任务': 'New automation task', '任务已保存': 'Task saved', '任务已开始运行': 'Task started', '步骤 JSON 格式无效': 'Invalid steps JSON', '步骤 JSON 必须是数组': 'Steps JSON must be an array', '查看接口说明': 'View interface docs', '自动化接口协议': 'Automation interface protocol', '复制全部': 'Copy all', '接口协议已复制': 'Interface protocol copied', '暂无自动化任务': 'No automations yet', '编辑任务': 'Edit task', '触发方式': 'Trigger', '插入点击步骤': 'Insert click step', 'XPath 已复制': 'XPath copied', '点击步骤已插入': 'Click step inserted', '请先拾取元素': 'Pick an element first', '加载自动化失败': 'Failed to load automations', '读取接口失败': 'Failed to read interfaces', '批量操作失败': 'Batch operation failed', '删除失败': 'Delete failed', '确认删除该任务': 'Delete this task?', '执行': 'Apply', '已拾取': 'Picked', '运行失败': 'Run failed', ' 副本': ' (copy)', '查看提示词': 'View prompt', '交给 {brand} 创建': 'Ask {brand} to create', '正在打开新任务': 'Opening a new task…', '已创建新会话 WorkBuddy 完成后任务会自动出现': 'New session created. The task will appear after WorkBuddy finishes.', 'WorkBuddy 创建失败': 'WorkBuddy creation failed', '加载示例失败': 'Failed to load examples', '暂无示例': 'No examples available', '运行日志': 'Run logs', '暂无运行日志': 'No run logs yet', '开始时间': 'Started', '结束时间': 'Finished', '捕获错误': 'Caught error', '暂无执行日志': 'No execution log entries', '执行日志': 'Execution log', '尚未结束': 'Still running',
-    '暂存提示词': 'Stash prompt', '已暂存到会话页': 'Stashed to the Sessions pane', '发送': 'Send', '删除': 'Delete', '暂存': 'Stashed', '当前会话': 'This session', '全部会话': 'All sessions', '请先切换到对应会话': 'Switch to that session first', '请先切换到对应会话再发送': 'Switch to that session before sending', '暂存详情读取失败': 'Failed to load stashed prompt', '暂存已保存': 'Stash saved', '引用文本': 'Quote text', '快捷短语': 'Quick phrases', '点击后发送': 'Send on click', '仅插入到对话框': 'Insert into dialog only', '拖动排序': 'Drag to reorder', '排序失败:': 'Reorder failed:', '插入失败:': 'Insert failed:', '编辑 →': 'Edit →', '新增': 'Add', '批量操作': 'Batch actions', '批量管理': 'Batch manage', '全选': 'Select all', '取消全选': 'Deselect all', '已选 0': 'Selected 0',
+    '暂存提示词': 'Stash prompt', '已暂存到会话页': 'Stashed to the Sessions pane', '发送': 'Send', '删除': 'Delete', '暂存': 'Stashed', '当前会话': 'This session', '全部会话': 'All sessions', '请先切换到对应会话': 'Switch to that session first', '请先切换到对应会话再发送': 'Switch to that session before sending', '暂存详情读取失败': 'Failed to load stashed prompt', '暂存已保存': 'Stash saved', '引用文本': 'Quote text', '快捷短语': 'Quick phrases', '点击后发送': 'Send on click', '仅插入到对话框': 'Insert into dialog only', '拖动排序': 'Drag to reorder', '排序失败:': 'Reorder failed:', '插入失败:': 'Insert failed:', '编辑 →': 'Edit →', '新增': 'Add', '批量操作': 'Batch actions', '批量管理': 'Batch manage', '批量选择': 'Batch select', '退出选择': 'Exit selection', '全选该工作区': 'Select all sessions in this workspace', '全选该任务组': 'Select all sessions in this task group', '全选': 'Select all', '取消全选': 'Deselect all', '已选 0': 'Selected 0',
     '灵感暂存': 'Idea stash', '灵感': 'Idea', '直接发送': 'Send now', '立即发送': 'Send now', '灵感已发送': 'Idea sent', '灵感已删除': 'Idea deleted', '再次点击确认删除该灵感 删除后不可恢复': 'Click again to confirm deleting this idea. This cannot be undone.', '删除失败': 'Delete failed', '填入失败': 'Fill failed', '实时保存': 'Autosaved', '完成': 'Done', '填入': 'Fill', '当前会话暂无灵感 输入内容后可存入': 'No ideas in this session yet. Type something to save one.', '每会话最多 5 条': 'Up to 5 per session', '增强': 'Enhance', '撤回': 'Revert', '增强中': 'Enhancing', '增强失败': 'Enhance failed', '原文': 'Original', '已增强': 'Enhanced', '存为灵感': 'Save as idea', '已存入灵感': 'Saved to ideas', '存为灵感失败': 'Failed to save idea', '存为灵感失败 {error}': 'Failed to save idea {error}', '灵感内容为空': 'Idea is empty', '灵感详情读取失败': 'Failed to load idea', '灵感已保存': 'Idea saved', '保存失败': 'Save failed', '操作失败': 'Operation failed', '灵感已满': 'Idea stash is full', '每会话最多 5 条灵感 请先删除': 'Up to 5 ideas per session. Delete one first.', '每会话最多 5 条 跨账号可用 点击正文填入 发送后自动删除': 'Up to 5 per session, available across accounts. Click the text to fill; sending deletes it.', '该会话暂无灵感 在输入框点灵感按钮即可存入': 'No ideas in this session yet. Click the idea button in the input box to save one.', '增强会调用官方增强 消耗当前账号额度 结果可随时撤回': 'Enhance uses the official feature and consumes the current account quota. Results can be reverted anytime.', '未读到增强结果 请确认官方增强是否生效后重试': 'No enhanced result. Confirm the official enhance worked and retry.', '对话持续回复中 请稍后再增强': 'Reply in progress. Enhance again shortly.', '增强成功': 'Enhanced', '已撤回 恢复原文': 'Reverted to original', '填入输入框': 'Fill input box', '灵感已填入输入框': 'Idea filled into input box', '存入当前输入': 'Save current input', '输入框为空 无法存入灵感': 'Input is empty  nothing to save', '暂无灵感 输入内容后点 存入当前输入': 'No ideas yet  type something and click Save current input',
     '分支到新会话': 'Start a new conversation here', '从这里开始新会话': 'Start a new conversation here', '复制到这条回复为止的聊天内容 在当前工作区继续聊 原会话不变': 'Copy the conversation up to this reply into a new conversation in the current workspace. The original stays unchanged.', '正在创建分支会话': 'Creating branch session…', '分支会话已创建 正在打开': 'Branch created. Opening…', '分支会话已创建 但无法自动打开 请在会话列表中查找': 'Branch created but could not open automatically. Check the sessions list.', '新会话未出现在列表中 请在会话列表中查找': 'The new session is not listed yet. Check the sessions list.', '无法确认所选消息的分支位置 请稍后重试': 'Cannot confirm this reply position. Try again shortly.', '分支失败: ': 'Branch failed: ',
     '账号汇总': 'Account summary', '账号数': 'Accounts', '总积分': 'Total credits', '手机': 'Phone', '有效期至': 'Expires', '当前使用中': 'Currently active', '隐藏敏感信息': 'Mask sensitive info', '显示明文': 'Show plaintext', '登录新账号': 'Log in a new account', '没有可导出的账号备份': 'No account backups to export', '还没有备份账号 打开或登录一次 {brand} 后会自动备份': 'No account backups yet. Open or log in to {brand} once and check again later.',
@@ -4806,6 +4823,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     ' 旧版文件可留空': ' (may be left blank for older files)', '密码不能为空 请妥善保管': 'Password cannot be empty; keep it safe.',
     '展开': 'Expand', '共': 'Total', '条 ': ' (', '备份': 'Backup',
     '无可同步的目标账号 已排除会话所属账号': 'No target accounts to sync to (the session owner account is excluded)',
+    '已选会话来自 {n} 个账号 属于目标账号的会话会自动跳过': 'Selected sessions come from {n} accounts. Sessions already in the target account are skipped automatically.',
+    '跳过 {n} 个已在目标账号的会话': 'Skipped {n} session(s) already in the target account',
     '删除后会话将从列表中移除 该账号下的本地消息文件将被永久删除 此操作不可恢复': 'The sessions are removed from the list and their local message files are permanently deleted; this cannot be undone.',
     '删除后会话将从列表中移除 本账号的会话及同步到其他账号的同源会话和本地消息文件都将被永久删除 此操作不可恢复': 'The sessions are removed from the list. These sessions and their synced counterparts in other accounts (local message files) are permanently deleted; this cannot be undone.',
     '清理已删除': 'Clean deleted',
@@ -5148,6 +5167,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '已经复制到其他账号的会话保留': 'Sessions already copied to other accounts are kept.',
     '断开': 'Disconnect',
     '删除该会话': 'Delete this session',
+    '导出所选会话': 'Export selected sessions',
+    '删除所选会话': 'Delete selected sessions',
     '删除该会话及当前连接账号的同源副本 已断联的副本保留': 'Delete this session and its copies in currently connected accounts; disconnected copies are kept',
     '兼容旧版': 'Legacy compatible',
     '生成旧版客户端能导入的 .json 备份 单次上限 160 MB': 'Writes a .json backup that older clients can import, up to 160 MB per run.',
@@ -18172,7 +18193,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     scheduleForkButtons();
     setBuildTimeout(wrapQueueReorder, 800);
 
-    // ===== 悬浮按钮位置：拖动时可在窗口内移动，释放后水平吸附右边 =====
+    // ===== 悬浮按钮位置：水平限制在会话区内，松手吸附最近一侧，侧栏开合同步贴边 =====
     var fabPosPending = false;
     var fabDrag = null;
     var fabDragMoved = false;
@@ -18180,11 +18201,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var fabSnapTimer = null;
     var FAB_DRAG_THRESHOLD = 6;
     var FAB_EDGE_GAP = 22;
-    // 机器人属于整个窗口，不属于会话区：默认落在视口右下角，拖动范围也是整个
-    // 视口，可以拖到屏幕任意边缘。v4 之前把锚点与夹取绑到会话区矩形，机器人被
-    // 局限在对话窗口内，够不到顶栏、侧栏与其它屏幕边缘（回归）。
-    // v3 记录的 bottom 是会话区参照下的偏移，语义已变，这里换键丢弃。
+    // 机器人水平只能停在会话区内（不遮挡左/右侧栏），松手吸附会话区左缘或右缘；
+    // 垂直方向仍可在整个窗口内移动。侧栏开合会改变会话区边界，锚点随边界重算。
     var FAB_POSITION_KEY = 'wbs-fab-bottom-v4-' + PROFILE_ID;
+    var FAB_SIDE_KEY = 'wbs-fab-side-v1-' + PROFILE_ID;
     var FAB_RETIRED_POSITION_KEYS = [
       'wbs-fab-bottom-v3-' + PROFILE_ID,
       'wbs-fab-bottom-v2-' + PROFILE_ID,
@@ -18193,6 +18213,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     function fabPositionKey() {
       return FAB_POSITION_KEY;
+    }
+
+    function readFabDockSide() {
+      try {
+        return localStorage.getItem(FAB_SIDE_KEY) === 'left' ? 'left' : 'right';
+      } catch (_) { return 'right'; }
+    }
+
+    var fabDockSide = readFabDockSide();
+
+    function rememberFabDockSide(side) {
+      fabDockSide = side === 'left' ? 'left' : 'right';
+      try { localStorage.setItem(FAB_SIDE_KEY, fabDockSide); } catch (_) {}
+      return fabDockSide;
     }
 
     function readFabBottom() {
@@ -18215,8 +18249,28 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return null;
     }
 
-    function fabAnchorOffsets() {
-      return { right:FAB_EDGE_GAP, bottom:FAB_EDGE_GAP };
+    function fabConversationBounds() {
+      var left = 0, right = window.innerWidth;
+      try {
+        var area = WBS_COMPAT.findConversationArea(document);
+        if (area && area.rect) {
+          if (area.rect.left > 0 && area.rect.left < right) left = area.rect.left;
+          if (area.rect.right > left && area.rect.right < right) right = area.rect.right;
+        }
+      } catch (_) {}
+      return { left: left, right: right };
+    }
+
+    function fabAnchorOffsets(width, side) {
+      var bounds = fabConversationBounds();
+      var dockSide = side === 'left' || side === 'right' ? side : fabDockSide;
+      var w = Number(width) > 0 ? Number(width) : 41;
+      // 元素以右下角为缩放原点：贴右缘时 style.right = 侧栏宽 + 22；
+      // 贴左缘要让视觉左缘距会话区左缘 22px，style.right = innerWidth - 左缘 - 22 - 视觉宽。
+      var right = dockSide === 'left'
+        ? window.innerWidth - bounds.left - FAB_EDGE_GAP - w
+        : window.innerWidth - bounds.right + FAB_EDGE_GAP;
+      return { right: right, side: dockSide, bottom: FAB_EDGE_GAP };
     }
 
     function clampFabBottom(bottom, height) {
@@ -18227,16 +18281,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return Math.max(floor, Math.min(max, Number(bottom) || floor));
     }
 
-    function clampFabRight(right, width) {
-      var floor = FAB_EDGE_GAP;
-      var max = Math.max(floor, window.innerWidth - width - FAB_EDGE_GAP);
+    function clampFabRight(right, width, bounds) {
+      // 水平夹在会话区内（左右各留 FAB_EDGE_GAP），不遮挡左右侧栏；垂直不分栏。
+      var area = bounds && typeof bounds.left === 'number' && typeof bounds.right === 'number'
+        ? bounds : fabConversationBounds();
+      var w = Number(width) > 0 ? Number(width) : 41;
+      var floor = window.innerWidth - area.right + FAB_EDGE_GAP;
+      var max = window.innerWidth - area.left - FAB_EDGE_GAP - w;
+      if (max < floor) max = floor;
       return Math.max(floor, Math.min(max, Number(right) || floor));
     }
 
     function applyFabPosition(fab, right, bottom) {
       if (!fab) return;
       var rect = fab.getBoundingClientRect();
-      var nextRight = clampFabRight(right, rect.width || 52);
+      var bounds = fabConversationBounds();
+      var nextRight = clampFabRight(right, rect.width || 52, bounds);
       var nextBottom = clampFabBottom(bottom, rect.height || 32);
       fab.style.position = 'fixed';
       fab.style.left = 'auto';
@@ -18263,6 +18323,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     function ensureFabAnchorObserver() {
       var nodes = [], anchor = readFabAnchorNode();
       var seeds = [anchor].concat(Array.from(document.querySelectorAll('.detail-panel-container')));
+      try {
+        // 侧栏开合主要改会话区自身宽度，把会话区骨架也纳入观察才能及时重算锚点。
+        var fabArea = WBS_COMPAT.findConversationArea(document);
+        if (fabArea && fabArea.element) seeds.push(fabArea.element);
+      } catch (_) {}
       seeds.forEach(function (seed) {
         for (var node = seed; node && node !== document.body; node = node.parentElement) {
           if (nodes.indexOf(node) < 0) nodes.push(node);
@@ -18308,9 +18373,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (changed && fabQuietMode) fabQuietMode.wake();
       if (areaHidden || fab.classList.contains('hidden')) return;
       if (fabDrag) return;
-      var anchor = fabAnchorOffsets();
+      var rect = fab.getBoundingClientRect();
+      var anchor = fabAnchorOffsets(rect.width || 52);
       var saved = readFabBottom();
       applyFabPosition(fab, anchor.right, saved == null ? anchor.bottom : saved);
+      if (fabQuietMode && typeof fabQuietMode.refresh === 'function') fabQuietMode.refresh();
     }
     setBuildTimeout(scheduleFabPos, 600); // 首屏定位
 
@@ -24510,6 +24577,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<svg class="wbs-sess-fold-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.6 6 8 10.4 12.4 6"/></svg>' +
         '</button>' +
         '<span class="wbs-sess-count" id="wbs-sess-count"></span>' +
+        // 批量动作入口与「批量选择」同组靠右：进入选择后显示导出 / 删除，未选中时置灰。
+        '<span class="wbs-sess-actiongrp" id="wbs-sess-actiongrp">' +
+        // 批量动作图标按钮：导出（上箭头入托盘）与删除（垃圾桶），文字走 title 与 aria-label。
+        '<button class="wbs-sess-bbtn wbs-sess-batchbtn wbs-sess-batchicon" type="button" id="wbs-sess-export" title="导出所选会话" aria-label="导出所选会话" hidden>' + EXPORT_ICON + '</button>' +
+        '<button class="wbs-sess-bbtn wbs-sess-batchbtn wbs-sess-batchicon wbs-sess-batchdel" type="button" id="wbs-sess-delete" title="删除所选会话" aria-label="删除所选会话" hidden>' +
+        '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>' +
+        '<button class="wbs-sess-bbtn wbs-sess-pickbtn" type="button" id="wbs-sess-batch" aria-pressed="false">批量选择</button>' +
+        '</span>' +
         '</div>' +
         '<div class="wbs-sess-copy-progress" id="wbs-sess-copy-progress" role="status" aria-live="polite" hidden>' +
         '<div class="wbs-sess-copy-head"><span class="wbs-sess-copy-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></span><strong class="wbs-sess-copy-title">正在同步会话</strong></div>' +
@@ -24799,6 +24874,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!silent) {
           sessionsState.selected = {};
           sessionsState.wsExpanded = {};
+          // 筛选 / 账号变化后退出批量模式：先改状态再重画，避免勾选框残留。
+          if (sessionsState.batchMode) {
+            sessionsState.batchMode = false;
+            setSessBatchBar(false);
+          }
         }
         renderSessions();
         if (silent) {
@@ -24807,11 +24887,6 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         // 图开着就跟着这份新数据重画：切号期间新建或断开的会话在图上就是新的。
         if (typeof connGraphMaybeRefresh === 'function') connGraphMaybeRefresh();
-        // 筛选变化后退出批量模式（勾选框隐藏 + 恢复工具栏右侧按钮）
-        if (!silent && sessionsState.batchMode) {
-          sessionsState.batchMode = false;
-          setSessBatchBar(false);
-        }
         updateSessCount();
         // 未完成提示与失败原因也在这一份快照里：静默刷新拿到状态变化后要跟着重画，
         // 否则恢复失败回到面板仍然只看到旧提示。
@@ -25133,6 +25208,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var listEl = sessionsPane.querySelector('#wbs-sess-list');
       var countEl = sessionsPane.querySelector('#wbs-sess-count');
       if (!listEl) return;
+      // 工作区 / 任务组的勾选态：全选打勾，选了一部分用横线半选，一个没选空框。
+      function sessPickState(items) {
+        var total = 0, selected = 0;
+        (items || []).forEach(function (s) {
+          total += 1;
+          if (sessionsState.selected && sessionsState.selected[s.id]) selected += 1;
+        });
+        return { total: total, selected: selected, all: total > 0 && selected === total, mixed: selected > 0 && selected < total };
+      }
       updateAutoCopyAllButton();
       if (typeof updateAutomationSyncButton === 'function') updateAutomationSyncButton();
       if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
@@ -25153,7 +25237,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         } else {
           listEl.innerHTML = '<div class="wbs-empty">当前筛选下没有会话</div>';
         }
-        updateSessionSummary(countEl);
+        if (typeof updateSessCount === 'function') updateSessCount();
+        else {
+          updateSessionSummary(countEl);
+          if (typeof syncSessStatusRail === 'function') syncSessStatusRail();
+        }
         return;
       }
       // 同一批落点：null 与 null 算相同，数组按集合比，顺序不参与判定。
@@ -25382,7 +25470,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var taskShown = taskExpanded === undefined || taskExpanded === null ? SESS_WS_INIT : taskExpanded;
         var taskVis = tasks.slice(0, taskShown);
         var taskMore = tasks.length - taskVis.length;
-        var taskAllChecked = tasks.every(function (s) { return sessionsState.selected[s.id]; });
+        var taskPick = sessPickState(tasks);
+        var taskAllChecked = taskPick.all;
+        var taskMixed = taskPick.mixed;
         // 任务组是「一堆没有空间的一次性会话」，组头连接按整组会话落地（逐条写规则，
         // 一次请求提交），和空间组的单目录规则不是一回事。
         var taskMarked = tasks.some(function (s) { return !!s.autoCopySession || !!s.autoCopyWorkspace; });
@@ -25391,10 +25481,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         out += '<div class="wbs-sess-group wbs-sess-tasks">' +
           '<div class="wbs-sess-group-head">' +
           sessGroupToggle(taskKey, taskExpandedNow) +
-          (batch ? '<input type="checkbox" class="wbs-ws-check" data-ws="__TASKS__"' + (taskAllChecked ? ' checked' : '') + '>' : '') +
           '<span class="wbs-sess-group-name">' + sessGroupIcon('task') + '<span data-wbs-i18n-skip="1" title="未选择项目的一次性任务或临时会话">' + esc(sessTr('任务')) + '</span></span>' +
-          sessLinkControl('task', taskKey, '', '', taskMarked) + sessGroupExport(taskKey, 'task') + sessGroupDelete(taskKey, 'task') + sessGroupSize(tasks) +
+          (batch ? '' : sessLinkControl('task', taskKey, '', '', taskMarked) + sessGroupExport(taskKey, 'task') + sessGroupDelete(taskKey, 'task')) + sessGroupSize(tasks) +
           sessGroupActivity(tasks) +
+          (batch ? '<input type="checkbox" class="wbs-ws-check" data-ws="__TASKS__" data-sess-part="ws-check"' + (taskAllChecked ? ' checked' : '') + (taskMixed ? ' data-indeterminate="1" aria-checked="mixed"' : '') + ' title="' + escAttr(sessTr('全选该任务组')) + '" aria-label="' + escAttr(sessTr('全选该任务组')) + '">' : '') +
           '</div>';
         taskVis.forEach(function (s) {
           var title = s.custom_title || s.title || '(无标题)';
@@ -25402,11 +25492,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var inherited = !!s.autoCopyWorkspace;
           var marked = !!s.autoCopySession || inherited;
           out += '<div class="wbs-sess-row"' + (batch ? '' : ' tabindex="0" role="button"') + ' data-id="' + escAttr(s.id) + '">' +
-            (batch ? '<input type="checkbox" class="wbs-sess-check" data-id="' + escAttr(s.id) + '" data-sess-part="row-check"' + sel + '>' : '') +
             '<span class="wbs-sess-main"><span class="wbs-sess-title" data-wbs-i18n-skip="1">' + esc(title) + '</span>' +
             '<span class="wbs-sess-meta">' + esc(fmtHumanTime(s.last_activity_at || s.updated_at || s.created_at)) + '</span></span>' +
             (batch ? '' : sessLinkControl('session', s.id, s.user_id, s.cwd, marked) + sessRowExport(s) + sessRowDelete(s)) +
             '<span class="wbs-sess-size" title="会话大小 消息和附件">' + sessionCopySizeText(s.totalBytes) + '</span>' +
+            (batch ? '<input type="checkbox" class="wbs-sess-check" data-id="' + escAttr(s.id) + '" data-sess-part="row-check"' + sel + '>' : '') +
             '</div>';
         });
         if (taskMore > 0) out += '<button class="wbs-sess-more" type="button" data-action="expand" data-ws="__TASKS__">再显示 ' + taskMore + ' 条</button>';
@@ -25425,7 +25515,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var shown = expandedTo === undefined || expandedTo === null ? SESS_WS_INIT : expandedTo;
         var vis = arr.slice(0, shown);
         var more = arr.length - vis.length;
-        var checkedAll = arr.every(function (s) { return sessionsState.selected[s.id]; });
+        var wsPick = sessPickState(arr);
+        var checkedAll = wsPick.all;
+        var wsMixed = wsPick.mixed;
         var workspaceMarked = arr.some(function (s) { return !!s.autoCopyWorkspace; });
         // 空间级连接按目录存规则：一个空间关联多个目录时不提供整组连接，
         // 避免一次点击只改到其中一部分目录。
@@ -25457,11 +25549,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         html += '<div class="wbs-sess-group">' +
           '<div class="wbs-sess-group-head">' +
           groupToggleHtml +
-          (batch && arr.length ? '<input type="checkbox" class="wbs-ws-check" data-ws="' + escAttr(groupKey) + '"' + (checkedAll ? ' checked' : '') + '>' : '') +
           '<span class="wbs-sess-group-name">' + sessGroupIcon('space') + '<span data-wbs-i18n-skip="1" title="' + escAttr(groupTitle) + '">' + esc(groupLabel) + '</span></span>' +
           (batch ? '' : workspaceLink + sessGroupExport(groupKey, 'workspace') + sessGroupDelete(groupKey, 'workspace')) +
           sessGroupSize(arr) +
           sessGroupActivity(arr) +
+          (batch && arr.length ? '<input type="checkbox" class="wbs-ws-check" data-ws="' + escAttr(groupKey) + '" data-sess-part="ws-check"' + (checkedAll ? ' checked' : '') + (wsMixed ? ' data-indeterminate="1" aria-checked="mixed"' : '') + ' title="' + escAttr(sessTr('全选该工作区')) + '" aria-label="' + escAttr(sessTr('全选该工作区')) + '">' : '') +
           '</div>';
         vis.forEach(function (s) {
           var title = s.custom_title || s.title || '(无标题)';
@@ -25471,11 +25563,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           // 仍为 true，不能再 OR 回来把已断开的会话画成「已连接」。行状态以 autoCopySession 为准。
           var marked = !!s.autoCopySession;
           html += '<div class="wbs-sess-row"' + (batch ? '' : ' tabindex="0" role="button"') + ' data-id="' + escAttr(s.id) + '">' +
-            (batch ? '<input type="checkbox" class="wbs-sess-check" data-id="' + escAttr(s.id) + '" data-sess-part="row-check"' + sel + '>' : '') +
             '<span class="wbs-sess-main"><span class="wbs-sess-title" data-wbs-i18n-skip="1">' + esc(title) + '</span>' +
             '<span class="wbs-sess-meta">' + esc(fmtHumanTime(s.last_activity_at || s.updated_at || s.created_at)) + '</span></span>' +
             (batch ? '' : sessLinkControl('session', s.id, s.user_id, s.cwd, marked) + sessRowExport(s) + sessRowDelete(s)) +
             '<span class="wbs-sess-size" title="会话大小 消息和附件">' + sessionCopySizeText(s.totalBytes) + '</span>' +
+            (batch ? '<input type="checkbox" class="wbs-sess-check" data-id="' + escAttr(s.id) + '" data-sess-part="row-check"' + sel + '>' : '') +
             '</div>';
         });
         if (!arr.length) {
@@ -25502,6 +25594,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
       }
       listEl.innerHTML = html;
+      // indeterminate 是 DOM 属性不是 HTML 属性：半选的工作区框要在写入后补上横线态。
+      var wsBoxes = listEl.querySelectorAll ? listEl.querySelectorAll('.wbs-ws-check') : [];
+      for (var wbi = 0; wbi < wsBoxes.length; wbi++) {
+        var wsBox = wsBoxes[wbi];
+        if (wsBox && wsBox.getAttribute && wsBox.getAttribute('data-indeterminate') === '1') wsBox.indeterminate = true;
+      }
       listEl.scrollTop = keepScrollTop;
       if (keepFocusId || keepFocusGroup) {
         var focusTarget = null;
@@ -25524,19 +25622,40 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       if (typeof syncSessNarrowUI === 'function') syncSessNarrowUI(listEl);
       updateSessionSummary(countEl);
+      if (typeof syncSessStatusRail === 'function') syncSessStatusRail();
       bindSessEvents(listEl);
       // 折叠按钮在 renderSessions 之后定义：沙箱只切这一段时按存在性调用。
       if (typeof updateFoldAllButton === 'function') updateFoldAllButton();
+    }
+    // 概要行右缘跟下方列表内容右缘对齐：列表出纵向滚动条时按滚动条宽度内收，
+    // 避免「批量选择 / 导出 / 删除」比下面的分组卡片多探出一截。
+    function syncSessStatusRail() {
+      if (!sessionsPane) return;
+      var listEl = sessionsPane.querySelector('#wbs-sess-list');
+      var statusRow = sessionsPane.querySelector('#wbs-sess-status');
+      if (!listEl || !statusRow || !statusRow.style || !listEl.offsetWidth) return;
+      var gutter = Math.max(0, (Number(listEl.offsetWidth) || 0) - (Number(listEl.clientWidth) || 0));
+      statusRow.style.paddingRight = gutter ? gutter + 'px' : '';
+    }
+    function sessSelectedLabel(count) {
+      if (typeof sessTr === 'function') return sessTr('已选 {n} 个会话').replace('{n}', String(count));
+      return '已选 ' + count;
     }
     function updateSessionSummary(countEl) {
       if (!countEl) return;
       // 只报两个数：会话条数与总大小；连接状态在行内胶囊和会话连接图上看，
       // 这里再统计一遍只会和行上的状态打架。共享池开启时补两个状态标签。
+      var selectedNow = sessionsState.batchMode
+        ? filteredSessions().filter(function (s) { return sessionsState.selected && sessionsState.selected[s.id]; }).length
+        : 0;
       countEl.innerHTML = '<span class="wbs-sess-summary-tag">共 <strong>' + sessionCopyCountText(filteredSessions().length) + '</strong> 个会话</span>' +
         '<span class="wbs-sess-summary-tag wbs-sess-summary-size" title="所选账号全部会话的大小 不受时间和大小筛选影响">总大小 <strong>' + sessionCopySizeText(sessionsState.totalBytes) + '</strong></span>' +
         (isSharedPoolEnabledUI()
           ? '<span class="wbs-sess-summary-tag wbs-sess-summary-pool">共享池已开启</span>' +
             '<span class="wbs-sess-summary-tag wbs-sess-summary-pool">只保留单份存储</span>'
+          : '') +
+        (sessionsState.batchMode
+          ? '<span class="wbs-sess-summary-selected" id="wbs-sess-batch-count" role="status">' + esc(sessSelectedLabel(selectedNow)) + '</span>'
           : '');
     }
     function isSharedPoolEnabledUI() {
@@ -30642,10 +30761,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           updateSessCount();
           return;
         }
-        // 整行点击打开会话：按钮、复选框、菜单里的操作各自 return 过，走不到这里。
+        // 批量模式整行都能切换勾选，不必精准点中右侧小方框。
         var rowEl = t.closest ? t.closest('.wbs-sess-row') : null;
-        if (rowEl && !rowEl.classList.contains('wbs-sess-row-empty') && !sessionsState.batchMode) {
+        if (rowEl && !rowEl.classList.contains('wbs-sess-row-empty')) {
           var rowId = rowEl.getAttribute('data-id');
+          if (sessionsState.batchMode) {
+            if (!rowId) return;
+            e.preventDefault();
+            e.stopPropagation();
+            var nextOn = !(sessionsState.selected && sessionsState.selected[rowId]);
+            if (nextOn) sessionsState.selected[rowId] = true;
+            else if (sessionsState.selected) delete sessionsState.selected[rowId];
+            var rowCheck = rowEl.querySelector ? rowEl.querySelector('.wbs-sess-check') : null;
+            if (rowCheck) rowCheck.checked = nextOn;
+            updateSessCount();
+            return;
+          }
           if (rowId) {
             e.preventDefault();
             e.stopPropagation();
@@ -30676,27 +30807,77 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var n = filteredSessions().filter(function (s) { return sessionsState.selected[s.id]; }).length;
       var countEl = sessionsPane.querySelector('#wbs-sess-count');
       updateSessionSummary(countEl);
-      // 状态行单独成行后，没有统计内容（或批量条顶替了它）时不能留一条空白。
+      // 状态行单独成行后，没有统计内容时不能留一条空白；批量选择入口也在这一行，
+      // 进入批量后概要行必须继续存在，否则退出按钮就跟着消失了。
       var statusRow = countEl && countEl.parentNode;
       if (statusRow && statusRow.classList && statusRow.classList.contains('wbs-sess-status')) {
-        statusRow.hidden = !!sessionsState.batchMode || !countEl.innerHTML;
+        statusRow.hidden = !countEl.innerHTML;
       }
-      // 批量模式下「已选 N」显示在批量操作行内（模型页同款排版）
+      // 批量模式下「已选 N」显示在概要行内
       var bc = sessionsPane.querySelector('#wbs-sess-batch-count');
-      if (bc) bc.textContent = '已选 ' + n;
-      // 批量条上的同步/导出/删除常驻左对齐，未选中时只置灰。
-      // 按选中数显隐会让按钮来回跳位，点击「全选」和「删除」时落点跟着变。
+      if (bc) bc.textContent = typeof sessSelectedLabel === 'function' ? sessSelectedLabel(n) : ('已选 ' + n);
+      // 批量动作按钮（同步 / 导出 / 删除）只在选择模式出现，未选中时置灰；
+      // 导出运行中单独禁用。同步走多账号复制，共享池开启时由入口先提示关池。
       var cp = sessionsPane.querySelector('#wbs-sess-copy');
       var ex = sessionsPane.querySelector('#wbs-sess-export');
       var dl = sessionsPane.querySelector('#wbs-sess-delete');
-      if (cp) cp.disabled = !n;
-      if (ex) ex.disabled = !n || !!(sessionsState.exportJob && sessionsState.exportJob.running);
-      if (dl) dl.disabled = !n;
+      if (cp) {
+        cp.hidden = !sessionsState.batchMode;
+        cp.disabled = !n;
+      }
+      if (ex) {
+        ex.hidden = !sessionsState.batchMode;
+        ex.disabled = !n || !!(sessionsState.exportJob && sessionsState.exportJob.running);
+      }
+      if (dl) {
+        dl.hidden = !sessionsState.batchMode;
+        dl.disabled = !n;
+      }
+      if (typeof syncSessStatusRail === 'function') syncSessStatusRail();
       // 只剩空分组时不要让人进批量模式：进去以后复制/删除/同步都因为「已选 0」
       // 而隐藏，只剩一个「取消」，看起来像按钮坏了。
       var batchBtn = sessionsPane.querySelector('#wbs-sess-batch');
-      if (batchBtn) batchBtn.disabled = !sessionsState.batchMode && filteredSessions().length === 0;
+      if (batchBtn) {
+        batchBtn.disabled = !sessionsState.batchMode && filteredSessions().length === 0;
+        var batchLabel = sessionsState.batchMode ? '退出选择' : '批量选择';
+        if (typeof sessTr === 'function') batchLabel = sessTr(batchLabel);
+        batchBtn.textContent = batchLabel;
+        if (typeof batchBtn.setAttribute === 'function') {
+          batchBtn.setAttribute('aria-pressed', sessionsState.batchMode ? 'true' : 'false');
+        }
+        if (batchBtn.classList && batchBtn.classList.toggle) {
+          batchBtn.classList.toggle('is-active', !!sessionsState.batchMode);
+        }
+      }
+      // 单个会话勾选后同步所属工作区框：全选打勾、部分选中显示横线。
+      if (typeof syncSessWsChecks === 'function') syncSessWsChecks();
       syncCheckAllBtn();
+    }
+    // 批量模式下按当前勾选情况刷新每个工作区 / 任务组的组头复选框。
+    function syncSessWsChecks() {
+      if (!sessionsPane) return;
+      var listEl = sessionsPane.querySelector('#wbs-sess-list');
+      if (!listEl || !listEl.querySelectorAll) return;
+      var checks = listEl.querySelectorAll('.wbs-ws-check');
+      if (!checks || !checks.length) return;
+      var all = filteredSessions();
+      for (var i = 0; i < checks.length; i++) {
+        var w = String(checks[i].getAttribute('data-ws') || '');
+        var total = 0, selected = 0;
+        for (var j = 0; j < all.length; j++) {
+          var s = all[j];
+          var hit = w === '__TASKS__' ? isTaskSessionRecordUI(s) : sessionGroupKeyUI(s) === w;
+          if (!hit) continue;
+          total += 1;
+          if (sessionsState.selected && sessionsState.selected[s.id]) selected += 1;
+        }
+        var mixed = selected > 0 && selected < total;
+        checks[i].checked = total > 0 && selected === total;
+        checks[i].indeterminate = mixed;
+        if (typeof checks[i].setAttribute === 'function') {
+          checks[i].setAttribute('aria-checked', mixed ? 'mixed' : (checks[i].checked ? 'true' : 'false'));
+        }
+      }
     }
     // 全选按钮：根据当前是否全选切换图标（勾选框 空/勾选 两种状态）与文案
     function syncCheckAllBtn() {
@@ -30735,7 +30916,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var linkbar = sessionsPane.querySelector('#wbs-sess-linkbar');
       var batchBtn = sessionsPane.querySelector('#wbs-sess-batch');
       if (on) closeSessMoreMenu(false);
-      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-batch,#wbs-sess-mode-seg button,#wbs-sess-targets-btn,#wbs-sess-graph-btn,#wbs-sess-other,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-refresh,#wbs-sess-search,#wbs-sess-search-clear,#wbs-sess-auto-automations,#wbs-sess-official-scope-select,#wbs-sess-official-list').forEach(function (control) {
+      sessionsPane.querySelectorAll('.wbs-sess-filters button,.wbs-sess-filters select,#wbs-sess-mode-seg button,#wbs-sess-targets-btn,#wbs-sess-graph-btn,#wbs-sess-other,#wbs-sess-import,#wbs-sess-duplicates,#wbs-sess-purge,#wbs-sess-refresh,#wbs-sess-search,#wbs-sess-search-clear,#wbs-sess-auto-automations,#wbs-sess-official-scope-select,#wbs-sess-official-list').forEach(function (control) {
         control.disabled = !!on;
       });
       updateAutoCopyAllButton();
@@ -30744,12 +30925,32 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (typeof updateAutomationSyncButton === 'function') updateAutomationSyncButton();
       if (typeof updateSharedPoolButton === 'function') updateSharedPoolButton();
       if (filters) filters.hidden = !!on;
-      if (statusRow) statusRow.hidden = !!on;
+      // 概要行与批量选择按钮保持常驻：入口在概要行，退出也必须点得到它。
+      if (statusRow) statusRow.hidden = false;
       // 同步定时任务与筛选行同级：批量条接管这一屏时一起让位，避免两行工具抢视线。
       if (syncbar) syncbar.hidden = !!on;
       if (linkbar) linkbar.hidden = !!on;
-      if (batchBtn) batchBtn.hidden = !!on;
+      if (batchBtn) batchBtn.hidden = false;
       if (bar) bar.hidden = !on;
+    }
+
+    // 进入 / 退出批量选择：只看概要行与列表，勾选态落在 sessionsState.selected。
+    function setSessBatchMode(on) {
+      if (!sessionsPane) return;
+      var next = !!on;
+      if (next) {
+        // 批量只对列表里的会话生效：先退出搜索态，勾选不会落到隐藏的搜索结果上。
+        clearSessionSearch();
+        var resultsBox = sessionsPane.querySelector('#wbs-sess-search-results');
+        if (resultsBox) { resultsBox.hidden = true; resultsBox.innerHTML = ''; }
+        var listBox = sessionsPane.querySelector('#wbs-sess-list');
+        if (listBox) listBox.hidden = false;
+      }
+      sessionsState.batchMode = next;
+      sessionsState.selected = {};
+      setSessBatchBar(next);
+      renderSessions();
+      updateSessCount();
     }
 
     // 同步设置 / 其他设置弹窗：遮罩复用 wbs-modal-mask，统一用 hidden 属性开合。
@@ -31054,22 +31255,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         loadSessions();
         if (sessionsState.searchQuery) scheduleSessionSearch(0);
       });
-      // 批量操作：禁用顶部控件，退出通过「取消」按钮。
+      // 批量选择：入口在概要行右侧，进入后组头与行尾出现勾选框，再点一次退出。
       var batchBtn = sessionsPane.querySelector('#wbs-sess-batch');
       if (batchBtn) {
         batchBtn.addEventListener('click', function () {
-          if (sessionsState.batchMode) return; // 已在批量模式：仅取消可退出
-          // 批量只对列表里的会话生效：先退出搜索态，勾选不会落到隐藏的搜索结果上
-          clearSessionSearch();
-          var resultsBox = sessionsPane.querySelector('#wbs-sess-search-results');
-          if (resultsBox) { resultsBox.hidden = true; resultsBox.innerHTML = ''; }
-          var listBox = sessionsPane.querySelector('#wbs-sess-list');
-          if (listBox) listBox.hidden = false;
-          sessionsState.batchMode = true;
-          sessionsState.selected = {};
-          setSessBatchBar(true);
-          renderSessions();
-          updateSessCount();
+          setSessBatchMode(!sessionsState.batchMode);
         });
       }
       // 全局折叠：一次收起或展开所有有行的分组。
@@ -31209,18 +31399,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var doneBtn = sessionsPane.querySelector('#wbs-sess-done');
       if (doneBtn) {
         doneBtn.addEventListener('click', function () {
-          sessionsState.batchMode = false;
-          sessionsState.selected = {};
-          setSessBatchBar(false);
+          setSessBatchMode(false);
           // 退出批量后列表必须是可见的那一份，搜索结果区连同内容一起清掉
           var resultsBox = sessionsPane.querySelector('#wbs-sess-search-results');
           if (resultsBox) { resultsBox.hidden = true; resultsBox.innerHTML = ''; }
           var statusEl = sessionsPane.querySelector('#wbs-sess-search-status');
           if (statusEl) statusEl.textContent = '';
-          var listBox = sessionsPane.querySelector('#wbs-sess-list');
-          if (listBox) listBox.hidden = false;
-          renderSessions();
-          updateSessCount();
         });
       }
       // 弹窗取消
@@ -31652,13 +31836,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (sessionsPane.__wbsCopyReqSerial !== reqSerial) return;
         var accts = (d && d.accounts) || [];
         var curUid = (d && d.current && d.current.uid) || '';
-        // 选中会话当前所属账号（复制到原账号无意义，排除）
-        var ownerUids = {};
+        // 多账号同步：只有全部选中会话都属于同一个账号时，该账号才没有可同步
+        // 内容（复制到原账号会被服务端跳过）。跨账号勾选时每个账号都能承接其他
+        // 账号的会话，不能把所有所属账号整组排除，否则多账号全选后没有目标可选；
+        // 属于目标账号的那几条由服务端按 skipped 计数跳过。
+        var selectedRows = [];
         sessionsState.list.forEach(function (s) {
-          if (ids.indexOf(s.id) !== -1 && s.user_id) ownerUids[s.user_id] = true;
+          if (ids.indexOf(s.id) !== -1) selectedRows.push(s);
         });
-        if (!Object.keys(ownerUids).length && curUid) ownerUids[curUid] = true; // 兜底：无归属信息时排除当前账号
-        var targets = accts.filter(function (a) { return !ownerUids[a.uid]; });
+        var ownerUids = {};
+        var ownersComplete = selectedRows.length > 0;
+        selectedRows.forEach(function (s) {
+          var owner = String(s.user_id || '').trim();
+          if (owner) ownerUids[owner] = true; else ownersComplete = false;
+        });
+        var ownerList = Object.keys(ownerUids);
+        var excludedUid = ownersComplete && ownerList.length === 1 ? ownerList[0] : '';
+        if (!ownerList.length && curUid) excludedUid = curUid; // 兜底：选中会话都没有归属信息时排除当前账号
+        var targets = accts.filter(function (a) { return a.uid !== excludedUid; });
         if (!targets.length) {
           body.innerHTML = '<div class="wbs-empty">无可同步的目标账号 已排除会话所属账号</div>';
         } else {
@@ -31667,7 +31862,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             targets.map(function (a) {
               return '<option value="' + escAttr(a.uid) + '">' + esc(resolveAccountLabel(a, a.uid)) + '</option>';
             }).join('') +
-            '</select>';
+            '</select>' +
+            (ownerList.length > 1
+              ? '<div class="wbs-sess-copy-note">' + esc('已选会话来自 {n} 个账号 属于目标账号的会话会自动跳过'.replace('{n}', String(ownerList.length))) + '</div>'
+              : '');
           okBtn.disabled = false;
         }
         okBtn.onclick = function () {
@@ -31689,7 +31887,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
               var folder = String(s.cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop();
               return folder !== currentWorkspaceName;
             });
+            var skippedCount = Number(result && result.skipped) || 0;
             toast(sessionCopySummaryText(result) +
+              (skippedCount > 0 ? ' ' + ('跳过 {n} 个已在目标账号的会话'.replace('{n}', String(skippedCount))) : '') +
               (crossWorkspace && (Number(result && result.copied) || 0) > 0
                 ? ' 跨工作区会话请在对应项目窗口的历史中查看' : ''), false, root);
             showSessModal(false);
@@ -34773,6 +34973,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         else document.documentElement.removeAttribute('data-wbs-panel-open');
       } catch (_e) {}
       fab.classList.toggle('hidden', open); // 打开时隐藏按钮
+      // 面板打开期间机器人不参与定位（侧栏/会话区可能已变），关闭后立即按当前会话区边界重排。
+      if (!open) scheduleFabPos();
       if (typeof automationStop !== 'undefined' && automationStop && typeof automationStopState !== 'undefined') {
         automationStop.hidden = open || !automationStopState.runId;
         if (!automationStop.hidden) syncAutomationStopPosition();
@@ -34852,14 +35054,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (e && e.stopPropagation) e.stopPropagation();
         var rect = fab.getBoundingClientRect();
         var bottom = clampFabBottom(window.innerHeight - rect.bottom, rect.height || 32);
-        // 释放后水平吸附回右边，垂直位置保留。
+        // 释放后水平吸附回最近的会话区边缘（左或右），垂直位置保留。
+        var side = fabDockSide;
+        if (fabDragMoved) {
+          var bounds = fabConversationBounds();
+          var centerX = rect.left + rect.width / 2;
+          side = centerX > (bounds.left + bounds.right) / 2 ? 'right' : 'left';
+          rememberFabDockSide(side);
+        }
         if (fabSnapTimer !== null) {
           clearTimeout(fabSnapTimer);
           fabSnapTimer = null;
         }
         fab.classList.remove('is-dragging');
         fab.classList.add('is-snapping');
-        applyFabPosition(fab, fabAnchorOffsets().right, bottom);
+        applyFabPosition(fab, fabAnchorOffsets(rect.width || 52, side).right, bottom);
         syncAutomationStopPosition();
         try { localStorage.setItem(fabPositionKey(), String(Math.round(bottom))); } catch (_) {}
         fabDrag = null;
@@ -34880,10 +35089,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       fab: fab, window: window, document: document, listen: listen,
       storage: localStorage, settingKey: 'wbs-fab-auto-dock-' + PROFILE_ID,
       isDragging: function () { return !!fabDrag; },
-      rightEdge: function () {
-        var area = WBS_COMPAT.findConversationArea(document);
-        return area && area.rect ? area.rect.right : window.innerWidth;
-      },
+      dockSide: function () { return fabDockSide; },
+      bounds: fabConversationBounds,
     });
     registerDisposer(fabQuietMode.destroy);
     setupFabDrag();
@@ -42427,6 +42634,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-fab.is-quiet .click{transform:rotate(-90deg)}',
     '.wbs-fab.is-quiet .wbs-fab-health-dot{visibility:hidden}',
     '.wbs-fab.is-quiet .wbs-fab-antenna,.wbs-fab.is-quiet .wbs-fab-antenna-dot{visibility:hidden}',
+    '.wbs-fab.is-quiet.is-dock-left{clip-path:inset(-100px -100px -100px var(--wbs-fab-quiet-clip,0px))}',
+    '.wbs-fab.is-quiet.is-dock-left .click{transform:rotate(90deg)}',
     '.wbs-fab .button:focus-visible{outline:3px solid var(--wb-accent-blue,#4f86ff);outline-offset:5px}',
     '@media(prefers-reduced-motion:reduce){.wbs-fab,.wbs-fab .click{transition:none!important}.wbs-fab .eye,.wbs-fab .wbs-robot-cutout{animation:none!important;transition:none!important}}',
     '.wbs-fab.is-dragging{cursor:grabbing;transition:none !important}',
@@ -43655,8 +43864,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '#wbs-sess-batchbar{flex:0 0 auto;flex-basis:auto;margin-bottom:8px}',
     '.wbs-sess-status{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:0 0 auto;padding:2px 2px 6px}',
     '.wbs-sess-status .wbs-sess-count{margin-left:0;justify-content:flex-start;flex-wrap:wrap;gap:0 5px}',
+    // 概要行最右的动作组：批量模式显示导出 / 删除 / 退出选择，平时只有批量选择。
+    // 整组靠右，右缘与下方列表内容对齐（滚动条占位由 syncSessStatusRail 扣掉）。
+    '.wbs-sess-status .wbs-sess-actiongrp{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;margin-left:auto}',
+    '.wbs-sess-status .wbs-sess-pickbtn{flex:0 0 auto;height:26px;margin-left:0;padding:0 10px;font-size:12px;white-space:nowrap}',
+    '.wbs-sess-status .wbs-sess-batchbtn{flex:0 0 auto;height:26px;padding:0 10px;font-size:12px;white-space:nowrap}',
+    // 批量导出 / 删除只放图标：固定 26px 方形，悬浮反馈用主题色；删除仅悬浮时转红提示危险。
+    '.wbs-sess-status .wbs-sess-batchicon{width:26px;padding:0}',
+    '.wbs-sess-status .wbs-sess-batchdel:hover:not(:disabled){color:#d84a4a;border-color:color-mix(in srgb,#d84a4a 35%,transparent)}',
+    '.wbs-sess-status .wbs-sess-pickbtn.is-active{background:var(--wb-button-primary-bg,#141416);border-color:var(--wb-button-primary-bg,#141416);color:var(--wb-button-primary-fg,#fff)}',
+    '.wbs-sess-status .wbs-sess-pickbtn.is-active:hover{background:var(--wb-button-primary-bg-hover,var(--wb-button-primary-bg,#2a2a2e));color:var(--wb-button-primary-fg,#fff)}',
     // 概要行最左的全局折叠：与组头同一个 24px 方形按钮，收起时三角朝右。
     '.wbs-sess-status .wbs-sess-fold{flex:0 0 auto;margin-left:-4px}',
+    // 跨账号批量同步时目标账号下拉下方的说明：类名带 note 走提示文案门禁，标点只用空格。
+    '.wbs-sess-copy-note{margin-top:8px;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;overflow-wrap:anywhere}',
     '.wbs-modal-mask[hidden]{display:none!important}',
     // display:flex 会压过 UA 的 [hidden]：共享池档隐藏目标账号区靠的就是这个属性。
     // 同步方式三档：竖排卡片，档位名与后果说明同处一块；选中态用主题文字色描边与淡底。
@@ -43746,6 +43967,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // 选中行跟随主题：淡底 + 左侧细条都用主题文字色的透明度，不引外来蓝。
     '.wbs-sess-row:has(input:checked){background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 8%,transparent);box-shadow:inset 2px 0 0 color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 50%,transparent)}',
     '.wbs-sess-row input{margin:2px 0 0;accent-color:var(--wb-button-primary-bg,#1f1f1f);flex-shrink:0}',
+    // 批量选择：勾选框落在会话行与工作区组头最右，选一半的组头由 indeterminate 画横线。
+    '.wbs-sess-row .wbs-sess-check{flex:0 0 auto;width:14px;height:14px;margin:3px 0 0 2px;cursor:pointer}',
+    '.wbs-sess-group-head .wbs-ws-check{flex:0 0 auto;width:14px;height:14px;margin:0 0 0 2px;cursor:pointer}',
+    '.wbs-sess-check:indeterminate,.wbs-ws-check:indeterminate{accent-color:var(--wb-button-primary-bg,#1f1f1f)}',
     '.wbs-sess-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}',
     '.wbs-sess-title{font-size:12px;font-weight:600;color:var(--wb-color-text-primary,#1f1f1f);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-sess-size{flex:0 0 auto;min-width:54px;text-align:right;white-space:nowrap;font-size:12px;line-height:20px;font-variant-numeric:tabular-nums;color:var(--wb-color-text-secondary,#667085)}',

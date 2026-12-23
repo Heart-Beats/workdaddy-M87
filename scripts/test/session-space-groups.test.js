@@ -163,7 +163,7 @@ test('没有会话的官方空间也要下发给面板（空分组也列出）',
 // 「组补进去了但正文没渲染」这类半成品。分组/筛选函数（filteredSessions、
 // sessionSpacesUI、sessionGroupKeyUI、canonicalWorkspaceUI）直接执行 inject.js
 // 里的真实源码，避免测试桩与生产实现分叉后仍然显示绿。
-function renderSessionsInSandbox(sessions, spaceRows, stateExtra) {
+function renderSessionsInSandbox(sessions, spaceRows, stateExtra, hooks) {
   const source = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
   // 切片要一直覆盖到 renderSessions 依赖的 isSharedPoolEnabledUI（定义在其后），
   // 但停在 updateAutoCopyAllButton 之前，那里开始是界面按钮而不是分组逻辑。
@@ -210,6 +210,7 @@ function renderSessionsInSandbox(sessions, spaceRows, stateExtra) {
     },
     root: {},
     toast: function () {},
+    ...(hooks || {}),
   };
   vm.createContext(sandbox);
   vm.runInContext(code + '\nrenderSessions();', sandbox, { filename: 'inject-renderSessions.js' });
@@ -245,6 +246,157 @@ test('批量模式下只有含会话的空间才出现整组勾选框', () => {
   assert.match(html, /该空间还没有会话/);
   // 有会话的空间已经在 groups 里，不能再补一个同名空组。
   assert.equal((html.match(/wbs-sess-group-head"/g) || []).length, 2);
+});
+
+test('批量模式下工作区全选打勾，取消一条变横线，框选都在右边', () => {
+  const spaces = [{ id: 'space-work', uid: 'uid-a', name: 'WorkDaddy', order: 1, pinned: false, path: 'E:\\WorkDaddy', sessionCount: 2 }];
+  const rows = [
+    { id: 's1', user_id: 'uid-a', title: '会话一', cwd: 'E:\\WorkDaddy', spaceId: 'space-work', spaceName: 'WorkDaddy', totalBytes: 10, last_activity_at: 2 },
+    { id: 's2', user_id: 'uid-a', title: '会话二', cwd: 'E:\\WorkDaddy', spaceId: 'space-work', spaceName: 'WorkDaddy', totalBytes: 20, last_activity_at: 1 },
+  ];
+  const wsTag = function (html) {
+    const m = /<input type="checkbox" class="wbs-ws-check"[^>]*>/.exec(html);
+    return m ? m[0] : '';
+  };
+  // 选一部分：工作区框不勾选，带半选标记（浏览器里由 indeterminate 画横线）。
+  const partial = renderSessionsInSandbox(rows, spaces, { batchMode: true, selected: { s1: true } });
+  const partialTag = wsTag(partial.html);
+  assert.match(partialTag, /data-indeterminate="1"/, '部分选中要有半选标记');
+  assert.match(partialTag, /aria-checked="mixed"/, '半选要声明 mixed');
+  assert.doesNotMatch(partialTag, /\schecked(?=\s|>)/, '部分选中不能打勾');
+  // 全部选中：打勾，不带半选。
+  const all = renderSessionsInSandbox(rows, spaces, { batchMode: true, selected: { s1: true, s2: true } });
+  assert.match(wsTag(all.html), /\schecked(?=\s|>)/, '全部选中要打勾');
+  assert.doesNotMatch(wsTag(all.html), /data-indeterminate/, '全部选中不能再画横线');
+  // 一个没选：空框。
+  const none = renderSessionsInSandbox(rows, spaces, { batchMode: true, selected: {} });
+  assert.doesNotMatch(wsTag(none.html), /\schecked(?=\s|>)/);
+  assert.doesNotMatch(wsTag(none.html), /data-indeterminate/);
+  // 位置：组头勾选框在最近活动之后，会话行勾选框在大小之后，都在最右。
+  const headStart = partial.html.indexOf('wbs-sess-group-head');
+  const head = partial.html.slice(headStart, partial.html.indexOf('</div>', headStart));
+  assert.ok(head.indexOf('wbs-sess-group-activity') < head.indexOf('wbs-ws-check'), '工作区勾选框在组头最右');
+  const rowAt = partial.html.indexOf('class="wbs-sess-row"');
+  const rowEnd = partial.html.indexOf('</div>', rowAt);
+  const row = partial.html.slice(rowAt, rowEnd);
+  assert.ok(row.indexOf('wbs-sess-size') < row.indexOf('wbs-sess-check'), '会话勾选框在行最右');
+});
+
+// 直接执行真实源码：单条勾选后同步工作区复选框的半选状态与行/组点击切换。
+test('工作区半选状态随单条勾选实时更新，组头与会话行都能切换勾选', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'inject.js'), 'utf8').replace(/\r\n/g, '\n');
+  const syncStart = source.indexOf('    function syncSessWsChecks() {');
+  const syncEnd = source.indexOf('    // 全选按钮', syncStart);
+  assert.ok(syncStart > 0 && syncEnd > syncStart, 'syncSessWsChecks 源码切片失败');
+  const check = {
+    checked: true,
+    indeterminate: false,
+    attrs: { 'data-ws': 'ws-key' },
+    getAttribute: function (name) { return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null; },
+    setAttribute: function (name, value) { this.attrs[name] = String(value); },
+  };
+  const listEl = { querySelectorAll: function (sel) { return sel === '.wbs-ws-check' ? [check] : []; } };
+  const state = {
+    uid: 'uid-a',
+    list: [
+      { id: 's1', user_id: 'uid-a', cwd: 'E:\\WorkDaddy', totalBytes: 10 },
+      { id: 's2', user_id: 'uid-a', cwd: 'E:\\WorkDaddy', totalBytes: 20 },
+    ],
+    selected: { s1: true },
+    batchMode: true,
+    minBytes: 0,
+  };
+  const sandbox = {
+    sessionsState: state,
+    sessionsPane: { querySelector: function (sel) { return sel === '#wbs-sess-list' ? listEl : null; } },
+    filteredSessions: function () { return state.list; },
+    isTaskSessionRecordUI: function () { return false; },
+    sessionGroupKeyUI: function () { return 'ws-key'; },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(source.slice(syncStart, syncEnd), sandbox, { filename: 'inject-syncSessWsChecks.js' });
+  sandbox.syncSessWsChecks();
+  assert.equal(check.checked, false, '只选一条时工作区不能打勾');
+  assert.equal(check.indeterminate, true, '只选一条时工作区要显示横线');
+  assert.equal(check.getAttribute('aria-checked'), 'mixed');
+  state.selected = { s1: true, s2: true };
+  sandbox.syncSessWsChecks();
+  assert.equal(check.checked, true, '全部选中要打勾');
+  assert.equal(check.indeterminate, false, '全部选中清除横线');
+  state.selected = {};
+  sandbox.syncSessWsChecks();
+  assert.equal(check.checked, false);
+  assert.equal(check.indeterminate, false);
+
+  // 绑定事件：点组头全选整组、点会话行切换单条。
+  const bindStart = source.indexOf('    function bindSessEvents(listEl) {');
+  const bindEnd = source.indexOf('    function updateSessCount() {', bindStart);
+  assert.ok(bindStart > 0 && bindEnd > bindStart, 'bindSessEvents 源码切片失败');
+  const rowCheck = { checked: false, attrs: { 'data-id': 's1' }, getAttribute: function (n) { return this.attrs[n] || null; } };
+  const rowEl = {
+    attrs: { 'data-id': 's1' },
+    classList: { contains: function () { return false; } },
+    getAttribute: function (n) { return this.attrs[n] || null; },
+    querySelector: function (sel) { return sel === '.wbs-sess-check' ? rowCheck : null; },
+  };
+  const wsCheck = {
+    checked: true,
+    attrs: { 'data-ws': 'ws-key' },
+    getAttribute: function (n) { return this.attrs[n] || null; },
+  };
+  const fakeList = {
+    querySelectorAll: function () { return []; },
+    addEventListener: function () {},
+    onclick: null,
+    onkeydown: null,
+  };
+  let renderCalls = 0;
+  let countCalls = 0;
+  const actionState = { uid: 'uid-a', selected: {}, batchMode: true };
+  const actionSandbox = {
+    sessionsState: actionState,
+    sessListClick: null,
+    reanchorSessPop: function () {},
+    closeSessPop: function () {},
+    filteredSessions: function () { return state.list; },
+    isTaskSessionRecordUI: function () { return false; },
+    sessionGroupKeyUI: function () { return 'ws-key'; },
+    renderSessions: function () { renderCalls += 1; },
+    updateSessCount: function () { countCalls += 1; },
+    openCopiedSession: function () { throw new Error('批量模式不能打开会话'); },
+  };
+  vm.createContext(actionSandbox);
+  vm.runInContext(source.slice(bindStart, bindEnd), actionSandbox, { filename: 'inject-bindSessEvents.js' });
+  actionSandbox.bindSessEvents(fakeList);
+  const clickEvent = function (target) {
+    return { target: target, preventDefault: function () {}, stopPropagation: function () {} };
+  };
+  // 点组头全选：整组两条都选中。
+  fakeList.onclick(clickEvent({ closest: function (sel) { return sel === '.wbs-ws-check' ? wsCheck : null; } }));
+  assert.deepEqual(actionState.selected, { s1: true, s2: true });
+  assert.equal(renderCalls, 1, '组头全选后重绘行勾选框');
+  // 点会话行任意位置：切换单条，并同步行勾选框。
+  actionState.selected = {};
+  fakeList.onclick(clickEvent({ closest: function (sel) { return sel === '.wbs-sess-row' ? rowEl : null; } }));
+  assert.equal(actionState.selected.s1, true, '点会话行要勾上该会话');
+  assert.equal(rowCheck.checked, true, '行内勾选框跟着点亮');
+  assert.ok(countCalls >= 1, '勾选变化要刷新计数');
+  fakeList.onclick(clickEvent({ closest: function (sel) { return sel === '.wbs-sess-row' ? rowEl : null; } }));
+  assert.notEqual(actionState.selected.s1, true, '再点一次取消勾选');
+  assert.equal(rowCheck.checked, false);
+  // 直接点会话勾选框：按勾选框状态写入。
+  const directCheck = { checked: true, attrs: { 'data-id': 's2' }, getAttribute: function (n) { return this.attrs[n] || null; } };
+  fakeList.onclick(clickEvent({ closest: function (sel) { return sel === '.wbs-sess-check' ? directCheck : null; } }));
+  assert.equal(actionState.selected.s2, true);
+});
+
+test('列表为空时仍刷新概要行与批量入口状态', () => {
+  let countCalls = 0;
+  const { html } = renderSessionsInSandbox([], [], {}, {
+    updateSessCount: function () { countCalls += 1; },
+  });
+  assert.equal(countCalls, 1, '空列表分支也要走 updateSessCount 同步批量按钮禁用与概要行');
+  assert.match(html, /当前筛选下没有会话/);
 });
 
 test('既没有会话也没有官方空间时保留原来的空态', () => {

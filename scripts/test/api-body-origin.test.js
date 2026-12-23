@@ -278,15 +278,23 @@ test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程'
   assert.match(job, /download-artifact@v4/);
   assert.match(job, /smoke-portable\.ps1/);
 
-  // 冒烟脚本必须使用隔离数据目录、独立 UI/CDP 端口，并覆盖状态/面板/残留三项。
+  // 冒烟脚本必须使用隔离数据目录、独立 UI/CDP/锁端口，并覆盖状态/面板/残留三项。
   assert.match(smokeScript, /WBSWITCH_DATA_DIR/);
   assert.match(smokeScript, /WBSWITCH_CDP_PORT/);
   assert.match(smokeScript, /WBSWITCH_PORT/);
+  assert.match(smokeScript, /WBSWITCH_LOCK_PORT/, 'watchdog 单实例锁端口必须随冒烟隔离，不能被本机正式实例占用');
   assert.match(smokeScript, /BUILD_PRODUCTS/);
   assert.match(smokeScript, /\/api\/status/);
   assert.match(smokeScript, /\/api\/inject/);
   assert.match(smokeScript, /wbs-root/);
   assert.match(smokeScript, /api\/shutdown/);
+
+  // 远端 CI 运行器以管理员且无交互桌面执行，原生 Launcher.exe 按设计拒绝该会话启动；
+  // 冒烟必须用包内 Node 直接启动 watchdog，再校验 daemon 接口。
+  assert.match(smokeScript, /scripts\\watchdog\.js/, '必须通过包内 watchdog 拉起 daemon');
+  assert.match(smokeScript, /scripts\\runtime\\node\\node\.exe/, '必须使用包内 Node 运行时');
+  assert.doesNotMatch(smokeScript, /Start-Process\s+-FilePath\s+\$launcher/, '冒烟不能再经原生启动器，管理员无桌面会话必然超时');
+  assert.match(smokeScript, /native-launcher\.log/, '失败时要输出原生启动器日志便于定位');
 
   // 既有的 8 资产 / 4 便携包流程原样保留。
   assert.match(workflow, /期望 8 个发布资产/);
