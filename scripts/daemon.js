@@ -3959,86 +3959,166 @@ async function applyUpdateOnce() {
 }
 
 
-let logWriteCount = 0;
-let nextLogRotateCheck = 100;
-function rotateLogsIfNeeded() {
-  const file = logFile(DATA_DIR);
-  try {
-    if (fs.statSync(file).size < 10 * 1024 * 1024) return;
-    for (let i = 2; i >= 1; i--) {
-      const older = file + '.' + i;
-      const newer = file + '.' + (i + 1);
-      try { fs.unlinkSync(newer); } catch (_) {}
-      try { fs.renameSync(older, newer); } catch (_) {}
-    }
-    fs.renameSync(file, file + '.1');
-  } catch (_) {}
-}
-
+// [log-sink] begin
+// 日志按文件分层：daemon.log 只记 WorkDaddy 自身诊断；官方页面渲染进程的控制台/异常
+// 噪声单独写 daemon-renderer.log，避免大量重复渲染输出把真实诊断在两天内轮转冲掉。
+const LOG_ROTATE_MAX_BYTES = 10 * 1024 * 1024;
 // 日志改为缓冲 + 异步批量写入：自动化高峰时避免每条日志一次同步 append 阻塞 event loop。
 const LOG_FLUSH_DELAY = 120;
 const LOG_BUFFER_MAX_CHARS = 256 * 1024;
-let logBuffer = '';
-let logFlushTimer = null;
-let logFlushInFlight = false;
-function countLogLines(text) {
-  let count = 0;
-  for (let i = 0; i < text.length; i++) if (text[i] === '\n') count++;
-  return count;
+const RENDERER_LOG_FILE_NAME = 'daemon-renderer.log';
+const RENDERER_DUPLICATE_WINDOW_MS = 60 * 1000;
+const RENDERER_DUPLICATE_MAX_ENTRIES = 256;
+const RENDERER_SUMMARY_MAX_CHARS = 600;
+
+function rendererLogFile(dataDir) {
+  return path.join(dataDir, RENDERER_LOG_FILE_NAME);
 }
-function maybeRotateLogs(lines) {
-  logWriteCount += lines;
-  if (logWriteCount < nextLogRotateCheck) return;
-  nextLogRotateCheck = logWriteCount + 100;
-  rotateLogsIfNeeded();
+
+function createLogSink(filePathFn) {
+  let writeCount = 0;
+  let nextRotateCheck = 100;
+  let buffer = '';
+  let timer = null;
+  let inFlight = false;
+  const countLines = (text) => {
+    let count = 0;
+    for (let i = 0; i < text.length; i++) if (text[i] === '\n') count++;
+    return count;
+  };
+  const rotateIfNeeded = () => {
+    const file = filePathFn();
+    try {
+      if (fs.statSync(file).size < LOG_ROTATE_MAX_BYTES) return;
+      for (let i = 2; i >= 1; i--) {
+        const older = file + '.' + i;
+        const newer = file + '.' + (i + 1);
+        try { fs.unlinkSync(newer); } catch (_) {}
+        try { fs.renameSync(older, newer); } catch (_) {}
+      }
+      fs.renameSync(file, file + '.1');
+    } catch (_) {}
+  };
+  const maybeRotate = (lines) => {
+    writeCount += lines;
+    if (writeCount < nextRotateCheck) return;
+    nextRotateCheck = writeCount + 100;
+    rotateIfNeeded();
+  };
+  const flushSync = () => {
+    if (!buffer) return;
+    const text = buffer;
+    buffer = '';
+    try {
+      maybeRotate(countLines(text));
+      fs.appendFileSync(filePathFn(), text);
+    } catch (_) {
+      /* 忽略日志错误 */
+    }
+  };
+  const flush = () => {
+    if (inFlight || !buffer) return;
+    const text = buffer;
+    buffer = '';
+    inFlight = true;
+    try {
+      maybeRotate(countLines(text));
+      fs.appendFile(filePathFn(), text, () => {
+        inFlight = false;
+        if (buffer) flush();
+      });
+    } catch (_) {
+      inFlight = false;
+    }
+  };
+  const schedule = () => {
+    if (timer) return;
+    timer = setTimeout(() => {
+      timer = null;
+      flush();
+    }, LOG_FLUSH_DELAY);
+    timer.unref && timer.unref();
+  };
+  const write = (line) => {
+    buffer += line;
+    if (buffer.length >= LOG_BUFFER_MAX_CHARS) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      flush();
+    } else {
+      schedule();
+    }
+  };
+  return { write, flush, flushSync };
 }
-function flushLogBufferSync() {
-  if (!logBuffer) return;
-  const text = logBuffer;
-  logBuffer = '';
-  try {
-    maybeRotateLogs(countLogLines(text));
-    fs.appendFileSync(logFile(DATA_DIR), text);
-  } catch (_) {
-    /* 忽略日志错误 */
-  }
-}
-function flushLogBuffer() {
-  if (logFlushInFlight || !logBuffer) return;
-  const text = logBuffer;
-  logBuffer = '';
-  logFlushInFlight = true;
-  try {
-    maybeRotateLogs(countLogLines(text));
-    fs.appendFile(logFile(DATA_DIR), text, () => {
-      logFlushInFlight = false;
-      if (logBuffer) flushLogBuffer();
-    });
-  } catch (_) {
-    logFlushInFlight = false;
-  }
-}
-function scheduleLogFlush() {
-  if (logFlushTimer) return;
-  logFlushTimer = setTimeout(() => {
-    logFlushTimer = null;
-    flushLogBuffer();
-  }, LOG_FLUSH_DELAY);
-  logFlushTimer.unref && logFlushTimer.unref();
+
+const mainLogSink = createLogSink(() => logFile(DATA_DIR));
+const rendererLogSink = createLogSink(() => rendererLogFile(DATA_DIR));
+function formatLogLine(message) {
+  return `[${new Date().toISOString()}] [client=${PROFILE.name}] [profile=${PROFILE.id}] ${message}\n`;
 }
 function log(...args) {
-  const line = `[${new Date().toISOString()}] [client=${PROFILE.name}] [profile=${PROFILE.id}] ${redactDiagnosticText(args.join(' '), 4000)}\n`;
   // launchd/nohup 已把 stdout 重定向到同一个文件；只写一次，避免每条日志重复。
-  logBuffer += line;
-  if (logBuffer.length >= LOG_BUFFER_MAX_CHARS) {
-    if (logFlushTimer) { clearTimeout(logFlushTimer); logFlushTimer = null; }
-    flushLogBuffer();
-  } else {
-    scheduleLogFlush();
-  }
+  mainLogSink.write(formatLogLine(redactDiagnosticText(args.join(' '), 4000)));
+}
+function flushLogBuffer() {
+  mainLogSink.flush();
 }
 // 进程退出时把缓冲写盘；async 写入不保证在 exit 前完成，因此这里用同步兜底。
+function flushLogBufferSync() {
+  mainLogSink.flushSync();
+  rendererLogSink.flushSync();
+}
+// 渲染日志默认只写首行摘要：去掉 JS 调用堆栈，同内容在冷却窗口内只记一条并累计次数；
+// 需要完整堆栈时设置 WORKDADDY_RENDERER_DEBUG=1，再按原样写入。
+function rendererDebugEnabled() {
+  return process.env.WORKDADDY_RENDERER_DEBUG === '1';
+}
+function summarizeRendererMessage(value) {
+  const lines = String(value == null ? '' : value).split(/\r?\n/);
+  const kept = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^at\s+/.test(trimmed)) continue;
+    kept.push(trimmed);
+    if (kept.join(' ').length >= RENDERER_SUMMARY_MAX_CHARS) break;
+  }
+  return kept.join(' ').replace(/\s+/g, ' ').trim().slice(0, RENDERER_SUMMARY_MAX_CHARS);
+}
+const rendererDuplicateState = new Map();
+function logRendererEvent(type, value) {
+  const level = String(type || 'log');
+  const full = redactDiagnosticText(value == null ? '' : value, 4000);
+  if (rendererDebugEnabled()) {
+    rendererLogSink.write(formatLogLine(`[renderer:${level}] ${full}`));
+    return;
+  }
+  const summary = summarizeRendererMessage(full);
+  if (!summary) return;
+  const key = level + '\n' + summary;
+  const existing = rendererDuplicateState.get(key);
+  if (existing) {
+    existing.count += 1;
+    return;
+  }
+  if (rendererDuplicateState.size >= RENDERER_DUPLICATE_MAX_ENTRIES) {
+    // 极端刷屏时限制合并表规模，超出后直接逐条写摘要，不再占用内存。
+    rendererLogSink.write(formatLogLine(`[renderer:${level}] ${summary}`));
+    return;
+  }
+  const record = { count: 1, timer: null };
+  rendererDuplicateState.set(key, record);
+  rendererLogSink.write(formatLogLine(`[renderer:${level}] ${summary}`));
+  record.timer = setTimeout(() => {
+    rendererDuplicateState.delete(key);
+    if (record.count > 1) {
+      rendererLogSink.write(formatLogLine(`[renderer:${level}] 冷却期内重复 ${record.count} 次: ${summary}`));
+    }
+  }, RENDERER_DUPLICATE_WINDOW_MS);
+  record.timer.unref && record.timer.unref();
+}
 process.on('exit', flushLogBufferSync);
+// [log-sink] end
 // 取钥/解密诊断必须和主日志写在同一处：自定义 WBSWITCH_DATA_DIR 或多 profile 时，
 // lib 自己拼出来的路径会和真正的 daemon.log 分家，用户只能看到「未唯一确认」。
 setWdCompatLogSink((text) => log(text));
@@ -6307,7 +6387,7 @@ function onCdpEvent(method, params) {
       } catch (_) {
         args = [];
       }
-      log(`[renderer:${type}] ${redactDiagnosticText(args.join(' '))}`);
+      logRendererEvent(type, args.join(' '));
       break;
     }
     case 'Runtime.exceptionThrown': {
@@ -6317,7 +6397,7 @@ function onCdpEvent(method, params) {
         d.exception && d.exception.description !== undefined
           ? d.exception.description
           : (d.exception && d.exception.value !== undefined ? String(d.exception.value) : '');
-      log('[renderer:exception] ' + redactDiagnosticText(desc || d.text || ''));
+      logRendererEvent('exception', desc || d.text || '');
       break;
     }
     case 'Runtime.executionContextCreated': {
@@ -11035,7 +11115,7 @@ async function collectDiagnostics(reason) {
     generatedAt: new Date().toISOString(),
     reason: reason || 'manual',
     daemon: { version: DAEMON_VERSION, buildId: DAEMON_BUILD_ID, pid: process.pid, platform: process.platform, arch: process.arch, node: process.version },
-    paths: { dataDir: DATA_DIR, logFile: logFile(DATA_DIR), diagnosticsFile: DIAGNOSTICS_FILE, authFile: currentAuthFile(), authFiles: listAuthRecords().map((item) => item.file) },
+    paths: { dataDir: DATA_DIR, logFile: logFile(DATA_DIR), rendererLogFile: rendererLogFile(DATA_DIR), diagnosticsFile: DIAGNOSTICS_FILE, authFile: currentAuthFile(), authFiles: listAuthRecords().map((item) => item.file) },
     cdp: { connected: cdp.connected, port: cdp.port, targetUrl: redactDiagnosticText(cdp.targetUrl || '', 2000), error: redactDiagnosticText(cdp.error || '', 2000), targets },
     injection: null,
     logTail: readLogTail(),
