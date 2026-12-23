@@ -129,7 +129,7 @@ test('daemon 的解析路径接入自愈，环境变量显式覆盖仍然失败�
     .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
   assert.ok(daemon.includes('selectProfileBinary({'), '解析客户端路径必须走统一的安装选择');
   assert.ok(daemon.includes('configuredRecorded: true'), '记录存在但路径失效也要交给同一条选择逻辑');
-  assert.ok(daemon.includes('healWorkBuddyTarget(entry, configuredTarget)'), '过期记录必须写回可用路径');
+  assert.match(daemon, /healWorkBuddyTarget\(entry, configuredTarget/, '过期记录必须写回可用路径');
   assert.ok(daemon.includes('PROFILE.appPath = entry'), '注入安装根要跟随实际安装，否则面板不再注入');
   assert.ok(daemon.includes('officialInstallEntry(selection.binary, PROFILE.binaryNames)'),
     '重启入口要落在安装根的启动桩上');

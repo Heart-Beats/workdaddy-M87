@@ -7121,16 +7121,19 @@ function queryWindowsWorkBuddyProcesses() {
 // 留下的记录会让它与实际运行的安装不再一致；此时把记录改写成实际入口，避免切换账号、
 // 重新登录、检查更新永久停在「正从另一安装目录运行」。写失败不影响本次会话：本次仍按
 // 实际安装执行，下次启动会重新解析。
-function healWorkBuddyTarget(binary, configuredTarget) {
+function healWorkBuddyTarget(binary, configuredTarget, options = {}) {
   const entry = String(binary || '').trim();
   if (!entry) return false;
+  const runningBinary = options && typeof options === 'object' ? options.runningBinary : '';
   try {
     const healed = buildOfficialTargetFromBinary({
       binary: entry,
       profileId: PROFILE.id,
-      // 版本由实际安装目录与 install-manifest.json 解析，不能沿用旧记录或启动桩版本。
+      // 版本由实际安装目录与 install-manifest.json 解析，不能沿用旧记录或启动桩版本；
+      // 多个版本目录并存时优先认运行中的可执行文件所在版本。
       version: '',
       platform: 'win32',
+      runningBinary,
     });
     if (configuredTarget && configuredTarget.cdp) healed.cdp = configuredTarget.cdp;
     writeWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id, target: healed, platform: 'win32' });
@@ -7178,7 +7181,7 @@ function resolveWorkBuddyBinary() {
   const runningBin = selectRunningProfileBinary(PROFILE_BINARY_NAMES, processEnumeration.processes, {
     acceptBinary: (binary) => !foreignInstall(binary),
   });
-  const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
+  const configuredTarget = readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id, runningBinary: runningBin });
   const recordedBin = tryFile(configuredTarget.binary);
   // 旧版本可能已经把另一产品的安装写进记录。它不是本产品的客户端位置，不能用来
   // 选择入口；按「记录缺失」继续解析，选中本产品安装后再把记录改回来。
@@ -7205,7 +7208,7 @@ function resolveWorkBuddyBinary() {
     if (!recordIsForeign || !binary) return binary;
     const entry = officialInstallEntry(binary, PROFILE.binaryNames) || binary;
     log('[target] 记录的客户端路径属于另一产品安装 已改写为本产品安装: ' + entry);
-    healWorkBuddyTarget(entry, configuredTarget);
+    healWorkBuddyTarget(entry, configuredTarget, { runningBinary: binary });
     if (entry) PROFILE.appPath = entry;
     return entry;
   };
@@ -7228,7 +7231,7 @@ function resolveWorkBuddyBinary() {
       const entry = officialInstallEntry(selection.binary, PROFILE.binaryNames) || selection.binary;
       log('[target] 记录的客户端路径与运行中的安装不一致 已改用实际安装: recorded=' +
         ((configuredTarget && configuredTarget.binary) || 'missing') + ' entry=' + entry);
-      healWorkBuddyTarget(entry, configuredTarget);
+      healWorkBuddyTarget(entry, configuredTarget, { runningBinary: selection.binary || runningBin });
       if (entry) PROFILE.appPath = entry;
       return (wbBinaryCache = entry);
     }

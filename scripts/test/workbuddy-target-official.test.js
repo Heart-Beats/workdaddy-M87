@@ -418,7 +418,7 @@ test('官方目标版本取实际安装目录与 install-manifest.json，不沿�
   assert.equal(fromStub.version, '5.13.2', '版本必须跟随实际安装而不是启动桩旧版本');
   assert.deepEqual(fromStub.processNames, ['WorkBuddy.exe', 'WorkBuddy-app.exe']);
 
-  // 没有 install-manifest.json 时退回最大版本目录名。
+  // 没有 install-manifest.json 时按目录修改时间取最新；时间相同再按版本号大者优先。
   const { stub: stubNoManifest } = fakeOfficialInstall(t, { versionDirs: ['5.12.9', '5.13.2'] });
   const byDirName = targetLib.buildOfficialTargetFromBinary({
     ...options, binary: stubNoManifest, profileId: 'workbuddy-cn', version: '5.12.9',
@@ -578,4 +578,95 @@ test('环境变量覆盖叠加自愈写回时只写文件自身的修复结果',
   assert.equal(written.clientType, 'official', '自愈要写回文件');
   assert.equal(written.dataRoot, defaultRoot);
   assert.equal(written.binary, storedBinary, '写回不能用环境变量里的二进制覆盖文件记录');
+});
+
+function fakeMultiVersionInstall(t, specs) {
+  const installRoot = tempDir(t, 'wd-official-multi-');
+  for (const spec of specs) {
+    const versionDir = pathApi.join(installRoot, 'versions', spec.version);
+    const manifestFile = pathApi.join(versionDir, 'resources', 'install-manifest.json');
+    if (spec.manifest) touch(manifestFile, JSON.stringify(spec.manifest));
+    touch(pathApi.join(versionDir, 'WorkBuddy-app.exe'));
+    if (Number.isFinite(spec.mtime)) {
+      const when = new Date(spec.mtime);
+      for (const target of [manifestFile, pathApi.join(versionDir, 'WorkBuddy-app.exe'), versionDir]) {
+        if (!fs.existsSync(target)) continue;
+        try { fs.utimesSync(target, when, when); } catch (_) {}
+      }
+    }
+  }
+  const stub = pathApi.join(installRoot, 'WorkBuddy.exe');
+  touch(stub);
+  return { installRoot, stub };
+}
+
+test('多版本并存时按安装清单 generatedAt 取最新安装，不取版本号最大', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const { stub } = fakeMultiVersionInstall(t, [
+    { version: '5.13.3', manifest: { appVersion: '5.13.3', generatedAt: '2026-12-01T00:00:00.000Z' } },
+    { version: '5.13.2', manifest: { appVersion: '5.13.2', generatedAt: '2026-12-20T00:00:00.000Z' } },
+  ]);
+  const target = targetLib.buildOfficialTargetFromBinary({
+    platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+    binary: stub, profileId: 'workbuddy-cn', version: '5.13.0',
+  });
+  assert.equal(target.version, '5.13.2', '降级或回滚后实际安装是清单时间最新的那份，不是版本号最大的残留目录');
+});
+
+test('多版本并存时运行中的可执行文件版本优先于安装清单时间', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const { installRoot, stub } = fakeMultiVersionInstall(t, [
+    { version: '5.13.3', manifest: { appVersion: '5.13.3', generatedAt: '2026-12-01T00:00:00.000Z' } },
+    { version: '5.13.2', manifest: { appVersion: '5.13.2', generatedAt: '2026-12-20T00:00:00.000Z' } },
+  ]);
+  const running = pathApi.join(installRoot, 'versions', '5.13.3', 'WorkBuddy-app.exe');
+  const target = targetLib.buildOfficialTargetFromBinary({
+    platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+    binary: stub, profileId: 'workbuddy-cn', version: '5.13.0', runningBinary: running,
+  });
+  assert.equal(target.version, '5.13.3');
+
+  const dataDir = tempDir(t, 'wd-official-multi-read-');
+  const file = path.join(dataDir, 'workbuddy-target.json');
+  fs.writeFileSync(file, JSON.stringify({
+    schemaVersion: 1,
+    clientType: 'official',
+    profileId: 'workbuddy-cn',
+    binary: stub,
+    version: '5.13.0',
+    processNames: ['WorkBuddy.exe'],
+    dataRoot: pathApi.join(home, '.workbuddy'),
+    cdp: { mode: 'argument', port: 9222 },
+    capabilities: { accounts: false },
+  }, null, 2) + '\n');
+  const read = targetLib.readWorkBuddyTarget({
+    dataDir, profileId: 'workbuddy-cn', platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+    runningBinary: running,
+  });
+  assert.equal(read.version, '5.13.3', '读取校正也要优先认运行中的版本');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).version, '5.13.3');
+});
+
+test('没有清单时间时取修改时间最新的版本目录，不取版本号最大', (t) => {
+  const { home, localAppData, xdgDataHome } = platformPaths(t);
+  const { stub } = fakeMultiVersionInstall(t, [
+    { version: '5.13.9', mtime: Date.parse('2026-12-01T00:00:00.000Z') },
+    { version: '5.13.2', mtime: Date.parse('2026-12-20T00:00:00.000Z') },
+  ]);
+  const target = targetLib.buildOfficialTargetFromBinary({
+    platform: PLATFORM, home, localAppData, xdgDataHome, env: {},
+    binary: stub, profileId: 'workbuddy-cn', version: '5.13.0',
+  });
+  assert.equal(target.version, '5.13.2');
+});
+
+test('没有任何时间信息时回退版本号最大', () => {
+  const fakeFs = {
+    readdirSync: () => ['5.12.9', '5.13.2'].map((name) => ({ name, isDirectory: () => true })),
+    readFileSync: () => { throw new Error('missing'); },
+  };
+  const version = targetLib.resolveOfficialInstallVersion('C:\\WorkBuddy\\WorkBuddy.exe', {
+    platform: 'win32', fs: fakeFs,
+  });
+  assert.equal(version, '5.13.2');
 });
