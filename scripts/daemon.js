@@ -61,7 +61,7 @@ const {
   restoreQuarantinedFiles,
 } = require('./session-quarantine.js');
 const sessionOps = require('./session-ops.js');
-const { createSessionDeleteCleanupQueue } = require('./session-delete-cleanup.js');
+const { createSessionDeleteCleanupQueue, cleanupOrphanEditorSdkDirs } = require('./session-delete-cleanup.js');
 const { snapshotSessionDbBeforeDelete } = require('./session-db-snapshot.js');
 const { isAllowedApiHost } = require('./api-host.js');
 const {
@@ -428,6 +428,43 @@ function queueSessionDeleteCleanup(id, reason) {
     }
   } catch (error) {
     log('[sessions-delete] 登记延迟清理失败 ' + value + ': ' + (error && error.message || error));
+  }
+}
+// 回收官方内嵌编辑器遗留的 editor-sdk-* 孤立工作区目录：先读取会话库现有 id，
+// 查不到会话库时本次跳过（宁可不删），只清理名称匹配、不在库且超过保留天数的目录。
+async function cleanupOrphanWorkspaceSessions(reason) {
+  const wbHome = String(PROFILE.dataRoot || '').trim();
+  if (!wbHome) return null;
+  // 没有 workspace/sessions 布局的产品直接跳过，避免无意义的会话库查询与失败日志。
+  if (!fs.existsSync(path.join(wbHome, 'workspace', 'sessions'))) return null;
+  let liveIds;
+  try {
+    const rows = await sqliteQuery('SELECT id FROM sessions;');
+    liveIds = new Set((Array.isArray(rows) ? rows : [])
+      .map((row) => String(row && row.id || '').trim())
+      .filter(Boolean));
+  } catch (error) {
+    log('[workspace-orphans] 查询会话库失败 本次跳过: ' + (error && error.message || error));
+    return null;
+  }
+  try {
+    const result = cleanupOrphanEditorSdkDirs({
+      wbHome,
+      dataDir: DATA_DIR,
+      liveSessionIds: liveIds,
+      now: Date.now(),
+      log: (message) => log('[workspace-orphans] ' + message),
+    });
+    if (result.removed || result.archived) {
+      log(`[workspace-orphans] ${reason || '定期清理'} 已回收 ${result.removed + result.archived} 个孤立工作区目录 (删除 ${result.removed} 备份 ${result.archived})`);
+    }
+    if (result.errors) {
+      log(`[workspace-orphans] ${reason || '定期清理'} 有 ${result.errors} 个目录未能回收 下次重试`);
+    }
+    return result;
+  } catch (error) {
+    log('[workspace-orphans] 孤立工作区目录回收失败: ' + (error && error.message || error));
+    return null;
   }
 }
 const storageUsage = createStorageUsageService({
@@ -29038,6 +29075,16 @@ const automationRetiredPurgeStartup = setTimeout(() => {
   purgeRetiredAutomationSessions('启动清理').catch((error) => log('[automation-retention] 回收站清理失败: ' + error.message));
 }, 90 * 1000);
 automationRetiredPurgeStartup.unref && automationRetiredPurgeStartup.unref();
+// 官方内嵌编辑器遗留的 editor-sdk-* 工作区目录不属于会话库，启动 90 秒后回收一次，
+// 之后每 24 小时一次；与回收站清理同样延迟启动，避免和启动时的会话同步抢锁。
+const workspaceOrphanCleanupTimer = setInterval(() => {
+  cleanupOrphanWorkspaceSessions('定期清理').catch(() => {});
+}, 24 * 3600 * 1000);
+workspaceOrphanCleanupTimer.unref && workspaceOrphanCleanupTimer.unref();
+const workspaceOrphanCleanupStartup = setTimeout(() => {
+  cleanupOrphanWorkspaceSessions('启动清理').catch(() => {});
+}, 90 * 1000);
+workspaceOrphanCleanupStartup.unref && workspaceOrphanCleanupStartup.unref();
 // 启动日志必须能区分「文件冲突」和「取钥失败导致凭据未解密」：否则用户只看到
 // (未唯一确认)，会先怀疑登录文件本身坏了，而不是 5.12.x 的加密密钥取不到。
 function describeAuthResolution(auth = authResolutionSummary()) {
