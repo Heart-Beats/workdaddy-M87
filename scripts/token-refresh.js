@@ -84,7 +84,6 @@ async function refreshAuthToken(auth, options = {}) {
       const controller = new AbortController();
       signal = controller.signal;
       abortTimer = setTimeout(() => { try { controller.abort(); } catch (_) {} }, timeoutMs);
-      if (abortTimer.unref) abortTimer.unref();
     }
   } catch (_) { signal = undefined; }
 

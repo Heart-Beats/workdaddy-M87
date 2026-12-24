@@ -197,7 +197,10 @@ const OFFICIAL_PROFILE_DEFAULTS = {
     binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataDirName: '.workbuddy',
     authName: 'workbuddy-desktop.info',
-    apiHost: 'https://www.codebuddy.cn',
+    // 官方 WorkBuddy 5.13 生产端点为 www.workbuddy.cn（与 auth.domain / 宿主刷新域一致），
+    // www.codebuddy.cn 只是旧版 CodeBuddy 域名：拿 workbuddy.cn 签发的 token 打 codebuddy.cn
+    // 会被网关判 401，进而触发误判吊销与强制换发风暴（issue #117）。
+    apiHost: 'https://www.workbuddy.cn',
     targetHints: ['workbuddy'],
     cdpPort: 9222,
   },
@@ -399,6 +402,13 @@ function refreshOfficialTargetFields(target, options = {}) {
   if (expectedNames.length && currentKey !== expectedKey) {
     next.processNames = expectedNames;
     delete next.processName;
+    changed = true;
+  }
+  // 旧版本把 WorkBuddy CN 的官方 API host 写成了 codebuddy.cn：运行时已按 profile 使用
+  // workbuddy.cn，持久化记录也同步迁移，避免诊断/安装器继续展示旧域名。
+  const expectedApiHost = officialProfileDefaults(profileId).apiHost;
+  if (expectedApiHost && clean(target.apiHost) !== expectedApiHost) {
+    next.apiHost = expectedApiHost;
     changed = true;
   }
   return changed ? next : null;
