@@ -829,20 +829,45 @@ function findWorkBuddy() {
   };
   addCandidate(PROFILE.appPath);
   // 便携版通常没有卸载项，但可能注册了 App Paths；优先读取其真实可执行路径。
-  for (const candidate of bestEffortPowerShellLines("$k=@('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddy.exe','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\WorkBuddy.exe','HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CodeBuddy.exe','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\CodeBuddy.exe'); Get-ItemProperty $k -ErrorAction SilentlyContinue | ForEach-Object { if ($_.'(default)') { $_.'(default)' } elseif ($_.Path) { $_.Path } }", 'App Paths')) {
+  const knownBinaryNames = Array.from(new Set(Object.values(PROFILES).flatMap((profile) => profile.binaryNames || [])));
+  const knownAppPathKeys = knownBinaryNames.flatMap((name) => [
+    `HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`,
+    `HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\${name}`,
+  ]);
+  const appPathCommand = "$k=@(" + knownAppPathKeys.map((key) => "'" + key.replace(/'/g, "''") + "'").join(',') + "); Get-ItemProperty $k -ErrorAction SilentlyContinue | ForEach-Object { if ($_.'(default)') { $_.'(default)' } elseif ($_.Path) { $_.Path } }";
+  for (const candidate of bestEffortPowerShellLines(appPathCommand, 'App Paths')) {
     addCandidate(candidate);
   }
-  for (const candidate of bestEffortPowerShellLines("$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ Join-Path $_.InstallLocation 'WorkBuddy.exe' } }", '卸载注册表')) {
+  const installNameList = knownBinaryNames.map((name) => "'" + String(name).replace(/'/g, "''") + "'").join(', ');
+  const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); $names=@(" + installNameList + "); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ foreach($n in $names){ Join-Path $_.InstallLocation $n } } }";
+  for (const candidate of bestEffortPowerShellLines(uninstallCommand, '卸载注册表')) {
     addCandidate(candidate);
   }
   const roots = [
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy AI', 'WorkBuddyAI.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy', 'CodeBuddy.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy CN', 'CodeBuddy CN.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy CN', 'CodeBuddy.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'),
+    path.join(process.env.APPDATA || '', 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy Code', 'WorkBuddy Code.exe'),
+    path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy Code', 'WorkBuddy Code.exe'),
+    path.join(process.env.APPDATA || '', 'WorkBuddy Code', 'WorkBuddy Code.exe'),
     path.join(process.env.ProgramFiles || '', 'WorkBuddy', 'WorkBuddy.exe'),
     path.join(process.env.ProgramFiles || '', 'WorkBuddyAI', 'WorkBuddyAI.exe'),
+    path.join(process.env.ProgramFiles || '', 'WorkBuddy AI', 'WorkBuddyAI.exe'),
     path.join(process.env.ProgramFiles || '', 'CodeBuddy', 'CodeBuddy.exe'),
+    path.join(process.env.ProgramFiles || '', 'CodeBuddy CN', 'CodeBuddy CN.exe'),
+    path.join(process.env.ProgramFiles || '', 'CodeBuddy CN', 'CodeBuddy.exe'),
+    path.join(process.env.ProgramFiles || '', 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'),
+    path.join(process.env.ProgramFiles || '', 'WorkBuddy Code', 'WorkBuddy Code.exe'),
     path.join(process.env['ProgramFiles(x86)'] || '', 'WorkBuddy', 'WorkBuddy.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || '', 'CodeBuddy CN', 'CodeBuddy CN.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || '', 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'),
+    path.join(process.env['ProgramFiles(x86)'] || '', 'WorkBuddy Code', 'WorkBuddy Code.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy', 'WorkBuddy.exe'),
     path.join(process.env.APPDATA || '', 'WorkBuddy', 'WorkBuddy.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'CodeBuddy', 'CodeBuddy.exe'),
@@ -868,6 +893,8 @@ function findWorkBuddy() {
     roots.push(path.join(root, 'Software', 'codebuddy', 'CodeBuddy.exe'));
     roots.push(path.join(root, 'workbuddy', 'WorkBuddy.exe'));
     roots.push(path.join(root, 'WorkBuddy', 'WorkBuddy.exe'));
+    roots.push(path.join(root, 'WorkBuddy Code CN', 'WorkBuddy Code CN.exe'));
+    roots.push(path.join(root, 'WorkBuddy Code', 'WorkBuddy Code.exe'));
   }
   for (const candidate of roots) addCandidate(candidate);
   // 兼容 Electron/Squirrel 的 app-<version> 子目录；收集全部命中后再要求唯一真实路径。
@@ -877,8 +904,18 @@ function findWorkBuddy() {
     path.join(process.env.APPDATA || '', 'WorkBuddy'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy'),
     path.join(process.env.LOCALAPPDATA || '', 'CodeBuddy'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy CN'),
+    path.join(process.env.LOCALAPPDATA || '', 'CodeBuddy CN'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy Code CN'),
+    path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy Code CN'),
+    path.join(process.env.APPDATA || '', 'WorkBuddy Code CN'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy Code'),
+    path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy Code'),
+    path.join(process.env.APPDATA || '', 'WorkBuddy Code'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddyAI'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'WorkBuddy AI'),
     path.join(process.env.LOCALAPPDATA || '', 'WorkBuddyAI'),
+    path.join(process.env.LOCALAPPDATA || '', 'WorkBuddy AI'),
   ];
   const psLiteral = (value) => "'" + String(value).replace(/'/g, "''") + "'";
   const scanCommand = [
@@ -1651,8 +1688,12 @@ function findWorkBuddyNative() {
   const programFilesX86 = process.env['ProgramFiles(x86)'] || '';
   const expectedNames = [...PROFILE_BINARY_NAMES];
   const expectedName = expectedNames[0];
+  const expectedNameList = expectedNames.map(powershellLiteral).join(', ');
   if (process.env.WBSWITCH_WORKBUDDY_DIR) {
     for (const name of expectedNames) add(path.join(process.env.WBSWITCH_WORKBUDDY_DIR, name), 'explicit');
+  }
+  if (!PROFILE.customTarget) {
+    for (const appPath of PROFILE.appPaths || []) add(appPath, 'explicit');
   }
   // App Paths 查询名必须覆盖产品全部可执行名：CodeBuddy CN 的实际文件名是
   // "CodeBuddy CN.exe"，只查 "CodeBuddy.exe" 会漏掉 CN 版（本机实测）。
@@ -1665,29 +1706,24 @@ function findWorkBuddyNative() {
   // App Paths 的默认值不能写成 $_.'(default)'：spawnSync 传给 powershell -Command 后
   // 这段会被重新解析，实测直接让整条命令失败（日志只剩一条空错误）。改用
   // Get-Item + GetValue('') 读默认值，语法稳定。
-  const appPathCommand = "$k=@(" + appPathKeys.map(powershellLiteral).join(',') + "); foreach($p in $k){ $i=Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if($i){ $d=$i.GetValue(''); if($d){ $d } else { $q=$i.GetValue('Path'); if($q){ Join-Path $q " + powershellLiteral(expectedName) + " } } } }";
+  const appPathCommand = "$k=@(" + appPathKeys.map(powershellLiteral).join(',') + "); foreach($p in $k){ $i=Get-Item -LiteralPath $p -ErrorAction SilentlyContinue; if($i){ $d=$i.GetValue(''); if($d){ $d } else { $q=$i.GetValue('Path'); if($q){ foreach($n in @(" + expectedNameList + ")){ Join-Path $q $n } } } } }";
   for (const candidate of bestEffortPowerShellLines(appPathCommand, 'App Paths')) add(candidate, 'registered');
   // PowerShell 起不来时（内存紧张会被 kill）用 reg.exe 再读一次同样的键，
   // 避免「客户端明明装了却报告找不到」。
   for (const candidate of regAppPathCandidates(appPathNames)) add(candidate, 'registered');
-  const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ Join-Path $_.InstallLocation " + powershellLiteral(expectedName) + " } }";
+  const uninstallCommand = "$k=@('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'); Get-ItemProperty $k -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'WorkBuddy|CodeBuddy' } | ForEach-Object { if($_.DisplayIcon){ ($_.DisplayIcon -replace ',.*$','').Trim() } elseif($_.InstallLocation){ foreach($n in @(" + expectedNameList + ")){ Join-Path $_.InstallLocation $n } } }";
   for (const candidate of bestEffortPowerShellLines(uninstallCommand, '卸载注册表')) add(candidate, 'registered');
-  // 官方客户端更名 WorkBuddy Code 后安装目录名未变（仍为 CodeBuddy CN / CodeBuddy），
-  // 这里的目录名取自已解析的 appPath 父目录，不能用可能改过的显示名。
-  const installDirName = path.basename(path.dirname(PROFILE.appPath));
-  if (PROFILE.kind === 'codebuddy') {
-    for(const root of [path.join(local,'Programs'),programFiles,programFilesX86]) add(path.join(root,installDirName,'CodeBuddy.exe'),'portable');
-  } else if (PROFILE.id === 'workbuddy-ai') {
-    add(path.join(local, 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
-    add(path.join(local, 'Programs', 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
-    add(path.join(programFiles, 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
-    add(path.join(programFiles, 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
-    add(path.join(programFilesX86, 'WorkBuddyAI', 'WorkBuddyAI.exe'), 'portable');
-    add(path.join(programFilesX86, 'WorkBuddy AI', 'WorkBuddyAI.exe'), 'portable');
-  } else {
-    add(path.join(local, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
-    add(path.join(programFiles, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
-    add(path.join(programFilesX86, 'WorkBuddy', 'WorkBuddy.exe'), 'portable');
+  // 官方客户端更名 WorkBuddy Code 后全新安装改用新目录与主程序名，旧版升级保留旧名。
+  // 目录名取全部官方候选（新目录在前、旧目录在后），不能只按 appPath 的父目录扫描。
+  const profilePaths = PROFILE.customTarget
+    ? [PROFILE.appPath]
+    : Array.from(new Set([PROFILE.appPath, ...(PROFILE.appPaths || [])].filter(Boolean)));
+  const installDirNames = Array.from(new Set(profilePaths.map((value) => path.basename(path.dirname(value)))));
+  for (const root of [path.join(local, 'Programs'), local, programFiles, programFilesX86]) {
+    if (!root) continue;
+    for (const dirName of installDirNames) {
+      for (const name of expectedNames) add(path.join(root, dirName, name), 'portable');
+    }
   }
   // 绿色版/自定义安装目录兜底（例如 E:\CodeBuddy CN\CodeBuddy CN.exe）：这类路径既不在
   // App Paths 也不在卸载表，更不在 %LOCALAPPDATA%\Programs。扫盘符一级目录，代价很小。
@@ -1697,16 +1733,18 @@ function findWorkBuddyNative() {
     add(path.join(root, 'Software', PROFILE.id === 'workbuddy-ai' ? 'workbuddy-ai' : 'workbuddy', expectedName), 'portable');
     add(path.join(root, PROFILE.id === 'workbuddy-ai' ? 'WorkBuddyAI' : 'WorkBuddy', expectedName), 'portable');
   }
-  const scanDirs = PROFILE.kind === 'codebuddy'
-    ? [path.join(local,'Programs',installDirName),path.join(local,installDirName),path.join(programFiles,installDirName)]
-    : PROFILE.id === 'workbuddy-ai'
-    ? [path.join(local, 'Programs', 'WorkBuddyAI'), path.join(local, 'Programs', 'WorkBuddy AI'), path.join(local, 'WorkBuddyAI')]
-    : [path.join(local, 'Programs', 'WorkBuddy'), path.join(local, 'WorkBuddy'), path.join(process.env.APPDATA || '', 'WorkBuddy')];
+  const scanDirSet = new Set();
+  for (const root of [path.join(local, 'Programs'), local, programFiles]) {
+    for (const dirName of installDirNames) scanDirSet.add(path.join(root, dirName));
+  }
+  if (PROFILE.kind !== 'codebuddy') scanDirSet.add(path.join(process.env.APPDATA || '', 'WorkBuddy'));
+  const scanDirs = Array.from(scanDirSet).filter(Boolean);
   const scanCommand = [
     '$roots=@(' + scanDirs.map(powershellLiteral).join(',') + ')',
+    '$names=@(' + expectedNameList + ')',
     'foreach($root in $roots){',
     'if(-not (Test-Path -LiteralPath $root -PathType Container)){continue}',
-    'Get-ChildItem -LiteralPath $root -File -Recurse -Depth 5 -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq ' + powershellLiteral(expectedName) + ' } | Select-Object -ExpandProperty FullName',
+    'Get-ChildItem -LiteralPath $root -File -Recurse -Depth 5 -ErrorAction SilentlyContinue | Where-Object { $names -contains $_.Name } | Select-Object -ExpandProperty FullName',
     '}',
   ].join('; ');
   for (const candidate of bestEffortPowerShellLines(scanCommand, '安装目录扫描')) add(candidate, 'scanned');

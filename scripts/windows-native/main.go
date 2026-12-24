@@ -729,10 +729,10 @@ func configuredTarget(profile string) workBuddyTarget {
 func codeBuddyFileNameMatches(profile, binary string) bool {
 	name := filepath.Base(binary)
 	if profile == profileCodeCN {
-		return strings.EqualFold(name, "CodeBuddy CN.exe") || strings.EqualFold(name, "CodeBuddy.exe")
+		return strings.EqualFold(name, "WorkBuddy Code CN.exe") || strings.EqualFold(name, "CodeBuddy CN.exe") || strings.EqualFold(name, "CodeBuddy.exe")
 	}
 	if profile == profileCodeIntl {
-		return strings.EqualFold(name, "CodeBuddy.exe")
+		return strings.EqualFold(name, "WorkBuddy Code.exe") || strings.EqualFold(name, "CodeBuddy.exe")
 	}
 	return false
 }
@@ -770,10 +770,10 @@ func codeBuddyExplicitBinaryMatches(profile, binary string) bool {
 
 func workBuddyImage(profile string) string {
 	if profile == profileCodeCN {
-		return "CodeBuddy CN.exe"
+		return "WorkBuddy Code CN.exe"
 	}
 	if profile == profileCodeIntl {
-		return "CodeBuddy.exe"
+		return "WorkBuddy Code.exe"
 	}
 	if target := configuredTarget(profile); len(target.ProcessNames) > 0 {
 		return target.ProcessNames[0]
@@ -785,6 +785,16 @@ func workBuddyImage(profile string) string {
 		return "WorkBuddy.exe"
 	}
 	return "WorkBuddy.exe"
+}
+
+func workBuddyProcessNames(profile string) []string {
+	if profile == profileCodeCN {
+		return []string{"WorkBuddy Code CN.exe", "CodeBuddy CN.exe", "CodeBuddy.exe"}
+	}
+	if profile == profileCodeIntl {
+		return []string{"WorkBuddy Code.exe", "CodeBuddy.exe"}
+	}
+	return []string{workBuddyImage(profile)}
 }
 
 func processNamesForBinary(binary string) []string {
@@ -886,7 +896,7 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	if err != nil {
 		return nil, err
 	}
-	expectedNames := []string{workBuddyImage(profile)}
+	expectedNames := workBuddyProcessNames(profile)
 	if len(target.ProcessNames) > 0 {
 		expectedNames = target.ProcessNames
 	}

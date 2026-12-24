@@ -23,7 +23,9 @@ function normalizeTargetUrl(url) {
 const APP_CN = /\/WorkBuddy\.app(?:\/|$)/i;
 const APP_AI = /\/WorkBuddy AI\.app(?:\/|$)/i;
 const APP_CBCN = /\/CodeBuddy CN\.app(?:\/|$)/i;
+const APP_WBCODE_CN = /\/WorkBuddy Code CN\.app(?:\/|$)/i;
 const APP_CBINTL = /\/CodeBuddy\.app(?:\/|$)/i;
+const APP_WBCODE_INTL = /\/WorkBuddy Code\.app(?:\/|$)/i;
 // Linux 没有 .app 包：渲染进程页面来自应用安装目录里的 resources（如
 // file:///opt/WorkBuddy/resources/app.asar/...）。海外版是复制到 XDG 数据目录的应用副本，
 // 路径形如 ~/.local/share/workbuddy-ai/app/workbuddy/...，必须先于 CN 规则判定。
@@ -46,8 +48,8 @@ const APP_AI_WIN = new RegExp(String.raw`\/WorkBuddy(?:%20| )?AI${WIN_APP_PATH_A
 // CodeBuddy IDE 是 VS Code 系，安装内容是解包后的 resources/app/，不是 app.asar；
 // 两个产品的目录名同样唯一，版本层同样可选。
 const WIN_APP_PATH_RESOURCES = String.raw`(?:\/versions\/[^/]+)?\/resources\/app(?:\/|$)`;
-const APP_CBCN_WIN = new RegExp(String.raw`\/CodeBuddy(?:%20| )?CN${WIN_APP_PATH_RESOURCES}`, 'i');
-const APP_CBINTL_WIN = new RegExp(String.raw`\/CodeBuddy${WIN_APP_PATH_RESOURCES}`, 'i');
+const APP_CBCN_WIN = new RegExp(String.raw`\/(?:CodeBuddy(?:%20| )?CN|WorkBuddy(?:%20| )?Code(?:%20| )?CN)${WIN_APP_PATH_RESOURCES}`, 'i');
+const APP_CBINTL_WIN = new RegExp(String.raw`\/(?:CodeBuddy|WorkBuddy(?:%20| )?Code)${WIN_APP_PATH_RESOURCES}`, 'i');
 const DOMAIN_WB_AI = /https?:\/\/(?:[^/]+\.)?workbuddy\.ai(?:\/|$)/i;
 const DOMAIN_WB_CN = /https?:\/\/(?:[^/]+\.)?workbuddy\.cn(?:\/|$)/i;
 const DOMAIN_CB_CN = /https?:\/\/(?:[^/]+\.)?codebuddy\.cn(?:\/|$)/i;
@@ -82,6 +84,8 @@ function classifyTarget(url, title, description) {
   if (APP_CBINTL_WIN.test(u)) return 'codebuddy-intl';
   // CN 的 Windows 目录名历史上可能与 AI 预览版共用，只作 CN 的正向认领，
   // 不在这里返回，交由 isTargetForProfile 按 profile 判断，避免把 AI 判成 CN。
+  if (APP_WBCODE_CN.test(u)) return 'codebuddy-cn';
+  if (APP_WBCODE_INTL.test(u)) return 'codebuddy-intl';
   if (APP_CBCN.test(u)) return 'codebuddy-cn';
   if (APP_CBINTL.test(u)) return 'codebuddy-intl';
   if (DOMAIN_WB_AI.test(u)) return 'workbuddy-ai';
@@ -105,7 +109,7 @@ function looksLikeWbFamilyTarget(target) {
   const haystack = `${url} ${title} ${desc}`;
   const u = normalizeTargetUrl(url);
   return (
-    /\/CodeBuddy(?: CN)?\.app(?:\/|$)/i.test(u) ||
+    /\/(?:CodeBuddy|WorkBuddy Code)(?: CN)?\.app(?:\/|$)/i.test(u) ||
     APP_CN_LINUX.test(u) ||
     APP_CN_WIN.test(u) ||
     APP_AI_LINUX.test(u) ||

@@ -26,33 +26,80 @@ const extensionAuth = plat.extensionAuth;
 
 // Linux 没有 .app 包，官方包把 Electron 主程序直接铺在安装目录（实测 5.5.4：
 // /opt/WorkBuddy/workbuddy）。海外版常见做法是复制应用副本到 XDG 数据目录。
-const LINUX_APP_KIND = {
-  'WorkBuddy': 'workbuddy',
-  'WorkBuddy AI': 'workbuddy-ai',
-  'CodeBuddy CN': 'codebuddy-cn',
-  'CodeBuddy': 'codebuddy',
+// 官方 5.1.0 更名 WorkBuddy Code 后，全新安装改用新的目录与主程序名；从旧版升级的
+// 机器仍沿用 CodeBuddy CN / CodeBuddy。这里保留新旧两套官方宿主身份供安装器、启动器与
+// daemon 共用；我们自己的包名、产品名和发布资产名保持 WorkDaddy / CodeDaddy 不变。
+const OFFICIAL_CLIENT_VARIANTS = {
+  'workbuddy-cn': [
+    { winDir: 'WorkBuddy', winExec: 'WorkBuddy.exe', macApp: 'WorkBuddy.app', linuxKind: 'workbuddy' },
+  ],
+  'workbuddy-ai': [
+    { winDir: 'WorkBuddyAI', winExec: 'WorkBuddyAI.exe', macApp: 'WorkBuddy AI.app', linuxKind: 'workbuddy-ai' },
+    { winDir: 'WorkBuddy AI', winExec: 'WorkBuddyAI.exe', macApp: 'WorkBuddy AI.app', linuxKind: 'workbuddy-ai' },
+  ],
+  'codebuddy-cn': [
+    { winDir: 'WorkBuddy Code CN', winExec: 'WorkBuddy Code CN.exe', macApp: 'WorkBuddy Code CN.app', linuxKind: 'codebuddy-cn' },
+    { winDir: 'CodeBuddy CN', winExec: 'CodeBuddy CN.exe', macApp: 'CodeBuddy CN.app', linuxKind: 'codebuddy-cn' },
+    // 更早的 CN 版本沿用国际版文件名 CodeBuddy.exe，继续兼容。
+    { winDir: 'CodeBuddy CN', winExec: 'CodeBuddy.exe', macApp: 'CodeBuddy CN.app', linuxKind: 'codebuddy-cn' },
+  ],
+  'codebuddy-intl': [
+    { winDir: 'WorkBuddy Code', winExec: 'WorkBuddy Code.exe', macApp: 'WorkBuddy Code.app', linuxKind: 'codebuddy' },
+    { winDir: 'CodeBuddy', winExec: 'CodeBuddy.exe', macApp: 'CodeBuddy.app', linuxKind: 'codebuddy' },
+  ],
 };
 
-// Windows 可执行名与安装目录名不完全一致（AI 国际版 exe 为 WorkBuddyAI.exe，无空格；
-// win-launcher 进程枚举与 PR#8 实机已确认）。winExec 缺省时用安装目录同名 .exe，找不到时
-// win-launcher 仍有进程/注册表兜底。
-const appPath = (name, winExec, winDir) =>
-  IS_WIN
-    ? path.join(localSupport, 'Programs', winDir || name, winExec || `${winDir || name}.exe`)
-    : IS_LINUX
-      ? plat.linuxAppBinary(LINUX_APP_KIND[name] || 'workbuddy')
-      : `/Applications/${name}.app`;
+function officialClientVariants(profileId) {
+  const list = OFFICIAL_CLIENT_VARIANTS[profileId] || OFFICIAL_CLIENT_VARIANTS['workbuddy-cn'];
+  return list.map((item) => ({ ...item }));
+}
 
-// 官方升级 WorkBuddy Code 后安装目录与可执行文件名保持不变：CN 仍是
-// "CodeBuddy CN.exe"，国际版仍是 "CodeBuddy.exe"。更早的 CN 版本沿用国际版
-// 文件名，因此仍以 product.json 元数据作为身份校验的最终依据。
+function officialClientBinaryNames(profileId) {
+  const names = [];
+  for (const item of officialClientVariants(profileId)) {
+    if (!names.includes(item.winExec)) names.push(item.winExec);
+  }
+  return names;
+}
+
+function officialClientDefaultPaths(profileId) {
+  const variants = officialClientVariants(profileId);
+  const seen = new Set();
+  const result = [];
+  const push = (value) => {
+    const key = IS_WIN ? value.toLowerCase() : value;
+    if (!value || seen.has(key)) return;
+    seen.add(key);
+    result.push(value);
+  };
+  if (IS_LINUX) {
+    const binary = plat.linuxAppBinary(variants[0].linuxKind);
+    if (binary) push(binary);
+    return result;
+  }
+  for (const item of variants) {
+    if (IS_WIN) push(path.join(localSupport, 'Programs', item.winDir, item.winExec));
+    else push(`/Applications/${item.macApp}`);
+  }
+  return result;
+}
+
+function resolveDefaultAppPath(profileId) {
+  const candidates = officialClientDefaultPaths(profileId);
+  for (const candidate of candidates) {
+    try { if (fs.existsSync(candidate)) return candidate; } catch (_) { /* 继续尝试下一个候选 */ }
+  }
+  return candidates[0] || '';
+}
+
+// 官方升级 WorkBuddy Code 后安装目录与可执行文件名出现新旧两套：CN 为
+// "WorkBuddy Code CN.exe" / "CodeBuddy CN.exe"，国际版为 "WorkBuddy Code.exe" /
+// "CodeBuddy.exe"。仍以 product.json 元数据作为身份校验的最终依据。
 function isCodeBuddyBinary(binary, profileId) {
   if (!['codebuddy-cn','codebuddy-intl'].includes(profileId)) return false;
   try {
     const name = path.basename(binary).toLowerCase();
-    const validName = profileId === 'codebuddy-cn'
-      ? name === 'codebuddy cn.exe' || name === 'codebuddy.exe'
-      : name === 'codebuddy.exe';
+    const validName = officialClientBinaryNames(profileId).some((candidate) => candidate.toLowerCase() === name);
     if (!validName) return false;
     const product = JSON.parse(fs.readFileSync(path.join(path.dirname(binary),'resources','app','product.json'),'utf8'));
     return product.applicationName === (profileId === 'codebuddy-cn' ? 'buddycn' : 'buddy');
@@ -79,7 +126,8 @@ const workbuddyAiDefaults = officialProfileDefaults('workbuddy-ai');
 const PROFILES = {
   'workbuddy-cn': {
     id: 'workbuddy-cn', name: 'WorkBuddy', appName: 'WorkDaddy', fileBase: 'WorkDaddy', packageName: 'workdaddy-cn', assetPrefix: 'WorkDaddy-CN', macBundleId: 'com.workdaddy.launcher', region: 'cn', kind: 'workbuddy', mode: 'agents',
-    appPath: appPath('WorkBuddy', officialBinaryNames('workbuddy-cn')[0]),
+    appPath: resolveDefaultAppPath('workbuddy-cn'),
+    appPaths: officialClientDefaultPaths('workbuddy-cn'),
     // Electron 真正的进程是可执行目录里的 WorkBuddy-app.exe（启动桩不响应 CDP）；
     // 只探测 workbuddy.exe 会把「客户端正在运行」误判成 false。
     binaryNames: officialBinaryNames('workbuddy-cn'),
@@ -87,7 +135,8 @@ const PROFILES = {
     authFile: workbuddyCnPaths.authFile,
     sessionDb: workbuddyCnPaths.sessionDb,
     modelsFile: workbuddyCnPaths.modelsFile,
-    // billing/积分/签到 API host（国际版为 www.workbuddy.ai）
+    // billing/积分/签到/模型额度 API host：与官方宿主生产端点及 token 签发域一致
+    // （www.workbuddy.cn；旧版 codebuddy.cn 签发的遗留链由运行时按 token 签发域兼容）。
     apiHost: workbuddyCnDefaults.apiHost,
     // 无感登录与 token 换发必须走官方 WorkBuddy 登录域：宿主只刷新 workbuddy.cn
     // 签发的 auth.domain，拿 codebuddy.cn 的凭据写入宿主后几分钟就会判失效退出。
@@ -100,7 +149,8 @@ const PROFILES = {
   'workbuddy-ai': {
     id: 'workbuddy-ai', name: 'WorkBuddy AI', appName: 'WorkDaddy AI', fileBase: 'WorkDaddyAI', packageName: 'workdaddy-ai', assetPrefix: 'WorkDaddy-AI', macBundleId: 'com.workdaddy.ai.launcher', region: 'intl', kind: 'workbuddy', mode: 'agents',
     // Windows 安装目录无空格：%LOCALAPPDATA%\Programs\WorkBuddyAI\WorkBuddyAI.exe（PR#8 实机确认）
-    appPath: appPath('WorkBuddy AI', officialBinaryNames('workbuddy-ai')[0], 'WorkBuddyAI'),
+    appPath: resolveDefaultAppPath('workbuddy-ai'),
+    appPaths: officialClientDefaultPaths('workbuddy-ai'),
     // 国际版安装器进程名可能是 WorkBuddyAI.exe，Electron 实体进程是 WorkBuddyAI-app.exe；
     // 部分预览版会复用 WorkBuddy-app.exe，一并探测，避免运行状态误判。
     binaryNames: officialBinaryNames('workbuddy-ai'),
@@ -116,8 +166,9 @@ const PROFILES = {
   },
   'codebuddy-cn': {
     id: 'codebuddy-cn', name: 'WorkBuddy Code CN', appName: 'CodeDaddy CN', fileBase: 'CodeDaddyCN', packageName: 'codedaddy-cn', assetPrefix: 'CodeDaddy-CN', macBundleId: 'com.codedaddy.cn.launcher', nativeDebugPort: 9244, oauthPlatform:'ide', authApiHost:'https://copilot.tencent.com', region: 'cn', kind: 'codebuddy', mode: 'auto',
-    appPath: appPath('CodeBuddy CN', 'CodeBuddy CN.exe'),
-    binaryNames: ['CodeBuddy CN.exe', 'CodeBuddy.exe'],
+    appPath: resolveDefaultAppPath('codebuddy-cn'),
+    appPaths: officialClientDefaultPaths('codebuddy-cn'),
+    binaryNames: officialClientBinaryNames('codebuddy-cn'),
     historyRoot: path.dirname(path.dirname(extensionAuth)),
     userDataRoot: path.join(appSupport, 'CodeBuddy CN'),
     dataRoot: path.join(home, '.codebuddy'),
@@ -135,8 +186,9 @@ const PROFILES = {
   },
   'codebuddy-intl': {
     id: 'codebuddy-intl', name: 'WorkBuddy Code', appName: 'CodeDaddy', fileBase: 'CodeDaddy', packageName: 'codedaddy-ai', assetPrefix: 'CodeDaddy-AI', macBundleId: 'com.codedaddy.launcher', nativeDebugPort: 9245, oauthPlatform:'ide', authApiHost:'https://www.codebuddy.ai', region: 'intl', kind: 'codebuddy', mode: 'auto',
-    appPath: appPath('CodeBuddy'),
-    binaryNames: ['CodeBuddy.exe'],
+    appPath: resolveDefaultAppPath('codebuddy-intl'),
+    appPaths: officialClientDefaultPaths('codebuddy-intl'),
+    binaryNames: officialClientBinaryNames('codebuddy-intl'),
     historyRoot: path.dirname(path.dirname(extensionAuth)),
     userDataRoot: path.join(appSupport, 'CodeBuddy'),
     dataRoot: path.join(home, '.codebuddy'),
@@ -360,7 +412,7 @@ const BUILD_RUNTIME_FILES = [
   'automation-transfer.js', 'automation-discovery.js', 'automation-likes.js',
   'automation-zip.js', 'automation.js', 'automation-account-sync.js',
   'automation-session-retention.js', 'automation-failure.js',
-  'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js',
+  'official-automation-sync.js', 'automation-schedule.js', 'automation-picker.js', 'token-refresh.js', 'token-refresh-settings.js',
   'session-db.js', 'session-fork.js', 'session-sync.js', 'session-hash-worker.js',
   'session-pin-sync.js', 'session-dirty.js', 'session-quarantine.js', 'session-ops.js',
   'session-delete-cleanup.js', 'session-db-snapshot.js',
@@ -569,7 +621,8 @@ function profileDataDir(profile, configured) {
 }
 
 module.exports = {
-  isCodeBuddyBinary, PROFILES, CAPABILITY_MATRIX, BUILD_PRODUCTS, BUILD_RUNTIME_FILES,
+  isCodeBuddyBinary, officialClientVariants, officialClientBinaryNames, officialClientDefaultPaths,
+  PROFILES, CAPABILITY_MATRIX, BUILD_PRODUCTS, BUILD_RUNTIME_FILES,
   BUILD_PLUGIN_DIR, BUILD_PLUGIN_FILES,
   PACKAGE_NAMES, packageNameFor, ASSET_PREFIXES, assetPrefixFor, productFileBaseFor,
   getBuildProduct, capabilityValue, applyBuildVersion, validateBuildInputs, validateStagedBuild,
