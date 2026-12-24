@@ -3896,6 +3896,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     // creditSegments 明细留给智能体窗口的完整面板（浮层保持轻量）。
     function formatIdeCredits(account) {
       if (account && account.authValid === false && account.credentialVerified === false && account.tokenUsable === false) return t('凭据不可读');
+      if (account && account.authRejected === true) return account.authRejectedReason === 'foreign-chain' ? t('需重新登录') : t('凭据已吊销');
       if (isIdentityExpired(account) || account.creditExpired) return t('登录身份过期');
       var known = account.creditUnlimited || (typeof account.credits === 'number' && isFinite(account.credits));
       var summary = t('积分未查询');
@@ -4061,6 +4062,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '暂无可选工作目录': 'No working directories available',
     '暂时无法读取会话名称': 'Session names are temporarily unavailable',
     '更多会话': 'More sessions',
+    '加载更早消息': 'Load earlier messages',
+    '正在加载更早消息': 'Loading earlier messages',
     '正在读取工作目录': 'Loading working directories…',
     '分组颜色': 'Group color',
     '个目录': 'workspaces',
@@ -4113,6 +4116,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "让所有账号使用同一份个性化设置 修改后随账号切换一起更新 原有设置会自动备份 不包含管理记忆中的云端记忆": "Use the same personalization settings across accounts. Changes sync when switching accounts. Existing settings are backed up. Cloud memory in Manage Memory is not included.",
     "各账号独立": "Separate per account",
     "所有账号共享": "Share across accounts",
+    "自动续期": "Auto refresh",
+    "登录凭据到期前提前续期": "Refresh credentials before they expire",
+    "提前续期天数": "Refresh ahead",
     "所有账号使用同一份个性化设置": "Use the same personalization settings across accounts.",
     "每个账号使用各自的个性化设置 已同步的内容会保留": "Use separate personalization settings per account. Previously synced copies are kept.",
     "共享设置来源": "Shared settings source",
@@ -4446,6 +4452,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '搜索账号名称或 ID': 'Search account name or ID',
     '积分记录更新进度': 'Credit history update progress',
     '登录身份过期或不可用 请重新登录后重试': 'Login expired or unavailable. Sign in again to retry.',
+    '凭据已吊销': 'Credentials revoked',
+    '需重新登录': 'Sign in again',
+    '刷新凭据已被服务端吊销 可能另一台设备正在使用同一份导出备份 请在各设备分别官方登录 当前设备需要重新登录该账号': 'The server revoked the refresh credential. Another device may be using the same export backup. Sign in officially on each device, then sign in again on this device.',
+    '同一登录态已在其它产品使用 请在本产品重新登录该账号': 'This sign-in is already in use by another product. Sign in to the account again in this product.',
     '请求超时 请稍后重试': 'Request timed out. Try again later.',
     '记录未完整获取或保存 请稍后重试': 'Could not retrieve or save complete records. Try again later.',
     '后台更新已中断 请重新更新历史记录': 'Background update interrupted. Please update history again.',
@@ -4559,7 +4569,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     "每月日期必须是 1–31": "Day of month must be 1\u201331",
     '产物索引已变化 请重试同步': 'Artifact index changed; retry synchronization', '已到期': 'Expired', ' 个未获取余额': ' balances unavailable', ' 个不限量': ' unlimited', '无效的账号排序设置': 'Invalid account order settings', '产物索引超过 16MB 未覆盖目标索引': 'Artifact index exceeds 16MB; target index was preserved', '产物索引格式不受支持': 'Unsupported artifact index format', '积分汇总': 'Credit summary', '更多账号设置': 'More account settings', '积分到期分布': 'Credit expiry distribution', '剩余天数 积分': 'Days left · Credits', '按剩余天数汇总积分': 'Credits by days remaining', '未知有效期': 'Unknown expiry', '暂无可汇总积分': 'No credits to summarize', '拖拽调整顺序 也可聚焦拖拽按钮后按 ↑ ↓ 调整 新增账号排在最后': 'Drag to reorder, or focus a handle and press ↑ ↓. New accounts appear last.', '拖拽排序 或按上下方向键调整': 'Drag or use arrow keys to reorder', '调整账号顺序': 'Reorder account', '固定账号顺序': 'Fixed account order', '保存排序失败': 'Failed to save order', '暂无账号': 'No accounts', '{n} 个账号': '{n} accounts', '{n} 个未获取余额': '{n} balances unavailable', '{n} 个不限量': '{n} unlimited', '今日未签到': 'Not checked in today', '浅色': 'Light', '深色': 'Dark', '更多': 'More', '汇总': 'Summary', '账号排序': 'Account order', '按积分临近时间': 'Nearest credit expiry', '固定顺序': 'Fixed order', '今日签到': 'Daily check-in', '今日已签到': 'Checked in today', '今日尚未签到': 'Not checked in today', '已签': 'Checked in', '未签': 'Not checked in', '已签到': 'Checked in', '未签到': 'Not checked in', '读取中': 'Loading', '正在读取签到状态': 'Reading check-in status', '读取失败': 'Read failed', '账号凭据不可读 请重新登录': 'Account credential is unreadable. Sign in again.', '积分明细': 'Credit details', '鼠标悬浮显示积分明细': 'Show credit details on hover', '鼠标悬浮在账号卡片上时显示的内容': 'What to show when hovering an account card', '连登 ': 'Streak ', '客户端加载': 'Client loaded', '打开面板': 'Panel opened', '事件触发 可多选': 'Event triggers (select any)', '定时间隔 分钟': 'Interval (minutes)', '定时': 'Scheduled', '每 ': 'Every ', '定时间隔必须是 1–10080 分钟的整数': 'Interval must be an integer from 1 to 10080 minutes', '不支持的面板事件': 'Unsupported panel event', '无签到活动': 'No check-in activity', '登录身份过期': 'Login expired', '刚刚': 'Just now', '分钟前': ' minutes ago', '小时前': ' hours ago', '天前': ' days ago',
     '发现新版本': 'New version available', '立即更新': 'Update now', '有新版本可用 点击更新': 'A new version is available. Click Update.', '有新版': 'New version', '新版': 'New version', '更新': 'Update', '任务已更新': 'Task updated', '更新自动化任务': 'Update automation task?', '确认用公开仓库中的新版覆盖本地任务': 'Replace the local task with the newer public version?', '覆盖': 'Replace', '用量统计会随会话完成逐步更新': 'Usage totals update as sessions finish.', '下载中': 'Downloading…', '正在打开': 'Opening…', '安装程序已打开': 'Installer opened', '打开安装程序': 'Open installer', '安装中': 'Installing…', '重启中': 'Restarting…', '已完成': 'Completed', '重试更新': 'Retry update',
-    '安全传输': 'Secure transfer', '选择内容': 'Select content', '选择账号': 'Select accounts', '选择目标账号': 'Select target account', '选择目标账号': 'Select a target account…', '密码': 'Password', '请输入密码': 'Enter password', '密码不能为空': 'Password cannot be empty', '请至少选择一项': 'Select at least one item', '处理中': 'Processing…', '新版文件请输入密码': 'Enter the password for the new file', '新版文件必须输入密码 旧版导出文件可留空': 'New files require a password; older exports may be left blank.', '新版文件请输入密码 已有的相同短语会自动跳过': 'Enter the password for the new file; duplicate phrases are skipped.',
+    '安全传输': 'Secure transfer', '选择内容': 'Select content', '选择账号': 'Select accounts', '选择目标账号': 'Select target account', '选择目标账号': 'Select a target account…', '密码': 'Password', '请输入密码': 'Enter password', '密码不能为空': 'Password cannot be empty', '请至少选择一项': 'Select at least one item', '处理中': 'Processing…', '新版文件请输入密码': 'Enter the password for the new file', '新版文件必须输入密码 旧版导出文件可留空': 'New files require a password; older exports may be left blank.',
+    '多设备使用请各自官方登录 不要共用迁移导出': 'Sign in officially on each device. Do not share a migration export.',
+    '导出方式': 'Export type', '含登录凭据': 'Includes sign-in credentials', '可多设备导入': 'Safe for multiple devices',
+    '迁移导出': 'Migration export', '换电脑或重装用 导入后请在旧设备停用这些账号': 'Use for a new computer or reinstall. Disable these accounts on the old device after importing.',
+    '导出设置': 'Export settings', '不含登录凭据 导入不会改变登录状态': 'No sign-in credentials. Importing does not change sign-in state.',
+    '语言与悬浮偏好': 'Language and hover preferences', '账号脱敏': 'Account masking', '背景外观': 'Background appearance',
+    '导入设置': 'Import settings', '只合并账号备注与常用设置 不会写入登录凭据 本机没有的账号会自动跳过': 'Merges account notes and common settings only. No sign-in credentials are written. Accounts not on this device are skipped.',
+    '新版文件必须输入密码 旧版导出文件可留空 导入后请在旧设备停用这些账号 多设备请分别官方登录': 'New files require a password; older exports may be left blank. Disable these accounts on the old device after importing. Sign in officially on each device.',
+    '导入 {brand} 导出的账号备份或设置 选择文件后输入导出密码 迁移后请在旧设备停用这些账号': 'Import an account backup or settings exported by {brand}, then enter its export password. After migration, disable these accounts on the old device.', '新版文件请输入密码 已有的相同短语会自动跳过': 'Enter the password for the new file; duplicate phrases are skipped.',
     '电脑睡眠': 'Computer sleep', '存储占用': 'Storage usage', '允许电脑睡眠': 'Allow computer sleep', '持续禁止睡眠': 'Keep awake', '会话结束后自动睡眠': 'Auto-sleep after sessions end', '不干预 由系统电源设置决定': 'No intervention; follows system power settings', '保持唤醒 防黑屏锁屏': 'Stay awake to prevent screen lock', '任一会话运行中保持唤醒 全部结束后且距最后一次操作满 5 分钟 自动睡眠并熄屏': 'Stay awake while any session runs; auto-sleep after all sessions end and 5 minutes have passed since the last input', '本页睡眠均指系统睡眠 不会进入硬盘休眠': 'Sleep on this page means system sleep, not hibernate-to-disk', '监控中 会话运行中 保持唤醒': 'Monitoring; session running, staying awake', '全部会话已结束 距自动睡眠还差 {time}': 'All sessions ended; auto-sleep in {time}', '全部会话已结束 即将自动睡眠': 'All sessions ended; sleeping shortly', '无法确认会话状态或空闲 保持唤醒 将在 {time} 后回退': 'Cannot confirm session or idle state; staying awake, will fall back in {time}', '无法确认会话状态或空闲 保持唤醒': 'Cannot confirm session or idle state; staying awake', '自动睡眠未生效 保持唤醒 将在 {time} 后重试': 'Auto-sleep did not take effect; staying awake, retrying in {time}', '条件已满足 正在进入睡眠': 'Conditions met; entering sleep', '监控中': 'Monitoring', '保持唤醒未生效 请重新选择模式': 'Keep awake is not active; select the mode again', '保持唤醒进程异常退出 请重新选择模式': 'Keep-awake process exited unexpectedly; select the mode again', '无法确认会话状态或用户空闲 已恢复允许电脑睡眠 本次未主动睡眠': 'Cannot confirm session or idle state; restored Allow computer sleep without sleeping', '允许显示器睡眠': 'Allow display sleep', '禁止睡眠时 是否允许显示器单独黑屏': 'When sleep is blocked, allow the display to turn off', '保持唤醒 锁屏由系统策略决定': 'Stay awake; screen lock follows system policy',
     '保存本地错误诊断': 'Save local error diagnostics', '仅本机': 'Local only', '由环境变量控制': 'Controlled by environment variable', '默认开启 设置读取失败': 'Enabled by default · failed to read setting', '保存中': 'Saving…', '远程错误上报已关闭 此开关仅控制是否把脱敏后的错误详情写入本机诊断日志 不包含账号 会话内容 Token 或 API Key 也不会上传任何服务器': 'Remote error reporting is disabled. This switch only controls whether redacted error details are written to the local diagnostic log. No accounts, session content, tokens, or API keys are included, and nothing is uploaded.', '仅写入本机诊断日志 不上传服务器': 'Writes local diagnostic logs only; nothing is uploaded', '已关闭 仅保留基础日志': 'Off; only basic logs are kept', '查看本地诊断说明': 'View local diagnostics details', '问题反馈': 'Report an issue', '会话监听日志': 'Session monitor log', '仅保存在当前页面内存': 'Stored only in this page memory',
     '权限免打扰': 'Permission quiet mode', '异常中断会话': 'Continue interrupted sessions', '决策弹窗': 'Decision prompts', '用弹窗提问': 'Ask with a dialog', '确认弹窗自动允许': 'Auto-allow confirmation dialogs', '自动同步所有会话': 'Auto-sync all sessions', '会话消息索引': 'Message index', '引用消息文本': 'Quote message text', '选择登录方式': 'Choose a login method', '假退出': 'Soft logout', '无感登录': 'Seamless login',
@@ -4667,6 +4685,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '会话疑似异常停止 请检查结尾内容': 'Session may have stopped unexpectedly; check the tail',
     'WorkBuddy 队列删除接口不可用': 'WorkBuddy queue delete API is unavailable', 'WorkBuddy 队列响应超时 ': 'WorkBuddy queue response timed out (',
     '已导出': 'Exported', '成功导入': 'Imported successfully', '当前账号': 'Current account', '个账号': ' account(s)', '个账号 已加密': ' account(s) (encrypted)', ' 但页面刷新失败 请手动刷新': ', but the page refresh failed; please refresh manually',
+    '已导出 {n} 个账号设置 已加密': 'Exported settings for {n} account(s) (encrypted)', '已应用 {n} 个账号设置': 'Applied settings for {n} account(s)',
+    '已应用 {n} 个账号设置 跳过 {m} 个本机没有的账号': 'Applied settings for {n} account(s); skipped {m} account(s) not on this device',
+    '成功导入 {n} 个账号': 'Imported {n} account(s)',
+    '成功导入 {n} 个账号 其中 {m} 个登录态已过期 请在当前设备重新登录': 'Imported {n} account(s); {m} sign-in(s) have expired. Sign in again on this device.',
+    '成功导入 {n} 个账号 请在旧设备停用这些账号': 'Imported {n} account(s). Disable these accounts on the old device.',
     '操作成功': 'Operation succeeded', '导入完成 成功': 'Import complete: succeeded', '失败原因 ': 'Failure reasons:', '页面刷新失败 ': 'Page refresh failed:', '未知原因': 'Unknown reason', '会话已写入 请手动刷新': 'Sessions were written; please refresh manually.', '刷新页面': 'Refresh page', '刷新中': 'Refreshing…', '页面刷新成功': 'Page refreshed successfully.', '页面尚未刷新 点击刷新页面重试': 'The page has not been refreshed; click Refresh page.',
     '随空间自动同步': 'Auto-sync with workspace', '切换账号时自动同步': 'Auto-sync on account switch',
     '切换账号时自动同步当前账号的所有会话 包括之后新增的会话': 'Auto-sync all sessions of the current account on switch, including new ones afterwards',
@@ -5820,11 +5843,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     var blocked = !confirmed && !!(a && (a.checkinUnavailable === true || a.authRejected === true));
     var state = blocked ? 'fail' : (a && a.checkin === undefined ? 'loading' : (confirmed ? 'ok' : 'pending'));
     var current = CHECKIN_STATES[state];
+    var titleText = (state === 'fail' && a && a.authRejected === true)
+      ? (a.authRejectedReason === 'foreign-chain'
+        ? '同一登录态已在其它产品使用 请在本产品重新登录该账号'
+        : '刷新凭据已被服务端吊销 可能另一台设备正在使用同一份导出备份 请在各设备分别官方登录 当前设备需要重新登录该账号')
+      : current.title;
     var icon = state === 'ok' ? CHECKIN_OK_SVG : state === 'pending' ? CHECKIN_NO_SVG : state === 'fail' ? CHECKIN_FAIL_SVG : CHECKIN_LOADING_SVG;
     var ghosts = Object.keys(CHECKIN_STATES).map(function (key) {
       return '<span class="wbs-checkin-ghost" aria-hidden="true">' + CHECKIN_STATES[key].label + '</span>';
     }).join('');
-    return '<span class="wbs-ck wbs-checkin-tag ' + state + '" title="' + current.title + '">' +
+    return '<span class="wbs-ck wbs-checkin-tag ' + state + '" title="' + escAttr(titleText) + '">' +
       '<span class="wbs-checkin-ico">' + icon + '</span>' +
       '<span class="wbs-checkin-text"><span class="wbs-checkin-label">' + current.label + '</span>' + ghosts + '</span>' +
       '</span>';
@@ -17198,9 +17226,24 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var dragLastIndex = -1;
       var suppressPointerClick = false;
       var suppressClickTimer = null;
+      // 展开面板取代缩略条后指针会直接落在某一行上，记录落点避免刚悬浮就弹出详情。
+      var hoverOrigin = null;
+      // 点击跳转后面板会立即收起，此时指针下的刻度不要再触发一次展开。
+      var hoverSuppressUntil = 0;
+      // 跳转后虚拟列表要分批挂载目标帧，期间禁止 updateActive 按视口顶部把选中轮抢回去。
+      var navTargetUntil = 0;
       var renderedSignature = '';
       var lastMessages = null;
       var lastVersion = null;
+      var lastProjected = null;
+      var settleRefreshTimer = null;
+      var historyButton = null;
+      var historyLoading = false;
+      var historyLoadingTimer = null;
+      var historyScheduleTimer = null;
+      var historyAutoBudget = 0;
+      var revealQueue = [];
+      var revealTimer = null;
       var hidden = true;
       var disposed = false;
 
@@ -17228,7 +17271,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           else if (node.children !== undefined) collect(node.children, depth + 1);
         }
         if (message && typeof message === 'object') {
-          collect(message.content, 0);
+          collect(typeof WBS_COMPAT !== 'undefined' && WBS_COMPAT && typeof WBS_COMPAT.parseNavigationContent === 'function'
+            ? WBS_COMPAT.parseNavigationContent(message.content) : message.content, 0);
           if (!parts.length) {
             var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
             [message.text, message.prompt, extra.text, extra.prompt, extra.content, message.title].forEach(pushText);
@@ -17285,6 +17329,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         tooltip.setAttribute('role', 'navigation');
         tooltip.setAttribute('aria-label', '用户提示词列表');
         tooltip.hidden = true;
+        historyButton = el('button', 'wbs-message-nav-history');
+        historyButton.type = 'button';
+        historyButton.hidden = true;
+        historyButton.setAttribute('aria-label', wbsTranslateString('加载更早消息', WBS_LANGUAGE));
+        historyButton.textContent = wbsTranslateString('加载更早消息', WBS_LANGUAGE);
+        listen(historyButton, 'click', function (event) {
+          event.stopPropagation();
+          historyAutoBudget = Math.max(historyAutoBudget, 1);
+          requestHistoryLoad('manual');
+        });
+        tooltip.appendChild(historyButton);
         detail = el('div', 'wbs-message-nav-tooltip wbs-message-nav-detail');
         detail.id = 'wbs-message-nav-detail';
         detail.setAttribute('role', 'tooltip');
@@ -17336,31 +17391,35 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (bottom <= top) { root.style.display = 'none'; hideTooltip(true); return; }
         rect = { left:Math.max(rect.left, viewport.left), top:top, height:bottom-top };
         root.style.display = 'block';
-        var railChrome = 14;
+        // 默认只显示刻度列：行高、上下内边距与展开列表完全一致（32px 行高 + 上下各 14px
+        // 加 1px 边框），悬浮展开时刻度原地不动，只在右侧展开文字信息。
+        var railChrome = 30;
         var markerCount = Math.min(20, turns.length);
-        var desiredRailHeight = Math.max(36, markerCount * 12 + railChrome);
+        var desiredRailHeight = Math.max(32, markerCount * 32 + railChrome);
         var railHeight = Math.min(desiredRailHeight, rect.height);
-        var markerHeight = Math.max(1, Math.min(12,
+        var markerHeight = Math.max(1, Math.min(32,
           (railHeight - Math.min(railChrome, railHeight)) / Math.max(1, markerCount)));
         root.style.height = railHeight + 'px';
         root.style.top = (rect.top + (rect.height - railHeight) / 2) + 'px';
-        var left = rect.left + 12;
-        root.style.left = Math.max(8, Math.min(window.innerWidth - 28, left)) + 'px';
+        var left = rect.left + 8;
+        root.style.left = Math.max(8, Math.min(window.innerWidth - 48, left)) + 'px';
         root.style.setProperty('--wbs-message-nav-marker-height', markerHeight + 'px');
         positionFlyouts();
       }
 
       function setActive(id) {
-        activeId = id || null;
+        // 轮次重建后旧 id（含同名去重后缀）可能失效，回退首轮避免当前态悬空。
+        var nextId = id && buttons[id] ? id : (turns[0] && turns[0].id) || null;
+        activeId = nextId;
         Object.keys(buttons).forEach(function (key) {
           var button = buttons[key];
           if (!button) return;
-          var selected = button === buttons[activeId];
+          var selected = button === buttons[nextId];
           if (selected) button.setAttribute('aria-current', 'true');
           else button.removeAttribute('aria-current');
           button.classList.toggle('is-active', selected);
           var row = promptRows[key];
-          if (row && key === activeId) row.setAttribute('aria-current', 'true');
+          if (row && key === nextId) row.setAttribute('aria-current', 'true');
           else if (row) row.removeAttribute('aria-current');
         });
       }
@@ -17371,17 +17430,70 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (!tooltip) return;
           tooltip.hidden = true;
           tooltip.classList.remove('is-visible');
+          if (root) root.classList.remove('is-expanded', 'is-pointer-idle');
+          hoverOrigin = null;
           if (anchorButton) anchorButton.setAttribute('aria-expanded', 'false');
           anchorButton = null;
           hideDetail();
           clearScrolling(tooltip);
           centeredScrollTop = null;
+          flushReveal(true, false);
+          historyAutoBudget = 0;
+          updateHistoryButton();
         };
         if (immediate) close();
-        else tooltipTimer = setBuildTimeout(close, 220);
+        else tooltipTimer = setBuildTimeout(close, 120);
       }
 
-      function showTooltip(turn, button) {
+      function historyControls() {
+        return adapter && typeof adapter.getHistoryControls === 'function' ? adapter.getHistoryControls() : null;
+      }
+
+      function updateHistoryButton() {
+        if (!historyButton) return;
+        var controls = historyControls();
+        var busy = historyLoading || !!(controls && controls.isLoading);
+        var visible = !hidden && tooltip && !tooltip.hidden && !!controls && (controls.hasMore || busy);
+        historyButton.hidden = !visible;
+        var label = wbsTranslateString(busy ? '正在加载更早消息' : '加载更早消息', WBS_LANGUAGE);
+        if (historyButton.textContent !== label) historyButton.textContent = label;
+        historyButton.disabled = busy;
+      }
+
+      // 宿主每调用一次 onLoadMoreHistory 只补一页，单飞锁加超时兜底避免重复 Request；
+      // 失败或没有 callback 时超时自动解锁，不影响后续手动重试。
+      function requestHistoryLoad(auto) {
+        var controls = historyControls();
+        if (!controls || !controls.hasMore || controls.isLoading || historyLoading) return false;
+        if (auto && historyAutoBudget <= 0) return false;
+        if (historyScheduleTimer) { clearTimeout(historyScheduleTimer); historyScheduleTimer = null; }
+        flushReveal(true, true);
+        if (auto) historyAutoBudget -= 1;
+        historyLoading = true;
+        if (historyLoadingTimer) clearTimeout(historyLoadingTimer);
+        historyLoadingTimer = setBuildTimeout(function () {
+          historyLoadingTimer = null;
+          historyLoading = false;
+          updateHistoryButton();
+        }, 2500);
+        try { controls.loadMore(); } catch (_) {
+          historyLoading = false;
+          if (historyLoadingTimer) { clearTimeout(historyLoadingTimer); historyLoadingTimer = null; }
+        }
+        updateHistoryButton();
+        return true;
+      }
+
+      // 连续补页之间留出一帧可见间隔，让上一页的新增行真实显示出来再拉下一页。
+      function scheduleHistoryLoad() {
+        if (historyScheduleTimer) return;
+        historyScheduleTimer = setBuildTimeout(function () {
+          historyScheduleTimer = null;
+          requestHistoryLoad(true);
+        }, 260);
+      }
+
+      function showTooltip(turn, button, point) {
         if (!tooltip || !turn || !button) return;
         if (tooltipTimer) { clearTimeout(tooltipTimer); tooltipTimer = null; }
         if (!tooltip.hidden && anchorButton === button) return;
@@ -17391,6 +17503,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         hideDetail();
         tooltip.hidden = false;
         tooltip.classList.add('is-visible');
+        // 展开面板在原位置替换缩略条，不再保留左侧刻度胶囊。
+        if (root) root.classList.add('is-expanded');
+        hoverOrigin = point && typeof point.clientX === 'number'
+          ? { x: point.clientX, y: point.clientY } : null;
+        // 面板在指针下方展开时先不立刻高亮某一行，等指针真的移动到行上再反馈。
+        if (root) root.classList.toggle('is-pointer-idle', !!hoverOrigin);
         positionFlyouts();
         var row = promptRows[turn.id];
         if (row) {
@@ -17398,6 +17516,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           tooltip.scrollTop = row.offsetTop - tooltip.clientHeight / 2 + row.offsetHeight / 2;
           centeredScrollTop = tooltip.scrollTop !== previousTop ? tooltip.scrollTop : null;
         }
+        // 展开索引时先补一页更早的历史，之后由滚动到顶或手动按钮继续。
+        historyAutoBudget = 2;
+        updateHistoryButton();
+        requestHistoryLoad(true);
       }
 
       function clearScrolling(flyout) {
@@ -17415,6 +17537,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var centered = flyout.scrollTop === centeredScrollTop;
           centeredScrollTop = null;
           if (centered) return;
+        }
+        if (flyout === tooltip && flyout.scrollTop <= 2) {
+          historyAutoBudget = Math.max(historyAutoBudget, 1);
+          requestHistoryLoad(true);
         }
         clearScrolling(flyout);
         flyout.classList.add('is-scrolling');
@@ -17465,16 +17591,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         tooltip.style.maxHeight = Math.max(1, bounds.height - margin * 2) + 'px';
         if (detail) detail.style.maxHeight = tooltip.style.maxHeight;
         var rootRect = root.getBoundingClientRect();
-        var left = Math.max(bounds.left + margin, Math.min(rootRect.right + gap, bounds.right - margin - 160));
+        // 面板左缘与原缩略条左缘对齐：刻度列原地不动，文字只在右侧展开。
+        var left = Math.max(bounds.left + margin, Math.min(rootRect.left, bounds.right - margin - 160));
         var available = Math.max(0, bounds.right - left - margin - gap);
-        var listWidth = Math.min(380, available * 0.46);
+        // 列表宽度贴近 DeepSeek 历史提问面板，给右侧详情留出更多空间。
+        var listWidth = Math.min(300, available * 0.44);
         var detailWidth = Math.min(440, available - listWidth);
         tooltip.style.width = listWidth + 'px';
         tooltip.style.left = left + 'px';
-        var buttonRect = anchorButton.getBoundingClientRect();
         var height = tooltip.getBoundingClientRect().height;
         tooltip.style.top = Math.max(bounds.top + margin, Math.min(bounds.bottom - height - margin,
-          buttonRect.top + buttonRect.height / 2 - height / 2)) + 'px';
+          rootRect.top)) + 'px';
         if (!detail || detail.hidden || !previewRow) return;
         var rowRect = previewRow.getBoundingClientRect();
         var listRect = tooltip.getBoundingClientRect();
@@ -17491,9 +17618,39 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return indices;
       }
 
-      function render() {
+      // 补入更早轮次时按小批显示，避免一页历史一次涌出一大堆行；
+      // 每显示一行就把高度补回 scrollTop，视线仍停在原来那一轮。
+      function flushReveal(immediate, compensate) {
+        if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+        if (!revealQueue.length) return;
+        var batch = immediate ? revealQueue.length : Math.min(3, revealQueue.length);
+        var addedHeight = 0;
+        for (var i = 0; i < batch; i++) {
+          var item = revealQueue.shift();
+          if (!item || !item.row) continue;
+          item.row.style.display = '';
+          addedHeight += item.row.offsetHeight || 0;
+        }
+        if (compensate !== false && tooltip && addedHeight && !tooltip.hidden) tooltip.scrollTop += addedHeight;
+        if (revealQueue.length && !immediate) {
+          revealTimer = setBuildTimeout(function () { flushReveal(false, true); }, 70);
+        } else {
+          revealQueue = [];
+        }
+      }
+      function clearReveal() {
+        if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
+        revealQueue = [];
+      }
+
+      function render(preserveOpen) {
         if (!rail) return;
-        hideTooltip(true);
+        flushReveal(true, false);
+        var previousAnchorId = anchorButton && anchorButton.getAttribute('data-wbs-message-nav-id');
+        var previousScrollTop = tooltip ? tooltip.scrollTop : 0;
+        var previousFirstId = turns.length && turns[0] ? turns[0].id : null;
+        if (!preserveOpen) hideTooltip(true);
+        else hideDetail();
         rail.textContent = '';
         tooltip.textContent = '';
         buttons = Object.create(null);
@@ -17516,18 +17673,61 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           buttons[turns[ti].id] = rail.children[nearest];
           // 长提示词可达数万字；CSS ellipsis 仍会排版全文，必须先限制单行预览的 DOM 文本量。
           var rowText = promptText(turns[ti].userMessage, 240) || roundPlaceholder(ti + 1);
-          var row = el('button', 'wbs-message-nav-row', rowText);
+          var row = el('button', 'wbs-message-nav-row');
           row.type = 'button';
           row.setAttribute('data-wbs-message-nav-id', turns[ti].id);
           row.setAttribute('aria-describedby', detail.id);
+          var rowIndicator = el('span', 'wbs-message-nav-row-indicator');
+          rowIndicator.setAttribute('aria-hidden', 'true');
+          row.appendChild(rowIndicator);
+          row.appendChild(el('span', 'wbs-message-nav-row-text', rowText));
           tooltip.appendChild(row);
           promptRows[turns[ti].id] = row;
         }
+        if (historyButton) {
+          historyButton.hidden = true;
+          tooltip.insertBefore(historyButton, tooltip.firstChild);
+        }
+        var revealedEarlier = false;
+        if (preserveOpen && tooltip && !tooltip.hidden && previousFirstId && turns[0] && turns[0].id !== previousFirstId) {
+          var addedCount = 0;
+          for (var ai = 0; ai < turns.length; ai++) {
+            if (turns[ai].id === previousFirstId) { addedCount = ai; break; }
+          }
+          if (addedCount > 0) {
+            // 从靠近当前视线的轮次往前逐批显示，视觉上是持续向上生长。
+            for (var pi = addedCount - 1; pi >= 0; pi--) {
+              var pendingRow = promptRows[turns[pi].id];
+              if (pendingRow) {
+                pendingRow.style.display = 'none';
+                revealQueue.push({ row: pendingRow });
+              }
+            }
+            revealedEarlier = revealQueue.length > 0;
+            if (revealedEarlier) revealTimer = setBuildTimeout(function () { flushReveal(false, true); }, 70);
+          }
+        }
         setActive(activeId || (turns[0] && turns[0].id));
+        if (!preserveOpen || !tooltip || tooltip.hidden || !previousAnchorId || !promptRows[previousAnchorId]) return;
+        // 补入更早轮次时保持展开面板不闪关，并把新增行高度补回滚动位置。
+        tooltip.hidden = false;
+        tooltip.classList.add('is-visible');
+        if (root) root.classList.add('is-expanded');
+        anchorButton = buttons[previousAnchorId] || anchorButton;
+        var nextScrollTop = previousScrollTop;
+        if (!revealedEarlier && previousFirstId && turns[0] && turns[0].id !== previousFirstId) {
+          for (var si = 0; si < turns.length && turns[si].id !== previousFirstId; si++) {
+            var addedRow = promptRows[turns[si].id];
+            if (addedRow) nextScrollTop += addedRow.offsetHeight || 0;
+          }
+        }
+        tooltip.scrollTop = nextScrollTop;
+        centeredScrollTop = null;
+        positionFlyouts();
       }
 
       function updateActive() {
-        if (!surface || !turns.length) return;
+        if (!surface || !turns.length || Date.now() < navTargetUntil) return;
         // 末条消息较短时无法顶齐视口；到底后直接对应最后一轮，避免顶部位置推断选回上一轮。
         var scroll = surface.scrollElement;
         if (scroll && scroll.scrollHeight > scroll.clientHeight &&
@@ -17537,23 +17737,55 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         }
         var viewport = surface.viewportElement.getBoundingClientRect();
         var frames = surface.conversationElement.querySelectorAll('.cr-document__virtual-item[data-index]');
-        var visibleMessageIndex = -1;
-        var bestDistance = Infinity;
-        for (var i = 0; i < frames.length; i++) {
-          var rect = frames[i].getBoundingClientRect();
-          if (!rect) continue;
-          var distance = Math.abs(rect.top - viewport.top - 28);
-          if (rect.top <= viewport.bottom + 20 && distance < bestDistance) {
-            visibleMessageIndex = Number(frames[i].getAttribute('data-index'));
-            bestDistance = distance;
+        if (frames.length) {
+          var visibleMessageIndex = -1;
+          var bestDistance = Infinity;
+          for (var i = 0; i < frames.length; i++) {
+            var rect = frames[i].getBoundingClientRect();
+            if (!rect) continue;
+            var distance = Math.abs(rect.top - viewport.top - 28);
+            if (rect.top <= viewport.bottom + 20 && distance < bestDistance) {
+              visibleMessageIndex = Number(frames[i].getAttribute('data-index'));
+              bestDistance = distance;
+            }
           }
+          var best = turns[0];
+          for (var ti = 0; ti < turns.length; ti++) {
+            if (turns[ti].messageIndex <= visibleMessageIndex) best = turns[ti];
+            else break;
+          }
+          setActive(best && best.id);
+          return;
         }
-        var best = turns[0];
-        for (var ti = 0; ti < turns.length; ti++) {
-          if (turns[ti].messageIndex <= visibleMessageIndex) best = turns[ti];
-          else break;
+        // CodeDaddy Agents 页不是虚拟列表：按官方 questionNav 同款算法，从
+        // [data-user-message-id] 节点的 DOM 顺序取「视口锚线下最后一个」为当前轮；
+        // 同名/重复 messageId 的所有节点都按出现顺序遍历，绝不总落到第一条同名。
+        var container = surface.conversationElement || surface.scrollElement || document;
+        var nodes = container.querySelectorAll('[data-user-message-id]');
+        if (!nodes.length) nodes = container.querySelectorAll('[data-message-id]');
+        if (!nodes.length) { setActive(turns[0].id); return; }
+        var byMessageId = Object.create(null);
+        for (var k = 0; k < turns.length; k++) {
+          var key = String(turns[k].messageId || '');
+          if (!key) continue;
+          if (!byMessageId[key]) byMessageId[key] = [];
+          byMessageId[key].push(turns[k]);
         }
-        setActive(best && best.id);
+        var threshold = viewport.top + 48;
+        var above = null, below = null, seen = Object.create(null);
+        for (var ni = 0; ni < nodes.length; ni++) {
+          var nodeId = String(nodes[ni].getAttribute('data-user-message-id') ||
+            nodes[ni].getAttribute('data-message-id') || '');
+          var candidates = byMessageId[nodeId];
+          if (!candidates || !candidates.length) continue;
+          var occurrence = seen[nodeId] || 0;
+          seen[nodeId] = occurrence + 1;
+          var candidate = candidates[Math.min(occurrence, candidates.length - 1)];
+          var nodeRect = nodes[ni].getBoundingClientRect();
+          if (nodeRect.top <= threshold) above = candidate;
+          else if (!below) below = candidate;
+        }
+        setActive((above || below || turns[0]).id);
       }
 
       function scheduleActive() {
@@ -17568,24 +17800,41 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!sessState.messageNav || !messageStore || disposed) return;
         var messageState = state && Array.isArray(state.messages) ? state : messageStore.getState();
         if (!messageState || !Array.isArray(messageState.messages)) return;
-        if (messageState.messages === lastMessages && messageState.version === lastVersion) return;
+        // 优先用宿主渲染投影后的消息列表：与界面上真实显示的用户消息一一对应。
+        var projected = adapter && typeof adapter.getProjectedMessages === 'function'
+          ? adapter.getProjectedMessages() : null;
+        if (messageState.messages === lastMessages && messageState.version === lastVersion &&
+            projected === lastProjected) {
+          updateHistoryButton();
+          return;
+        }
         lastMessages = messageState.messages;
         lastVersion = messageState.version;
-        turns = WBS_COMPAT.collectMessageNavigationTurnsFromMessages(messageState.messages);
+        lastProjected = projected;
+        // 翻页回执已到：解锁单飞，允许按预算继续补下一页。
+        if (historyLoadingTimer) { clearTimeout(historyLoadingTimer); historyLoadingTimer = null; }
+        historyLoading = false;
+        var preserveOpen = !!(tooltip && !tooltip.hidden && anchorButton);
+        var sourceMessages = Array.isArray(projected) ? projected : messageState.messages;
+        turns = WBS_COMPAT.collectMessageNavigationTurnsFromMessages(sourceMessages);
         hidden = turns.length <= 1;
         ensureRoot();
         if (hidden) {
           root.style.display = 'none';
           hideTooltip(true);
+          historyAutoBudget = 0;
+          updateHistoryButton();
           return;
         }
         var signature = turns.map(function (turn) { return turn.id; }).join('\u001f');
         if (signature !== renderedSignature) {
           renderedSignature = signature;
-          render();
+          render(preserveOpen);
         }
         if (previewRow) showDetail(turnForButton(previewRow), previewRow);
         position();
+        updateHistoryButton();
+        if (preserveOpen && historyAutoBudget > 0) scheduleHistoryLoad();
         scheduleActive();
       }
 
@@ -17599,6 +17848,14 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         adapter = null;
         lastMessages = null;
         lastVersion = null;
+        lastProjected = null;
+        if (settleRefreshTimer) { clearTimeout(settleRefreshTimer); settleRefreshTimer = null; }
+        if (historyLoadingTimer) { clearTimeout(historyLoadingTimer); historyLoadingTimer = null; }
+        if (historyScheduleTimer) { clearTimeout(historyScheduleTimer); historyScheduleTimer = null; }
+        clearReveal();
+        historyLoading = false;
+        historyAutoBudget = 0;
+        navTargetUntil = 0;
         turns = [];
         renderedSignature = '';
       }
@@ -17616,6 +17873,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           if (previousState && state && state.messages === previousState.messages &&
               state.version === previousState.version) return;
           refreshFromStore(state);
+          // React 提交新投影要到下一帧：稍等再按最新投影刷新一次，避免沿用上一帧的轮次。
+          if (settleRefreshTimer) clearTimeout(settleRefreshTimer);
+          settleRefreshTimer = setBuildTimeout(function () {
+            settleRefreshTimer = null;
+            if (messageStore && !disposed) refreshFromStore(messageStore.getState());
+          }, 60);
         });
         refreshFromStore(messageStore.getState());
       }
@@ -17626,6 +17889,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         syncTimer = setBuildTimeout(function () {
           syncTimer = null;
           if (!sessState.messageNav) return;
+          if (adapter && typeof adapter.poll === 'function' && adapter.poll()) {
+            refreshFromStore(adapter.messageStore.getState());
+          }
           var nextSurface = WBS_COMPAT.findMessageNavigationSurface(document);
           if (!nextSurface) {
             hidden = true;
@@ -17691,7 +17957,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         for (var i = 0; i < turns.length; i++) if (turns[i].id === id) return turns[i];
         return null;
       }
-      function domNodeForMessage(messageId) {
+      function turnOccurrence(turn) {
+        var key = String(turn && turn.messageId || '');
+        if (!key) return 0;
+        var seen = 0;
+        for (var i = 0; i < turns.length; i++) {
+          if (String(turns[i].messageId || '') !== key) continue;
+          if (turns[i] === turn) return seen;
+          seen++;
+        }
+        return 0;
+      }
+      function domNodeForMessage(messageId, occurrence) {
         var id = String(messageId || '');
         if (!id) return null;
         var safe = cssEscapeValue(id);
@@ -17703,10 +17980,11 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           '[data-message-id="' + safe + '"]',
           '#user-message-' + safe,
         ];
+        var nth = Math.max(0, Number(occurrence) || 0);
         for (var i = 0; i < selectors.length; i++) {
           try {
-            var node = document.querySelector(selectors[i]);
-            if (node) return node;
+            var matches = document.querySelectorAll(selectors[i]);
+            if (matches.length) return matches[Math.min(nth, matches.length - 1)];
           } catch (_) {}
         }
         return null;
@@ -17725,8 +18003,89 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           return true;
         } catch (_) { return false; }
       }
+      function alignTurnNode(node) {
+        if (!node || !node.isConnected || !surface) return;
+        var rect = node.getBoundingClientRect();
+        var viewport = surface.viewportElement ? surface.viewportElement.getBoundingClientRect() : null;
+        if (!viewport) { scrollNodeIntoView(node); return; }
+        var topLimit = viewport.top + 12;
+        if (rect.top >= topLimit - 1 && rect.top <= viewport.bottom - 40) return;
+        var scrollElement = surface.scrollElement || surface.viewportElement;
+        if (scrollElement && typeof scrollElement.scrollTop === 'number') {
+          scrollElement.scrollTop += rect.top - topLimit;
+        } else {
+          scrollNodeIntoView(node);
+        }
+        flashNavTarget(node);
+      }
+      // 宿主 5.13.2 的 cr-message-list 不暴露 scrollToMessage 句柄，虚拟列表只挂载可视区附近帧；
+      // 补历史后目标消息若尚未挂载，DOM 兜底也找不到节点。按已挂载虚拟帧的 data-index 与
+      // translateY 偏移外推目标 scrollTop，驱动虚拟列表把目标帧挂载出来，再由 alignTurnNode 精校。
+      function virtualScrollToTurn(turn) {
+        if (!surface || !surface.scrollElement || !turn) return false;
+        var scrollElement = surface.scrollElement;
+        if (typeof scrollElement.scrollTop !== 'number') return false;
+        var container = surface.conversationElement || document;
+        if (!container || typeof container.querySelectorAll !== 'function') return false;
+        var frames = container.querySelectorAll('.cr-document__virtual-item[data-index]');
+        if (!frames || !frames.length) return false;
+        var targetIndex = Number.isInteger(turn.messageIndex) ? turn.messageIndex : -1;
+        if (targetIndex < 0 && adapter && typeof adapter.getProjectedMessages === 'function') {
+          var projected = adapter.getProjectedMessages();
+          if (Array.isArray(projected)) {
+            var wantedOccurrence = turnOccurrence(turn), matchOccurrence = 0;
+            for (var mi = 0; mi < projected.length; mi++) {
+              if (projected[mi] && String(projected[mi].id) === String(turn.messageId)) {
+                if (matchOccurrence++ === wantedOccurrence) { targetIndex = mi; break; }
+              }
+            }
+          }
+        }
+        if (targetIndex < 0) return false;
+        var scrollRect = typeof scrollElement.getBoundingClientRect === 'function'
+          ? scrollElement.getBoundingClientRect() : { top: 0, height: 0 };
+        var viewportHeight = surface.viewportElement && typeof surface.viewportElement.getBoundingClientRect === 'function'
+          ? surface.viewportElement.getBoundingClientRect().height : (scrollRect.height || 600);
+        var samples = [];
+        for (var fi = 0; fi < frames.length; fi++) {
+          var frame = frames[fi];
+          var index = Number(frame.getAttribute && frame.getAttribute('data-index'));
+          if (!Number.isFinite(index)) continue;
+          var offset = NaN;
+          var transform = frame.style && frame.style.transform;
+          var match = transform && /translateY\(\s*(-?[\d.]+)px\s*\)/.exec(transform);
+          if (match) offset = Number(match[1]);
+          else if (typeof frame.getBoundingClientRect === 'function') {
+            offset = frame.getBoundingClientRect().top - scrollRect.top + scrollElement.scrollTop;
+          }
+          if (Number.isFinite(offset)) {
+            samples.push({ index: index, offset: offset, height: typeof frame.getBoundingClientRect === 'function' ? frame.getBoundingClientRect().height : 0 });
+          }
+        }
+        if (!samples.length) return false;
+        samples.sort(function (a, b) { return a.index - b.index; });
+        for (var si = 0; si < samples.length; si++) {
+          if (samples[si].index === targetIndex) return true;
+        }
+        var nearest = samples[0];
+        for (var sj = 1; sj < samples.length; sj++) {
+          if (Math.abs(samples[sj].index - targetIndex) < Math.abs(nearest.index - targetIndex)) nearest = samples[sj];
+        }
+        var first = samples[0];
+        var last = samples[samples.length - 1];
+        var avgHeight = last.index > first.index && last.offset > first.offset
+          ? (last.offset - first.offset) / (last.index - first.index)
+          : (nearest.height || 240);
+        var estimate = nearest.offset + (targetIndex - nearest.index) * avgHeight;
+        var maxTop = Math.max(0, (scrollElement.scrollHeight || 0) - viewportHeight);
+        var nextTop = Math.max(0, Math.min(maxTop, estimate - viewportHeight * 0.25));
+        if (Math.abs(nextTop - scrollElement.scrollTop) < 1) return false;
+        scrollElement.scrollTop = nextTop;
+        return true;
+      }
       function navigateToTurn(turn, preview) {
         if (!turn || !adapter) return false;
+        var occurrence = turnOccurrence(turn);
         var ids = [turn.messageId];
         if (turn.userMessage && turn.userMessage.id && ids.indexOf(String(turn.userMessage.id)) < 0) {
           ids.push(String(turn.userMessage.id));
@@ -17740,29 +18099,60 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           for (var i = 0; i < ids.length && !navigated; i++) {
             if (!ids[i]) continue;
             try {
-              handle.scrollToMessage(ids[i], { behavior: 'auto', block: 'start' });
+              handle.scrollToMessage(ids[i], { behavior: 'auto', block: 'start' }, turn);
               navigated = true;
             } catch (_) {}
           }
         }
         // 宿主 scrollToMessage 在部分旧会话/消息 id 形态下不生效或没有反应：
         // 再用同一消息 id 找 DOM 里的用户消息节点滚到顶部，确保每一轮都能跳过去。
-        var target = domNodeForMessage(turn.messageId);
+        var target = domNodeForMessage(turn.messageId, occurrence);
         if (target) {
           if (!navigated) navigated = scrollNodeIntoView(target);
           flashNavTarget(target);
+        } else if (virtualScrollToTurn(turn)) {
+          // 目标帧还没挂载：先驱动虚拟列表滚过去，等挂载后再精确对齐。
+          navigated = true;
         }
-        // 虚拟列表首帧可能刚挂载：稍后再找一次目标，仍在视口外就补一次定位。
-        setBuildTimeout(function () {
-          var node = domNodeForMessage(turn.messageId);
-          if (!node || !node.isConnected) return;
-          var rect = node.getBoundingClientRect();
-          var viewport = surface && surface.viewportElement ? surface.viewportElement.getBoundingClientRect() : null;
-          if (!navigated || (viewport && (rect.top < viewport.top - 4 || rect.top > viewport.bottom - 40))) {
-            scrollNodeIntoView(node);
+        // 虚拟列表挂载后行高会重算，滚动位置可能把目标顶到视口上方；
+        // 分几次把目标消息校正回视口顶部内侧，未对齐则继续推进直到命中。
+        function checkNavTarget(checkIndex) {
+          var node = domNodeForMessage(turn.messageId, occurrence);
+          if (!node || !node.isConnected) {
+            // 目标还没挂载：再试一次宿主滚动句柄，并按虚拟帧索引推进滚动。
+            if (checkIndex === 0 && !navigated && handle && typeof handle.scrollToMessage === 'function') {
+              try {
+                handle.scrollToMessage(turn.messageId, { behavior: 'auto', block: 'start' }, turn);
+                navigated = true;
+              } catch (_) {}
+            }
+            if (virtualScrollToTurn(turn)) navigated = true;
+            return false;
           }
-          flashNavTarget(node);
-        }, 160);
+          if (!navigated) navigated = scrollNodeIntoView(node);
+          alignTurnNode(node);
+          if (checkIndex === 0) flashNavTarget(node);
+          var viewport = surface && surface.viewportElement && typeof surface.viewportElement.getBoundingClientRect === 'function'
+            ? surface.viewportElement.getBoundingClientRect() : null;
+          var aligned = !!viewport && Math.abs(node.getBoundingClientRect().top - (viewport.top + 12)) <= 64;
+          if (aligned) navTargetUntil = Math.max(navTargetUntil, Date.now() + 400);
+          return aligned;
+        }
+        [160, 360, 720, 1080].forEach(function (delay, checkIndex) {
+          setBuildTimeout(function () {
+            var aligned = checkNavTarget(checkIndex);
+            if (checkIndex !== 3 || aligned) return;
+            // 长会话帧高差异大，一次外推可能落到目标前后几页；继续按真实挂载帧收敛。
+            var extra = 0;
+            function followUp() {
+              extra++;
+              if (checkNavTarget(-1) || extra >= 8) return;
+              setBuildTimeout(followUp, 140);
+            }
+            setBuildTimeout(followUp, 140);
+          }, delay);
+        });
+        navTargetUntil = Date.now() + 2300;
         setActive(turn.id);
         var button = buttons[turn.id];
         if (preview && button) showTooltip(turn, button);
@@ -17826,15 +18216,26 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function onNavPointerCancel(event) { finishNavDrag(event, true); }
       function onPointerOver(event) {
         if (dragPointerId != null) return;
+        if (Date.now() < hoverSuppressUntil) return;
         if (tooltipTimer) { clearTimeout(tooltipTimer); tooltipTimer = null; }
         var row = event.target && event.target.closest ? event.target.closest('.wbs-message-nav-row') : null;
-        if (row) { showDetail(turnForButton(row), row); return; }
+        if (row) {
+          if (hoverOrigin) {
+            var dx = Math.abs((event.clientX || 0) - hoverOrigin.x);
+            var dy = Math.abs((event.clientY || 0) - hoverOrigin.y);
+            if (dx + dy < 4) return;
+            hoverOrigin = null;
+            if (root) root.classList.remove('is-pointer-idle');
+          }
+          showDetail(turnForButton(row), row);
+          return;
+        }
         var button = event.target && event.target.closest ? event.target.closest('.wbs-message-nav-marker') : null;
         if (!button && rail && rail.contains(event.target)) {
           var nearestTurn = turns[dragIndexAt(event.clientY)];
           button = nearestTurn && buttons[nearestTurn.id];
         }
-        if (button) showTooltip(turnForButton(button), button);
+        if (button) showTooltip(turnForButton(button), button, event);
       }
       function onPointerOut(event) {
         if (dragPointerId != null) return;
@@ -17864,6 +18265,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var button = event.target && event.target.closest ? event.target.closest('.wbs-message-nav-marker, .wbs-message-nav-row') : null;
         var turn = turnForButton(button);
         if (!button || !turn) return;
+        hoverSuppressUntil = Date.now() + 350;
         navigateToTurn(turn, false);
       }
       function onKeyDown(event) {
@@ -19808,6 +20210,54 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       };
     }
 
+    function setupTokenRefreshSettings(mask) {
+      var section = mask.querySelector('[data-token-refresh-settings]');
+      var inputs = Array.prototype.slice.call(section.querySelectorAll('input[name="wbs-token-refresh-days"]'));
+      var options = [3, 7, 14];
+      function normalize(value) {
+        var days = Number(value);
+        return options.indexOf(days) >= 0 ? days : 7;
+      }
+      var selected = 7, saved = 7, loaded = false;
+      function render() {
+        inputs.forEach(function (input) {
+          var active = Number(input.value) === selected;
+          input.checked = active;
+          input.disabled = !loaded;
+          var label = input.closest('.wbs-theme-opt');
+          if (label) label.classList.toggle('active', active);
+        });
+      }
+      inputs.forEach(function (input) {
+        input.disabled = true;
+        input.addEventListener('change', function () {
+          if (!loaded || !input.checked) return;
+          selected = normalize(input.value);
+          render();
+        });
+      });
+      var load = api('/api/token-refresh-settings').then(function (result) {
+        selected = saved = normalize(result && result.advanceDays);
+        loaded = true;
+        render();
+      }).catch(function () {
+        if (mask.isConnected) mask.querySelector('[role="alert"]').textContent = '设置读取失败 请重新打开面板';
+      });
+      return {
+        load: load,
+        save: function () {
+          if (!loaded || selected === saved) return Promise.resolve();
+          return api('/api/token-refresh-settings', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ advanceDays: selected }),
+          }).then(function (result) {
+            selected = saved = normalize(result && result.advanceDays);
+            render();
+          });
+        },
+      };
+    }
+
     function openAccountOrderModal() {      var existing = root.querySelector('#wbs-account-order-mask');
       if (existing) return;
       var previousFocus = document.activeElement;
@@ -19828,13 +20278,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示账号备注</span><span class="wbs-switch"><input type="checkbox" data-account-note-hover><span class="wbs-switch-slider"></span></span></label>' +
         (CAPS.growthDaily !== false ? '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示成长计划</span><span class="wbs-switch"><input type="checkbox" data-growth-plan-hover><span class="wbs-switch-slider"></span></span></label>' : '') +
         '<label class="wbs-account-settings-toggle"><span>鼠标悬浮显示积分明细</span><span class="wbs-switch"><input type="checkbox" data-credit-detail-hover><span class="wbs-switch-slider"></span></span></label>' +
-        '</div></div>' +
+        '</div>' +
+        '<section data-token-refresh-settings><div class="wbs-account-settings-section">自动续期</div>' +
+        '<div class="wbs-account-settings-hint">登录凭据到期前提前续期</div>' +
+        '<div class="wbs-theme-seg wbs-account-settings-segment" role="radiogroup" aria-label="提前续期天数">' +
+        '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-token-refresh-days" value="3" disabled><span>3 天</span></label>' +
+        '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-token-refresh-days" value="7" disabled><span>7 天</span></label>' +
+        '<label class="wbs-theme-opt wbs-theme-option"><input type="radio" name="wbs-token-refresh-days" value="14" disabled><span>14 天</span></label>' +
+        '</div></section></div>' +
         '<div class="wbs-password-error" role="alert"></div><div class="wbs-modal-actions">' +
         '<button class="wbs-modal-btn" type="button" data-order-cancel>取消</button>' +
         '<button class="wbs-modal-btn wbs-modal-ok" type="button" data-order-save>保存</button></div></div>';
       panel.appendChild(mask);
       applyI18n(mask);
       var savePersonaSettings = setupPersonaSettings(mask);
+      var tokenRefreshSettings = setupTokenRefreshSettings(mask);
       var growthToggle = mask.querySelector('[data-growth-plan-hover]');
       mask.querySelector('[data-account-note-hover]').checked = accountNoteHoverEnabled();
       if (growthToggle) growthToggle.checked = growthPlanHoverEnabled();
@@ -19869,7 +20327,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         busy = true;
         mask.querySelectorAll('button,input,select').forEach(function (node) { node.disabled = true; });
         mask.querySelector('[data-order-save]').textContent = '保存中';
-        savePersonaSettings().then(function () {
+        tokenRefreshSettings.save().then(savePersonaSettings).then(function () {
           try { localStorage.setItem(WBS_ACCOUNT_NOTE_HOVER_KEY, noteHover ? '1' : '0'); } catch (_) {}
           try { localStorage.setItem(WBS_GROWTH_PLAN_HOVER_KEY, growthHover ? '1' : '0'); } catch (_) {}
           try { localStorage.setItem(WBS_CREDIT_DETAIL_HOVER_KEY, creditHover ? '1' : '0'); } catch (_) {}
@@ -20584,10 +21042,16 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var itemHtml = '';
       for (var i = 0; i < items.length; i++) {
         selected[String(items[i].id)] = true;
-        itemHtml += '<label class="wbs-transfer-option selected">' +
-          '<input type="checkbox" data-transfer-id="' + escAttr(items[i].id) + '" checked>' +
-          '<span class="wbs-transfer-copy"><span class="wbs-transfer-title">' + esc(items[i].title || '') + '</span>' +
-          (items[i].sub ? '<span class="wbs-transfer-sub">' + esc(items[i].sub) + '</span>' : '') + '</span></label>';
+        // 账号导出项：手机号气泡在前、备注在后，同一行左对齐；勾选框放到最右，
+        // 悬停与选中态沿用会话页多选的整行底色与左侧高亮条。
+        var itemCopy = (items[i].phone !== undefined || items[i].note !== undefined)
+          ? '<span class="wbs-transfer-copy wbs-transfer-copy-inline">' +
+            (items[i].phone ? '<span class="wbs-transfer-phone">' + esc(items[i].phone) + '</span>' : '') +
+            '<span class="wbs-transfer-note">' + esc(items[i].note || '') + '</span></span>'
+          : '<span class="wbs-transfer-copy"><span class="wbs-transfer-title">' + esc(items[i].title || '') + '</span>' +
+            (items[i].sub ? '<span class="wbs-transfer-sub">' + esc(items[i].sub) + '</span>' : '') + '</span>';
+        itemHtml += '<label class="wbs-transfer-option selected">' + itemCopy +
+          '<input type="checkbox" data-transfer-id="' + escAttr(items[i].id) + '" checked></label>';
       }
       var switchHtml = '';
       for (var sw = 0; sw < switches.length; sw++) {
@@ -20600,6 +21064,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       // 格式二选一（加密新版 / 兼容旧版）：互斥选择用 radio，选中项默认记在本机，
       // 一次导出流过百万个会话的人不该每次重新勾。
+      // layout=stack 时按整行卡片显示，配合 badge 与 tags 让选项差异一眼看清。
       var choiceGroup = options.choices && Array.isArray(options.choices.options) ? options.choices : null;
       var choiceHtml = '';
       if (choiceGroup) {
@@ -20607,10 +21072,23 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         for (var ci = 0; ci < choiceGroup.options.length; ci++) {
           var opt = choiceGroup.options[ci] || {};
           var isOn = String(opt.value) === chosen;
+          var badgeHtml = opt.badge
+            ? '<span class="wbs-transfer-choice-badge ' + (opt.badgeTone === 'safe' ? 'safe' : 'warn') + '">' + esc(opt.badge) + '</span>'
+            : '';
+          var tagsHtml = '';
+          if (Array.isArray(opt.tags) && opt.tags.length) {
+            tagsHtml = '<span class="wbs-transfer-choice-tags">';
+            for (var ti = 0; ti < opt.tags.length; ti++) {
+              tagsHtml += '<span class="wbs-transfer-tag">' + esc(opt.tags[ti]) + '</span>';
+            }
+            tagsHtml += '</span>';
+          }
           choiceHtml += '<label class="wbs-transfer-choice' + (isOn ? ' selected' : '') + '">' +
             '<input type="radio" name="wbs-transfer-choice-' + escAttr(choiceGroup.id) + '" data-transfer-choice="' + escAttr(choiceGroup.id) + '" value="' + escAttr(opt.value) + '"' + (isOn ? ' checked' : '') + '>' +
-            '<span class="wbs-transfer-choice-title">' + esc(opt.label || '') + '</span>' +
-            (opt.sub ? '<span class="wbs-transfer-choice-sub">' + esc(opt.sub) + '</span>' : '') + '</label>';
+            '<span class="wbs-transfer-choice-body"><span class="wbs-transfer-choice-head">' +
+            '<span class="wbs-transfer-choice-title">' + esc(opt.label || '') + '</span>' + badgeHtml + '</span>' +
+            (opt.sub ? '<span class="wbs-transfer-choice-sub">' + esc(opt.sub) + '</span>' : '') +
+            tagsHtml + '</span></label>';
         }
       }
       var passwordRowHtml = passwordOptional
@@ -20630,6 +21108,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var hintText = options.hint || (requirePassword
         ? (passwordOptional ? '不设密码的备份导入时不再询问密码' : '密码不能为空 且无法找回')
         : '无密码的备份可直接导入');
+      var itemsSectionHtml = items.length ? '<div class="wbs-transfer-section">' +
+        '<div class="wbs-transfer-label"><span>' + esc(options.selectionLabel || '选择内容') + '</span>' +
+        '<button class="wbs-transfer-toggle" type="button" id="wbs-transfer-toggle">取消全选</button></div>' +
+        '<div class="wbs-transfer-list">' + itemHtml + '</div></div>' : '';
+      var choiceSectionHtml = choiceHtml ? '<div class="wbs-transfer-section">' +
+        '<div class="wbs-transfer-label"><span>' + esc(choiceGroup.label || '格式') + '</span></div>' +
+        '<div class="wbs-transfer-grid' + (choiceGroup.layout === 'stack' ? ' stack' : '') + '">' + choiceHtml + '</div></div>' : '';
       var mask = document.createElement('div');
       mask.className = 'wbs-modal-mask wbs-modal-mask-panel';
       mask.id = 'wbs-secure-transfer-modal';
@@ -20637,13 +21122,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         '<div class="wbs-password-modal wbs-transfer-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-transfer-title">' +
         '<div class="wbs-transfer-head"><div class="wbs-transfer-heading" id="wbs-transfer-title">' + esc(options.title || '安全传输') + '</div>' +
         '<div class="wbs-transfer-hint">' + esc(hintText) + '</div></div>' +
-        (items.length ? '<div class="wbs-transfer-section">' +
-          '<div class="wbs-transfer-label"><span>' + esc(options.selectionLabel || '选择内容') + '</span>' +
-          '<button class="wbs-transfer-toggle" type="button" id="wbs-transfer-toggle">取消全选</button></div>' +
-          '<div class="wbs-transfer-list">' + itemHtml + '</div></div>' : '') +
-        (choiceHtml ? '<div class="wbs-transfer-section">' +
-          '<div class="wbs-transfer-label"><span>' + esc(choiceGroup.label || '格式') + '</span></div>' +
-          '<div class="wbs-transfer-grid">' + choiceHtml + '</div></div>' : '') +
+        (options.choiceFirst === true ? (choiceSectionHtml + itemsSectionHtml) : (itemsSectionHtml + choiceSectionHtml)) +
         ((switchHtml || passwordOptional) ? '<div class="wbs-transfer-section">' +
           '<div class="wbs-transfer-label"><span>' + esc(options.switchesLabel || '选项') + '</span></div>' +
           switchHtml + passwordRowHtml + '</div>' : '') +
@@ -20915,16 +21394,54 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return copyWithSelection();
     }
 
+    // 可放心多设备同步的本地偏好：只导出白名单字段，不含任何登录凭据。
+    function readAccountExportPreferences() {
+      var prefs = {};
+      try { if (typeof WBS_LANGUAGE === 'string') prefs.language = WBS_LANGUAGE === 'en' ? 'en' : 'zh'; } catch (_) {}
+      try { if (typeof accountMaskOn === 'function') prefs.accountMask = !!accountMaskOn(); } catch (_) {}
+      try { if (typeof accountNoteHoverEnabled === 'function') prefs.accountNoteHover = !!accountNoteHoverEnabled(); } catch (_) {}
+      try { if (typeof growthPlanHoverEnabled === 'function') prefs.growthPlanHover = !!growthPlanHoverEnabled(); } catch (_) {}
+      try { if (typeof creditDetailHoverEnabled === 'function') prefs.creditDetailHover = !!creditDetailHoverEnabled(); } catch (_) {}
+      return prefs;
+    }
+
+    function applyImportedSyncPreferences(prefs) {
+      if (!prefs || typeof prefs !== 'object') return;
+      if (prefs.language === 'zh' || prefs.language === 'en') {
+        try { if (typeof setLanguage === 'function') setLanguage(prefs.language); } catch (_) {}
+      }
+      if (typeof prefs.accountMask === 'boolean') {
+        try { state.mask = prefs.accountMask; } catch (_) {}
+        try { localStorage.setItem(WBS_ACCOUNT_MASK_KEY, prefs.accountMask ? '1' : '0'); } catch (_) {}
+        try { if (typeof applyAccountMask === 'function') applyAccountMask(); } catch (_) {}
+      }
+      if (typeof prefs.accountNoteHover === 'boolean') {
+        try { localStorage.setItem(WBS_ACCOUNT_NOTE_HOVER_KEY, prefs.accountNoteHover ? '1' : '0'); } catch (_) {}
+      }
+      if (typeof prefs.growthPlanHover === 'boolean') {
+        try { localStorage.setItem(WBS_GROWTH_PLAN_HOVER_KEY, prefs.growthPlanHover ? '1' : '0'); } catch (_) {}
+      }
+      if (typeof prefs.creditDetailHover === 'boolean') {
+        try { localStorage.setItem(WBS_CREDIT_DETAIL_HOVER_KEY, prefs.creditDetailHover ? '1' : '0'); } catch (_) {}
+      }
+      try { if (typeof applyAccountNoteHoverState === 'function') applyAccountNoteHoverState(); } catch (_) {}
+    }
+
     // 导出账号：密码必填，daemon 使用随机 salt 加密后触发浏览器下载。
+    // 多选行只展示手机号与备注（先手机号气泡后备注，气泡位置统一），
+    // 与账号页/会话页保持一致；脱敏开启时按账号规则脱敏。
     function onExportAccounts() {
+      var masked = accountMaskOn();
       var items = state.accounts.map(function (account) {
-        var title = resolveAccountLabel(account, '未命名账号');
-        var id = accountDisplayId(account, accountMaskOn());
-        return {
-          id: account.uid,
-          title: title,
-          sub: id === title || id === '-' ? (account.uin ? maskAccountId(account.uin) : '') : id,
-        };
+        var local = localAccountByUid(account.uid) || {};
+        var note = String(account.note || '').trim();
+        var phone = String(account.phone || local.phone || '').trim();
+        if (masked) {
+          if (note) note = maskAccountLabel(note);
+          if (phone) phone = looksOfficiallyMasked(phone) ? phone : maskAccountId(phone);
+        }
+        if (!note && !phone) note = resolveAccountLabel(account, '');
+        return { id: account.uid, note: note, phone: phone };
       });
       if (!items.length) { toast('没有可导出的账号备份', true, root); return; }
       openSecureTransferModal({
@@ -20933,37 +21450,72 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         items: items,
         requirePassword: true,
         confirmText: '导出',
-        hint: '所选账号将加密保存 密码不能为空 请妥善保管',
-        onConfirm: function (password, uids) { return api('/api/accounts/export', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password: password, uids: uids }),
-        }).then(function (r) {
-            downloadTransfer(r, 'WorkDaddy-accounts.json');
-            toast('已导出 ' + r.count + ' 个账号 已加密', false, root);
+        hint: '多设备使用请各自官方登录 不要共用迁移导出',
+        choiceFirst: true,
+        choices: {
+          id: 'scope',
+          label: '导出方式',
+          value: 'migration',
+          layout: 'stack',
+          options: [
+            { value: 'migration', label: '迁移导出', badge: '含登录凭据', badgeTone: 'warn', sub: '换电脑或重装用 导入后请在旧设备停用这些账号' },
+            { value: 'settings', label: '导出设置', badge: '可多设备导入', badgeTone: 'safe', sub: '不含登录凭据 导入不会改变登录状态', tags: ['账号备注', '自动续期', '语言与悬浮偏好', '账号脱敏', '背景外观'] },
+          ],
+        },
+        onConfirm: function (password, uids, extras) {
+          var scope = extras && extras.scope === 'settings' ? 'settings' : 'migration';
+          var body = { password: password, uids: uids, mode: scope };
+          if (scope === 'settings') body.preferences = readAccountExportPreferences();
+          return api('/api/accounts/export', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          }).then(function (r) {
+            downloadTransfer(r, scope === 'settings' ? 'WorkDaddy-account-settings.json' : 'WorkDaddy-accounts.json');
+            toast(scope === 'settings'
+              ? '已导出 ' + r.count + ' 个账号设置 已加密'
+              : '已导出 ' + r.count + ' 个账号 已加密', false, root);
           });
         },
       });
     }
 
     // 导入账号：读文件后输入密码；空密码仅对历史 workdaddy 格式有效。
+    // 外层信封的 exportType 决定导入登录凭据还是合并账号备注与通用设置。
     function onImportFile(ev) {
       var file = ev.target && ev.target.files && ev.target.files[0];
       ev.target.value = '';
       if (!file) return;
       readTransferFile(file).then(function (content) {
+        var settingsImport = false;
+        try {
+          var envelope = JSON.parse(content);
+          settingsImport = !!(envelope && envelope.exportType === 'account-settings');
+        } catch (_) {}
         openSecureTransferModal({
-          title: '导入账号',
+          title: settingsImport ? '导入设置' : '导入账号',
           requirePassword: false,
           passwordPlaceholder: '新版文件请输入密码',
-          hint: '新版文件必须输入密码 旧版导出文件可留空',
+          hint: settingsImport
+            ? '只合并账号备注与常用设置 不会写入登录凭据 本机没有的账号会自动跳过'
+            : '新版文件必须输入密码 旧版导出文件可留空 导入后请在旧设备停用这些账号 多设备请分别官方登录',
           confirmText: '导入',
           onConfirm: function (password) { return api('/api/accounts/import', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ content: content, password: password, format: accountImportMode }),
           }).then(function (r) {
-              toast('成功导入 ' + r.count + ' 个账号', false, root);
+              if (r.mode === 'settings') {
+                applyImportedSyncPreferences(r.preferences);
+                toast(r.skipped
+                  ? '已应用 ' + r.count + ' 个账号设置 跳过 ' + r.skipped + ' 个本机没有的账号'
+                  : '已应用 ' + r.count + ' 个账号设置', false, root);
+              } else {
+                var message = '成功导入 ' + r.count + ' 个账号';
+                if (r.stale > 0) message += ' 其中 ' + r.stale + ' 个登录态已过期 请在当前设备重新登录';
+                else if (r.migration) message += ' 请在旧设备停用这些账号';
+                toast(message, false, root);
+              }
               refresh();
             });
           },
@@ -20980,7 +21532,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       mask.innerHTML = '<div class="wbs-login-modal wbs-import-choice-modal" role="dialog" aria-modal="true" aria-labelledby="wbs-account-import-choice-title">' +
         '<div class="wbs-login-modal-title" id="wbs-account-import-choice-title">导入账号</div>' +
         '<div class="wbs-login-body" role="radiogroup" aria-label="导入方式">' +
-        '<label class="wbs-login-option selected" data-import-way="encrypted"><input type="radio" name="wbs-import-way" value="encrypted" checked><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 ' + esc(WBS_BRAND) + ' 加密文件</span><span class="wbs-login-option-desc">导入 ' + esc(WBS_BRAND) + ' 导出的账号备份 选择文件后输入导出密码</span></span></label>' +
+        '<label class="wbs-login-option selected" data-import-way="encrypted"><input type="radio" name="wbs-import-way" value="encrypted" checked><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 ' + esc(WBS_BRAND) + ' 加密文件</span><span class="wbs-login-option-desc">导入 ' + esc(WBS_BRAND) + ' 导出的账号备份或设置 选择文件后输入导出密码 迁移后请在旧设备停用这些账号</span></span></label>' +
         '<label class="wbs-login-option" data-import-way="plain-json"><input type="radio" name="wbs-import-way" value="plain-json"><span class="wbs-login-option-copy"><span class="wbs-login-option-title">导入 JSON 文件</span><span class="wbs-login-option-desc">可以导入其他工具导出的明文账号 请先让 ' + esc(WBS_BRAND) + ' 按指定格式整理 再选择生成的 JSON 文件</span></span></label>' +
         '</div>' +
         '<div class="wbs-import-json-hint" hidden>把其他工具导出的账号文本发给 ' + esc(WBS_BRAND) + ' 让它只输出符合 ' + esc(WBS_BRAND) + ' 格式的 JSON 然后复制保存为文件</div>' +
@@ -39916,6 +40468,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       function line(left, right) {
         return '<div class="wbs-credit-line">' + left + meta + (right || '') + '</div>';
       }
+      // 服务端吊销 / 同链被其它产品持有：明确显示原因，引导重新登录该账号。
+      if (account && account.authRejected === true) {
+        var revokedLabel = account.authRejectedReason === 'foreign-chain' ? '需重新登录' : '凭据已吊销';
+        return '<div class="wbs-credit-block">' +
+          line('<div class="wbs-credit-left" title="' + escAttr(accountRevokedDetail(account)) + '"><span class="wbs-lbl">剩余</span><span class="wbs-credit-na">' + esc(revokedLabel) + '</span></div>') +
+          '</div>';
+      }
       // 登录身份过期：展示可诊断文案（token 被服务端拒绝时不伪造积分，也不整格隐藏）
       if (isIdentityExpired(account) || (account && account.creditExpired)) {
         return '<div class="wbs-credit-block">' +
@@ -40937,6 +41496,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       return { warn: false, label: fmtDate(expiresAt) };
     }
 
+    // 账号被服务端吊销 / 同链被其它产品持有时的明确原因：不能只反复显示笼统的「登录身份过期」。
+    // 服务端吊销最常见的原因是另一台设备共用同一份导出备份触发同链并发检测，文案直接给出
+    // 这种可能和下一步（各设备分别官方登录），而不是只让用户重复登录猜原因。
+    function accountRevokedDetail(a) {
+      if (!a || a.authRejected !== true) return '';
+      if (a.authRejectedReason === 'foreign-chain') return '同一登录态已在其它产品使用 请在本产品重新登录该账号';
+      return '刷新凭据已被服务端吊销 可能另一台设备正在使用同一份导出备份 请在各设备分别官方登录 当前设备需要重新登录该账号';
+    }
+
     // 账号健康徽标只保留四种状态：健康 / 积分不足 / 模型限流 / 身份过期。
     // 只有身份过期（含认证备份无效）使用红色 bad，其余风险统一为黄色 warn。
     function accountHealth(a) {
@@ -40944,12 +41512,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (a && a.authValid === false && a.credentialVerified === false && a.tokenUsable === false) {
         return { level: 'bad', label: '凭据不可读', detail: '需要重新登录' };
       }
-      if (a && (a.authValid === false || isIdentityExpired(a) || a.creditExpired)) {
-        return { level: 'bad', label: '身份过期', detail: '需要重新登录' };
-      }
-      // 本地凭据看着有效、但官方查询刚被 401 拒过：同样属于需要重新登录，
-      // 不能因为过期时间还远就继续显示「健康」。
+      // 服务端明确拒绝（吊销/foreign-chain）：直接给出原因，而不是笼统的「身份过期」。
       if (a && a.authRejected === true) {
+        return {
+          level: 'bad',
+          label: a.authRejectedReason === 'foreign-chain' ? '需重新登录' : '凭据已吊销',
+          detail: accountRevokedDetail(a),
+        };
+      }
+      if (a && (a.authValid === false || isIdentityExpired(a) || a.creditExpired)) {
         return { level: 'bad', label: '身份过期', detail: '需要重新登录' };
       }
       var rateLimits = a && Array.isArray(a.modelRateLimits) ? a.modelRateLimits.filter(function (record) {
@@ -42511,20 +43082,41 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .wbs-fork-button:hover,html[data-theme="dark"] .wbs-fork-button:hover,body[data-vscode-theme-name*="dark" i] .wbs-fork-button:hover{color:var(--wb-color-text-primary,#f2f3f5);background:var(--wb-bg-hover,rgba(255,255,255,.1))}',
     /* 会话消息索引：跟随官方消息视口定位，tooltip 使用主题感知的毛玻璃表面 */
     'html[data-wbs-message-nav] aside.conversation-history-navigation{display:none!important}',
-    '.wbs-message-nav-root{position:fixed;width:24px;z-index:1000;pointer-events:none;user-select:none;-webkit-user-select:none;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--wb-color-text-primary,#1f1f1f)}',
-    '.wbs-message-nav-rail{display:flex;width:24px;height:100%;box-sizing:border-box;flex-direction:column;align-items:center;justify-content:flex-start;gap:0;overflow:hidden;padding:6px 0;border:1px solid transparent;border-radius:8px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 16%,transparent);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;pointer-events:auto;touch-action:none;cursor:pointer;scrollbar-width:none;transition:background-color .18s ease,border-color .18s ease,box-shadow .18s ease,backdrop-filter .18s ease}',
-    '.wbs-message-nav-rail:hover,.wbs-message-nav-rail:focus-within{border-color:color-mix(in srgb,var(--wb-border-subtle,#d9dadd) 72%,transparent);background:color-mix(in srgb,var(--wb-bg-popover,#fff) 48%,transparent);box-shadow:0 5px 18px rgba(24,28,36,.10);backdrop-filter:blur(14px) saturate(1.12);-webkit-backdrop-filter:blur(14px) saturate(1.12)}',
+    // CodeDaddy Agents 页官方索引侧边是 CSS Modules 的 _column_* > nav._rail_*，同样由开关接管隐藏。
+    'html[data-wbs-message-nav] [class*="_column_"]:has(> nav[class*="_rail_"]){display:none!important}',
+    // 默认收起态就是展开面板左侧的刻度列：表面、行高与刻度位置完全一致，悬浮时只向右展开文字。
+    '.wbs-message-nav-root{position:fixed;width:44px;z-index:1000;pointer-events:none;user-select:none;-webkit-user-select:none;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-message-nav-rail{display:flex;width:44px;height:100%;box-sizing:border-box;flex-direction:column;align-items:center;justify-content:flex-start;gap:0;overflow:hidden;padding:14px 0;border:1px solid transparent;border-radius:12px;background:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none;pointer-events:auto;touch-action:none;cursor:pointer;scrollbar-width:none;transition:none}',
     '.wbs-message-nav-rail::-webkit-scrollbar{display:none}',
-    '.wbs-message-nav-marker{display:flex;width:22px;height:var(--wbs-message-nav-marker-height,12px);min-height:var(--wbs-message-nav-marker-height,12px);box-sizing:border-box;flex:0 0 var(--wbs-message-nav-marker-height,12px);align-items:center;justify-content:center;padding:0;border:1px solid transparent;border-radius:4px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 10%,transparent);color:var(--wb-icon-secondary,#72757d);cursor:pointer;outline:none;transition:none}',
-    '.wbs-message-nav-marker:focus-visible{box-shadow:0 0 0 2px color-mix(in srgb,var(--wb-accent-blue,#4f86ff) 62%,transparent)}',
-    '.wbs-message-nav-dot{display:block;width:5px;height:min(2px,var(--wbs-message-nav-marker-height,12px));border-radius:2px;background:currentColor;opacity:.62;transition:none}',
-    '.wbs-message-nav-marker.is-active .wbs-message-nav-dot{width:14px;opacity:1}',
-    '.wbs-message-nav-tooltip{position:fixed;max-height:80vh;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:transparent transparent;padding:10px 11px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.14));border-radius:8px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 84%,transparent);color:var(--wb-color-text-primary,#1f1f1f);box-shadow:0 12px 34px rgba(20,24,32,.18),inset 0 1px 0 rgba(255,255,255,.38);backdrop-filter:blur(22px) saturate(1.24);-webkit-backdrop-filter:blur(22px) saturate(1.24);pointer-events:auto;opacity:1}',
+    '.wbs-message-nav-marker{display:flex;width:42px;height:var(--wbs-message-nav-marker-height,32px);min-height:var(--wbs-message-nav-marker-height,32px);box-sizing:border-box;flex:0 0 var(--wbs-message-nav-marker-height,32px);align-items:center;justify-content:flex-start;padding:0 0 0 6px;border:0;background:transparent;color:var(--wb-color-text-secondary,#5f626a);cursor:pointer;outline:none;transition:none}',
+    '.wbs-message-nav-marker:focus-visible{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 55%,transparent)}',
+    // 刻度长短对齐 DeepSeek 官网：普通刻度短（7px），选中刻度略长（12px），不喧宾夺主。
+    '.wbs-message-nav-dot{display:block;width:7px;height:2px;border-radius:999px;background:currentColor;opacity:.34;transition:none}',
+    '.wbs-message-nav-marker:hover .wbs-message-nav-dot{opacity:.62}',
+    '.wbs-message-nav-marker.is-active .wbs-message-nav-dot{width:12px;height:2px;opacity:1;background:var(--wbs-theme-accent,#4d6bfe)}',
+    '.wbs-message-nav-tooltip{position:fixed;max-height:80vh;box-sizing:border-box;overflow-x:hidden;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:transparent transparent;padding:10px 11px;border:1px solid var(--wb-border-subtle,rgba(20,24,32,.14));border-radius:12px;background:color-mix(in srgb,var(--wb-bg-popover,#fff) 84%,transparent);color:var(--wb-color-text-primary,#1f1f1f);box-shadow:0 12px 34px rgba(20,24,32,.18),inset 0 1px 0 rgba(255,255,255,.38);backdrop-filter:blur(22px) saturate(1.24);-webkit-backdrop-filter:blur(22px) saturate(1.24);pointer-events:auto;opacity:1}',
+    // 悬浮直接出现、移开立即消失：不加宽度滑动或文字淡入动画。
     '.wbs-message-nav-tooltip.is-visible{opacity:1}.wbs-message-nav-tooltip[hidden]{display:none}',
     '.wbs-message-nav-tooltip::-webkit-scrollbar{width:6px}.wbs-message-nav-tooltip::-webkit-scrollbar-track,.wbs-message-nav-tooltip::-webkit-scrollbar-thumb{background:transparent}.wbs-message-nav-tooltip::-webkit-scrollbar-thumb{border-radius:6px}.wbs-message-nav-tooltip.is-scrolling{scrollbar-color:var(--wb-icon-secondary,#72757d) transparent}.wbs-message-nav-tooltip.is-scrolling::-webkit-scrollbar-thumb{background:var(--wb-icon-secondary,#72757d)}',
-    '.wbs-message-nav-list{padding:4px}.wbs-message-nav-detail{user-select:text;-webkit-user-select:text}',
-    '.wbs-message-nav-row{display:block;width:100%;height:30px;box-sizing:border-box;padding:0 8px;border:1px solid transparent;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;line-height:28px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}',
-    '.wbs-message-nav-row:hover,.wbs-message-nav-row.is-preview,.wbs-message-nav-row:focus-visible,.wbs-message-nav-row[aria-current="true"]{background:var(--wb-bg-hover,rgba(0,0,0,.06));border-color:var(--wb-border-subtle,rgba(20,24,32,.14))}.wbs-message-nav-row:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:-2px}',
+    // 列表内边距与收起态刻度列完全一致，悬浮展开时刻度不会位移。
+    '.wbs-message-nav-list{padding:8px 0}.wbs-message-nav-detail{user-select:text;-webkit-user-select:text}',
+    // 索引顶部常驻「加载更早消息」：宿主只按游标分页加载历史，展开或触顶时按需补拉。
+    '.wbs-message-nav-history{position:sticky;top:0;z-index:2;display:flex;flex:0 0 auto;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:28px;margin-bottom:4px;padding:0 8px;border:0;border-bottom:1px solid var(--wb-border-subtle,rgba(20,24,32,.14));background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-secondary,#5f626a);font:inherit;font-size:11px;line-height:28px;cursor:pointer}',
+    '.wbs-message-nav-history[hidden]{display:none}',
+    '.wbs-message-nav-history:hover,.wbs-message-nav-history:focus-visible{color:var(--wb-color-text-primary,#1f1f1f);background:var(--wb-bg-hover,rgba(0,0,0,.06))}',
+    '.wbs-message-nav-history:disabled{cursor:default;opacity:.7}',
+    'html.cb-dark .wbs-message-nav-history,html[data-theme="dark"] .wbs-message-nav-history,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-history{background:var(--wb-bg-popover,#202126);border-color:var(--wb-border-subtle,rgba(255,255,255,.14));color:var(--wb-color-text-secondary,#a1a5ad)}',
+    // 悬浮展开时面板原地替换缩略条：隐藏左侧刻度胶囊，只保留展开窗口。
+    '.wbs-message-nav-root.is-expanded .wbs-message-nav-rail{opacity:0;visibility:hidden;pointer-events:none}',
+    '.wbs-message-nav-row{display:flex;width:100%;height:32px;box-sizing:border-box;align-items:center;justify-content:flex-start;gap:9px;padding:0 12px 0 6px;border:0;border-radius:0;background:transparent;color:var(--wb-color-text-secondary,#5f626a);font:inherit;font-size:12px;line-height:30px;text-align:right;cursor:pointer}',
+    '.wbs-message-nav-row-text{flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;text-align:right}',
+    '.wbs-message-nav-row-indicator{position:relative;flex:0 0 20px;width:20px;height:3px}',
+    '.wbs-message-nav-row-indicator::before{content:"";position:absolute;left:0;top:50%;width:7px;height:2px;border-radius:999px;background:currentColor;opacity:.34;transform:translateY(-50%);transition:width .16s ease,opacity .16s ease}',
+    '.wbs-message-nav-row:hover,.wbs-message-nav-row.is-preview,.wbs-message-nav-row:focus-visible{background:var(--wb-bg-hover,rgba(0,0,0,.06));color:var(--wb-color-text-primary,#1f1f1f)}',
+    '.wbs-message-nav-root.is-pointer-idle .wbs-message-nav-row:not([aria-current="true"]):hover{background:transparent;color:var(--wb-color-text-secondary,#5f626a)}',
+    '.wbs-message-nav-row[aria-current="true"]{background:var(--wb-bg-hover,rgba(0,0,0,.06));color:var(--wbs-theme-accent,#4d6bfe)}',
+    '.wbs-message-nav-row[aria-current="true"] .wbs-message-nav-row-indicator::before{width:12px;height:2px;opacity:1}',
+    '.wbs-message-nav-row:focus-visible{outline:2px solid color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 55%,transparent);outline-offset:-2px}',
     // 跳转落点闪一下：能确认跳到的是哪一条用户消息，动画只描边不改布局。
     '@keyframes wbs-message-nav-target-flash{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--wbs-theme-accent,#4d6bfe) 55%,transparent)}100%{box-shadow:0 0 0 10px transparent}}',
     '.wbs-message-nav-flash{animation:wbs-message-nav-target-flash 1.1s ease-out 1;border-radius:10px}',
@@ -42544,13 +43136,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     'html.cb-dark .sq-tooltip-wrapper{background:var(--wb-bg-popover,#202126)!important;border-color:color-mix(in srgb,var(--wb-border-subtle,#ececec) 65%,transparent)!important;color:var(--wb-color-text-primary,#f2f3f5)}',
     /* 复用 WorkBuddy 官方 InputContextTag 的消息图标与关闭图标，仅修正 sceneTag 的 hover 覆盖规则。 */
     '.slate-selection-quote-sceneTag._hasCloseIcon:hover [class*="iconContainer"],.slate-selection-quote-sceneTag__readOnly._hasCloseIcon:hover [class*="iconContainer"]{visibility:hidden!important}',
-    'html.cb-dark .wbs-message-nav-rail,html[data-theme="dark"] .wbs-message-nav-rail,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-rail{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 14%,transparent);border-color:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}',
-    'html.cb-dark .wbs-message-nav-rail:hover,html.cb-dark .wbs-message-nav-rail:focus-within,html[data-theme="dark"] .wbs-message-nav-rail:hover,html[data-theme="dark"] .wbs-message-nav-rail:focus-within,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-rail:hover,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-rail:focus-within{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 44%,transparent);border-color:var(--wb-border-subtle,rgba(255,255,255,.12));box-shadow:0 6px 20px rgba(0,0,0,.28);backdrop-filter:blur(14px) saturate(1.12);-webkit-backdrop-filter:blur(14px) saturate(1.12)}',
-    'html.cb-dark .wbs-message-nav-tooltip,html[data-theme="dark"] .wbs-message-nav-tooltip,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-tooltip{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 70%,transparent);border-color:var(--wb-border-subtle,rgba(255,255,255,.14));color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 14px 38px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.08)}',
-    // 毛玻璃主题下移出即隐藏底色与模糊，鼠标点击留下的焦点不会让背景常驻。
-    'html[data-wbs-theme-id="nebula"] .wbs-message-nav-rail:not(:hover){background:transparent;border-color:transparent;box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}',
+    'html.cb-dark .wbs-message-nav-tooltip,html[data-theme="dark"] .wbs-message-nav-tooltip,body[data-vscode-theme-name*="dark" i] .wbs-message-nav-tooltip{background:color-mix(in srgb,var(--wb-bg-popover,#202126) 82%,transparent);border-color:var(--wb-border-subtle,rgba(255,255,255,.14));color:var(--wb-color-text-primary,#f2f3f5);box-shadow:0 14px 38px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.08)}',
     'html[data-wbs-theme-id="nebula"] .wbs-message-nav-marker{background:transparent;border-color:transparent;backdrop-filter:none;-webkit-backdrop-filter:none}',
-    '@media (prefers-reduced-motion:reduce){.wbs-message-nav-marker,.wbs-message-nav-dot,.wbs-message-nav-tooltip{transition:none!important}}',
+    '@media (prefers-reduced-motion:reduce){.wbs-message-nav-row-indicator::before,.wbs-message-nav-tooltip{transition:none!important;animation:none!important}}',
     /* 官网演示机器人：尺寸按 2 倍绘制，保留现有 0.5 缩放与停靠/拖动坐标。 */
     // CodeBuddy Agents 不提供 --wb-*；优先沿用客户端按钮色，最终回退到现有黑白机器人。
     '.wbs-fab[data-wbs-robot-style="theme"],.wbs-root[data-wbs-robot-style="theme"] .wbs-automation-stop{--wbs-robot-shell:var(--wb-button-primary-bg,var(--vscode-button-background,#111));--wbs-robot-eye:var(--wb-button-primary-fg,var(--vscode-button-foreground,#fff));--wbs-robot-rim:var(--wb-border-subtle,rgba(255,255,255,.55))}',
@@ -44261,6 +44849,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-account-settings-section{margin:14px 0 7px;padding-bottom:5px;border-bottom:1px solid var(--wb-border-subtle,#eee);font-size:11px;font-weight:650;line-height:1.35;color:var(--wb-color-text-secondary,#666)}.wbs-account-order-body [data-persona-settings] .wbs-account-settings-section{margin-top:2px}.wbs-account-settings-hint{margin:-3px 0 7px;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5}.wbs-account-order-modal .wbs-persona-description{margin:7px 0 0;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.55;overflow-wrap:anywhere}.wbs-persona-source-label{display:block;margin-top:8px}.wbs-persona-source-label select{width:100%;box-sizing:border-box;padding:6px 8px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:8px;background:var(--wb-bg-popover,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px}',
     '.wbs-account-settings-toggle{display:flex;align-items:center;justify-content:space-between;gap:14px;min-height:38px;margin:0 0 6px;padding:7px 9px;border:1px solid var(--wb-border-subtle,#eee);border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 42%,transparent);font-size:12px;cursor:pointer}.wbs-account-settings-toggle>span:first-child{min-width:0;line-height:1.45;overflow-wrap:anywhere}.wbs-account-settings-toggle .wbs-switch{flex:0 0 auto}.wbs-account-settings-group{display:flex;flex-direction:column;gap:6px}.wbs-account-settings-group .wbs-account-settings-toggle{margin:0}',
     '.wbs-account-order-modes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;font-size:12px}.wbs-account-order-modes label{display:flex;min-width:0;align-items:center;gap:7px;padding:8px 9px;border:1px solid var(--wb-border-subtle,#eee);border-radius:8px;background:color-mix(in srgb,var(--wb-bg-secondary,#fff) 42%,transparent);cursor:pointer;line-height:1.35}.wbs-account-order-modes label:has(input:checked){border-color:var(--wb-button-primary-bg,#1f1f1f);background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 8%,transparent)}.wbs-account-order-modes input{margin:0;accent-color:var(--wb-button-primary-bg);flex:0 0 auto}',
+    '.wbs-account-settings-segment{flex-wrap:nowrap}.wbs-account-settings-segment .wbs-theme-opt{flex:1 1 0;min-width:0}',
 
     '.wbs-account-order-modal>.wbs-modal-actions{margin-top:12px;padding-top:10px;border-top:1px solid var(--wb-border-subtle,#eee);flex:0 0 auto}.wbs-account-order-modal .wbs-password-error:empty{display:none}.wbs-account-order-modal :is(button,input,select):focus-visible{outline:2px solid var(--wb-accent-blue);outline-offset:2px}.wbs-account-order-modal button:disabled{opacity:.5;cursor:default}',
     ':is(.wbs-account-order-modal,.wbs-persona-notice) .wbs-modal-btn:not(.wbs-modal-ok){color:var(--wb-color-text-secondary,#666)}:is(.wbs-account-order-modal,.wbs-persona-notice) .wbs-modal-btn:not(.wbs-modal-ok):hover{color:var(--wb-color-text-primary,#1f1f1f)}',
@@ -44393,7 +44982,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-password-success{color:#238636;white-space:pre-line;word-break:break-word}',
     'html.cb-dark .wbs-password-success,html[data-theme="dark"] .wbs-password-success{color:#72d18c}',
     // 安全传输弹窗：标题 + 一句说明、分段（选择/格式/选项）、密码、动作，四段共用同一套间距。
-    '.wbs-transfer-modal{display:flex;box-sizing:border-box;width:min(420px,calc(100% - 24px));max-height:calc(100% - 24px);flex-direction:column;gap:0;overflow-y:auto;padding:16px 16px 14px;overscroll-behavior:contain}',
+    '.wbs-transfer-modal{display:flex;box-sizing:border-box;width:min(448px,calc(100% - 24px));max-height:calc(100% - 24px);flex-direction:column;gap:0;overflow-y:auto;padding:17px 17px 14px;overscroll-behavior:contain}',
     '.wbs-transfer-head{display:flex;flex-direction:column;gap:3px;margin:0 0 14px}',
     '.wbs-transfer-heading{font-size:13px;font-weight:700;line-height:1.35;color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-transfer-hint{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666);overflow-wrap:anywhere;text-wrap:pretty}',
@@ -44401,12 +44990,20 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-transfer-label{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11px;font-weight:600;line-height:1.4;color:var(--wb-icon-secondary,#667085)}',
     '.wbs-transfer-toggle{border:0;padding:0;background:transparent;color:var(--wb-button-primary-bg,#1f1f1f);font:inherit;font-size:11px;font-weight:600;cursor:pointer}',
     '.wbs-transfer-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}',
-    '.wbs-transfer-choice{position:relative;display:flex;min-width:0;flex-direction:column;gap:3px;padding:9px 10px 9px 27px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:10px;background:var(--wb-bg-secondary,#fff);cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}',
+    '.wbs-transfer-grid.stack{grid-template-columns:1fr;gap:8px}',
+    '.wbs-transfer-choice{position:relative;display:flex;min-width:0;align-items:flex-start;gap:9px;padding:10px 11px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:11px;background:var(--wb-bg-secondary,#fff);cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s}',
     '.wbs-transfer-choice:hover{border-color:var(--wb-border-strong,#bbb)}',
     '.wbs-transfer-choice.selected{border-color:var(--wb-button-primary-bg,#1f1f1f);background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 6%,var(--wb-bg-popover,#fff));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 12%,transparent)}',
-    '.wbs-transfer-choice input{position:absolute;top:11px;left:9px;width:13px;height:13px;margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
+    '.wbs-transfer-choice input{flex:0 0 14px;width:14px;height:14px;margin:1px 0 0;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
+    '.wbs-transfer-choice-body{display:flex;min-width:0;flex:1;flex-direction:column;gap:4px}',
+    '.wbs-transfer-choice-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px}',
     '.wbs-transfer-choice-title{font-size:12px;font-weight:650;line-height:1.35;color:var(--wb-color-text-primary,#1f1f1f);overflow-wrap:anywhere}',
     '.wbs-transfer-choice-sub{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666);overflow-wrap:anywhere}',
+    '.wbs-transfer-choice-badge{display:inline-flex;align-items:center;padding:1px 7px;border:1px solid transparent;border-radius:999px;font-size:10px;font-weight:650;line-height:1.55;white-space:nowrap}',
+    '.wbs-transfer-choice-badge.warn{color:var(--wb-status-warning,#b45309);border-color:color-mix(in srgb,var(--wb-status-warning,#f59e0b) 36%,transparent);background:color-mix(in srgb,var(--wb-status-warning,#f59e0b) 14%,transparent)}',
+    '.wbs-transfer-choice-badge.safe{color:var(--wb-status-success,#15803d);border-color:color-mix(in srgb,var(--wb-status-success,#22c55e) 36%,transparent);background:color-mix(in srgb,var(--wb-status-success,#22c55e) 14%,transparent)}',
+    '.wbs-transfer-choice-tags{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}',
+    '.wbs-transfer-tag{display:inline-flex;align-items:center;padding:1px 6px;border:1px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 10%,transparent);border-radius:6px;background:var(--wb-bg-hover,#f5f5f5);color:var(--wb-color-text-secondary,#666);font-size:11px;line-height:1.5;white-space:nowrap}',
     '.wbs-transfer-row{display:flex;align-items:center;gap:10px;min-height:34px;padding:2px 0}',
     '.wbs-transfer-row-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:1px}',
     '.wbs-transfer-row-title{font-size:12px;font-weight:600;line-height:1.4;color:var(--wb-color-text-primary,#1f1f1f)}',
@@ -44425,12 +45022,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-transfer-password input{box-sizing:border-box;width:100%;min-height:34px;padding:7px 10px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:9px;background:var(--wb-bg-secondary,#fff);color:var(--wb-color-text-primary,#1f1f1f);font:inherit;font-size:12px;outline:none}',
     '.wbs-transfer-password input:focus{border-color:var(--wb-button-primary-bg,#1f1f1f);box-shadow:0 0 0 2px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 14%,transparent)}',
     '.wbs-transfer-password-note{font-size:12px;line-height:1.5;color:var(--wb-color-text-secondary,#666)}',
-    '.wbs-transfer-list{display:flex;min-height:0;max-height:190px;flex-direction:column;gap:5px;overflow-y:auto;padding-right:2px}',
-    '.wbs-transfer-option{display:flex;align-items:center;gap:9px;box-sizing:border-box;width:100%;padding:8px 9px;border:1px solid var(--wb-border-default,#e5e5e5);border-radius:9px;background:var(--wb-bg-secondary,#fff);cursor:pointer;transition:background .15s,border-color .15s,box-shadow .15s}',
-    '.wbs-transfer-option:hover{background:var(--wb-bg-hover,#f5f5f5);border-color:var(--wb-border-strong,#bbb)}',
-    '.wbs-transfer-option.selected{border-color:var(--wb-button-primary-bg,#1f1f1f);background:color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 7%,var(--wb-bg-popover,#fff));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--wb-button-primary-bg,#1f1f1f) 12%,transparent)}',
-    '.wbs-transfer-option input{width:15px;height:15px;flex:0 0 15px;margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
+    '.wbs-transfer-list{display:flex;min-height:0;max-height:150px;flex-direction:column;gap:4px;overflow-y:auto;padding-right:2px;scrollbar-width:thin}',
+    '.wbs-transfer-option{display:flex;align-items:center;gap:8px;box-sizing:border-box;width:100%;padding:6px 8px;border:1px solid transparent;border-radius:8px;background:transparent;cursor:pointer;transition:background .15s}',
+    '.wbs-transfer-option:hover{background:var(--wb-bg-hover,#f5f5f5)}',
+    '.wbs-transfer-option.selected{background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 8%,transparent);box-shadow:inset 2px 0 0 color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 50%,transparent)}',
+    '.wbs-transfer-option input{width:14px;height:14px;flex:0 0 14px;margin:0;accent-color:var(--wb-button-primary-bg,#1f1f1f);cursor:pointer}',
     '.wbs-transfer-copy{display:flex;min-width:0;flex:1;flex-direction:column;gap:2px}',
+    '.wbs-transfer-copy-inline{align-items:center;flex-direction:row;gap:8px;overflow:hidden}',
+    '.wbs-transfer-note{flex:1 1 auto;min-width:0;overflow:hidden;color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-weight:600;line-height:1.5;text-overflow:ellipsis;white-space:nowrap}',
+    '.wbs-transfer-phone{flex:0 0 auto;display:inline-flex;align-items:center;padding:1px 8px;border:1px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 12%,transparent);border-radius:999px;background:color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 5%,transparent);color:var(--wb-color-text-secondary,#666);font-size:11px;line-height:1.6;font-variant-numeric:tabular-nums;white-space:nowrap}',
     '.wbs-transfer-title{overflow:hidden;color:var(--wb-color-text-primary,#1f1f1f);font-size:12px;font-weight:650;line-height:1.35;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-transfer-sub{overflow:hidden;color:var(--wb-color-text-secondary,#666);font-size:12px;line-height:1.5;text-overflow:ellipsis;white-space:nowrap}',
     '.wbs-transfer-modal .wbs-modal-actions{margin-top:2px}',
@@ -44438,7 +45038,9 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-transfer-modal .wbs-password-error:empty{min-height:0;margin:0}',
     '.wbs-transfer-modal .wbs-password-error:not(:empty){margin:0 0 8px}',
     '.wbs-transfer-modal .wbs-modal-btn{min-width:64px;justify-content:center;line-height:1.35}',
-    '.wbs-transfer-choice:focus-within,.wbs-transfer-switch:focus-visible,.wbs-transfer-toggle:focus-visible,.wbs-transfer-option:focus-within,.wbs-modal-btn:focus-visible,.wbs-sess-bbtn:focus-visible,.wbs-sess-auto-all:focus-visible,.wbs-acct-io:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
+    '.wbs-transfer-switch:focus-visible,.wbs-transfer-toggle:focus-visible,.wbs-modal-btn:focus-visible,.wbs-sess-bbtn:focus-visible,.wbs-sess-auto-all:focus-visible,.wbs-acct-io:focus-visible{outline:2px solid var(--wb-accent-blue,#4f86ff);outline-offset:2px}',
+    // 选项行与勾选行只在键盘 Tab 时显示中性焦点，鼠标点击不出现蓝色外框，与会话页多选一致。
+    '.wbs-transfer-choice:has(input:focus-visible),.wbs-transfer-option:has(input:focus-visible){outline:2px solid color-mix(in srgb,var(--wb-color-text-primary,#1f1f1f) 45%,transparent);outline-offset:-1px}',
     '.wbs-login-body{display:flex;flex-direction:column;gap:9px;margin-bottom:16px}',
     '.wbs-login-option{display:flex;align-items:flex-start;gap:10px;width:100%;box-sizing:border-box;padding:12px 13px;border:1px solid transparent;border-radius:11px;background:var(--wb-bg-popover,#fff);cursor:pointer;text-align:left;transition:border-color .16s,background .16s,box-shadow .16s;font-family:inherit}',
     '.wbs-login-option:hover{border-color:var(--wb-border-strong,#b9b9bd);background:var(--wb-bg-hover,#f5f5f5)}',
