@@ -6,7 +6,7 @@
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.17`，`DAEMON_BUILD_ID = release-5.2.0.17-official-space-groups`
+- 当前版本：`5.2.0.18`，`DAEMON_BUILD_ID = release-5.2.0.18-official-space-groups`
 - **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
 - **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
 - **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -109,15 +109,17 @@ daddy 小窗（深色 / 浅色）：
 
 - **本机通信**：面板通过本机回环地址与客户端通信，不修改官方安装包
 - **本地存储**：账号、会话、配置与备份仅保存在本机数据目录，不上传云端
-- **加密备份**：账号备份为加密文件；界面不显示账户积分，限额后的额度为估算值
+- **加密备份**：账号导出文件包含登录凭据，请妥善保存；界面不显示账户积分，限额后的额度为估算值
 - **使用风险**：免打扰、自动签到、自动切换账号等能力会代替用户执行部分操作，请自行评估使用风险并遵守相关服务条款
 
 ## 常见问题
 
 - **Windows 提示已保护你的电脑或安全软件报毒**：安装包未签名，确认来自发布页并核对 `SHA256SUMS.txt` 后继续运行，或自行构建
 - **macOS 提示应用已损坏**：按安装说明执行 `xattr` 命令
-- **账号显示身份过期或出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，在账号页切换到其它有效账号，或点击登录新账号重新授权；同一账号请在每个产品分别登录一次，不要跨产品复制登录文件
-- **换电脑如何迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或导出并导入加密账号备份
+- **账号显示身份过期或出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，请重新登录该账号；同一账号在每个产品分别登录一次，两台设备不要共用同一份导出，否则可能整条登录链被吊销
+- **导出账号怎么选**：迁移导出包含登录凭据，换电脑或重装用，导入后请在旧设备删除或停用这些账号；导出设置不含登录凭据，可同步账号备注、自动续期、语言与悬浮偏好、账号脱敏和背景外观到多台设备
+- **换电脑如何迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或旧设备迁移导出、新设备导入并停用旧设备账号
+- **两台电脑如何同时使用同一批账号**：每台设备各自官方登录，不要共用迁移导出；自动签到与自动化任务只在一台设备开启，积分与云端会话跟随账号共享
 - **四个产品可以同时安装吗**：可以，数据目录相互独立；国内版与国际版登录互不通用，各产品账号池独立，同一官方账号需在每个产品分别登录一次
 - **WorkBuddy AI 国际版能自动领每日积分吗**：可以。国际版已上线每日签到领积分
 - **会与其它注入插件冲突吗**：agy-capsule 面向 Antigravity，可以同时安装；不建议与 wb-capsule 同装，它会接管 `.cr-model-selector` 导致自动选模型失效
@@ -162,7 +164,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.17
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.18
 ```
 
 **单产品与其它平台构建**：
