@@ -1,18 +1,15 @@
 'use strict';
-
-// 去重中断后「会话消失」的原地修复。
-//
-// 真实事故：开启共享池时先 DELETE 了 21 条重复副本行（stage=DB_COMMITTED），
-// 随后进程中断。主库 39 行、备份库 60 行，官方客户端里就少了 21 条会话；用户被
-// 要求「恢复备份」，而恢复要退出客户端并整体回滚。本测试用真实 SQLite 文件验证
-// 行级补回能把这些会话原样插回去，且可重复执行。
+// 共享池备份/恢复路径、去重中断后的会话行补回与按实际表名查询的归属恢复。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-
+const vm = require('node:vm');
+const { DatabaseSync } = require('node:sqlite');
 const rowRestore = require('../shared-pool-row-restore.js');
+const sharedPool = require('../shared-session-pool.js');
+const { getProfile } = require('../profiles.js');
 
 function tempDir(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-row-restore-'));
@@ -21,7 +18,6 @@ function tempDir(t) {
 }
 
 function createDb(file, rows, options = {}) {
-  const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(file);
   db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, cwd TEXT, space_id TEXT, updated_at INTEGER);');
   if (options.extraColumn) db.exec('ALTER TABLE sessions ADD COLUMN brand_new TEXT;');
@@ -31,18 +27,14 @@ function createDb(file, rows, options = {}) {
 }
 
 function sessionIds(file) {
-  const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(file, { readOnly: true });
-  const ids = db.prepare('SELECT id FROM sessions ORDER BY id;').all().map((row) => String(row.id));
-  db.close();
+  const ids = db.prepare('SELECT id FROM sessions ORDER BY id;').all().map((row) => String(row.id)); db.close();
   return ids;
 }
 
 function readRow(file, id) {
-  const { DatabaseSync } = require('node:sqlite');
   const db = new DatabaseSync(file, { readOnly: true });
-  const row = db.prepare('SELECT * FROM sessions WHERE id = ?;').get(id);
-  db.close();
+  const row = db.prepare('SELECT * FROM sessions WHERE id = ?;').get(id); db.close();
   return row;
 }
 
@@ -52,116 +44,59 @@ const ALL_ROWS = [
   { id: 'gone-2', user_id: 'uid-b', title: '被删掉的副本二', cwd: 'D:/other', space_id: '', updated_at: 80 },
   { id: 'gone-3', user_id: 'uid-b', title: '被删掉的副本三', cwd: '', space_id: '', updated_at: 70 },
 ];
+const ALL_IDS = ALL_ROWS.map((row) => row.id);
 
-// 线上现场：主库少了 3 条 对应 journal.remove），备份库仍是完整 4 条。
 function interruptedPair(t) {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
-  createDb(backupDb, ALL_ROWS);
-  createDb(liveDb, ALL_ROWS.filter((row) => row.id === 'keep-1'));
+  const root = tempDir(t), backupDb = path.join(root, 'backup.db'), liveDb = path.join(root, 'live.db');
+  createDb(backupDb, ALL_ROWS); createDb(liveDb, ALL_ROWS.filter((row) => row.id === 'keep-1'));
   return { root, backupDb, liveDb };
 }
 
-test('按 id 从备份库补回主库缺失的会话行，保留其余字段原样', (t) => {
+test('按 id 从备份库补回主库缺失行并保留字段原样，重复执行幂等', (t) => {
   const { backupDb, liveDb } = interruptedPair(t);
-  const plan = rowRestore.planRowRestore({
-    backupDbPath: backupDb,
-    liveDbPath: liveDb,
-    ids: ALL_ROWS.map((row) => row.id),
-  });
-  assert.equal(plan.error, '');
-  assert.deepEqual(plan.missing, ['gone-1', 'gone-2', 'gone-3'], '只补主库没有的 id');
-  assert.equal(plan.rows.length, 3);
-  assert.equal(plan.columns.includes('id'), true);
-
-  const applied = rowRestore.applyRowRestore({ plan, liveDbPath: liveDb });
-  assert.equal(applied.inserted, 3);
+  const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_IDS });
+  assert.deepEqual([plan.error, plan.missing, plan.columns.includes('id'), plan.rows.length], ['', ['gone-1', 'gone-2', 'gone-3'], true, 3], '只补主库没有的 id');
+  assert.equal(rowRestore.applyRowRestore({ plan, liveDbPath: liveDb }).inserted, 3);
   assert.deepEqual(sessionIds(liveDb), ['gone-1', 'gone-2', 'gone-3', 'keep-1']);
   const restored = readRow(liveDb, 'gone-2');
-  assert.equal(String(restored.title), '被删掉的副本二');
-  assert.equal(String(restored.user_id), 'uid-b');
-  assert.equal(String(restored.cwd), 'D:/other');
-  assert.equal(Number(restored.updated_at), 80);
+  assert.deepEqual([String(restored.title), String(restored.user_id), String(restored.cwd), Number(restored.updated_at)], ['被删掉的副本二', 'uid-b', 'D:/other', 80]);
+  const again = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_IDS });
+  assert.deepEqual([again.error, again.missing, rowRestore.applyRowRestore({ plan: again, liveDbPath: liveDb }).inserted], ['', [], 0], '第二次计划为空');
 });
 
-test('补回可重复执行：第二次计划为空，不会重复插入或覆盖', (t) => {
-  const { backupDb, liveDb } = interruptedPair(t);
-  const ids = ALL_ROWS.map((row) => row.id);
-  rowRestore.applyRowRestore({ plan: rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids }), liveDbPath: liveDb });
-  const again = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids });
-  assert.equal(again.error, '');
-  assert.deepEqual(again.missing, []);
-  assert.equal(rowRestore.applyRowRestore({ plan: again, liveDbPath: liveDb }).inserted, 0);
-});
-
-test('备份库多出的新列不写主库，缺列时仍能补回', (t) => {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
+test('备份库多出的列不写主库，备份库缺失明确报错，空 ids 不读库', (t) => {
+  const root = tempDir(t), backupDb = path.join(root, 'backup.db'), liveDb = path.join(root, 'live.db');
   createDb(backupDb, ALL_ROWS, { extraColumn: true });
   createDb(liveDb, []);
   const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ['gone-1', 'keep-1'] });
-  assert.equal(plan.error, '');
-  assert.equal(plan.columns.includes('brand_new'), false, '主库没有的列必须跳过');
-  assert.equal(rowRestore.applyRowRestore({ plan, liveDbPath: liveDb }).inserted, 2);
-});
-
-test('读不到备份库时明确报错，调用方才能保留恢复状态', (t) => {
-  const { liveDb, root } = interruptedPair(t);
-  const plan = rowRestore.planRowRestore({
-    backupDbPath: path.join(root, 'missing.db'),
-    liveDbPath: liveDb,
-    ids: ['gone-1'],
-  });
-  assert.equal(plan.error, 'backup-db-missing');
-  assert.equal(rowRestore.applyRowRestore({ plan, liveDbPath: liveDb }).inserted, 0);
-
+  assert.deepEqual([plan.error, plan.columns.includes('brand_new'), rowRestore.applyRowRestore({ plan, liveDbPath: liveDb }).inserted], ['', false, 2], '主库没有的列必须跳过');
+  const missing = rowRestore.planRowRestore({ backupDbPath: path.join(root, 'missing.db'), liveDbPath: liveDb, ids: ['gone-1'] });
+  assert.deepEqual([missing.error, rowRestore.applyRowRestore({ plan: missing, liveDbPath: liveDb }).inserted], ['backup-db-missing', 0]);
   const noIds = rowRestore.planRowRestore({ backupDbPath: path.join(root, 'missing.db'), liveDbPath: liveDb, ids: [] });
-  assert.equal(noIds.error, '', '没有 id 时不需要读库');
-  assert.equal(rowRestore.applyRowRestore({ plan: noIds, liveDbPath: liveDb }).inserted, 0);
+  assert.deepEqual([noIds.error, rowRestore.applyRowRestore({ plan: noIds, liveDbPath: liveDb }).inserted], ['', 0], '没有 id 时不需要读库');
 });
 
-// CodeDaddy 的会话库是 conversations 表，补回逻辑必须按真实表名工作。
-function createConversationsDb(file, rows) {
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(file);
-  db.exec('CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, workspace TEXT, updated_at INTEGER);');
-  const insert = db.prepare('INSERT INTO conversations (id, user_id, title, workspace, updated_at) VALUES (?,?,?,?,?);');
-  for (const row of rows) insert.run(row.id, row.user_id, row.title, row.workspace, row.updated_at);
-  db.close();
-}
-
-test('CodeDaddy 的 conversations 表同样能补回缺失行，不因表名不同误报', (t) => {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
-  const rows = [
-    { id: 'c-keep', user_id: 'uid-a', title: '保留', workspace: 'D:/proj', updated_at: 100 },
-    { id: 'c-gone', user_id: 'uid-b', title: '被删副本', workspace: 'D:/proj', updated_at: 90 },
-  ];
-  createConversationsDb(backupDb, rows);
-  createConversationsDb(liveDb, rows.filter((row) => row.id === 'c-keep'));
+test('CodeDaddy 的 conversations 表同样能补回缺失行', (t) => {
+  const root = tempDir(t), backupDb = path.join(root, 'backup.db'), liveDb = path.join(root, 'live.db');
+  const rows = [{ id: 'c-keep', user_id: 'uid-a', title: '保留', workspace: 'D:/proj', updated_at: 100 }, { id: 'c-gone', user_id: 'uid-b', title: '被删副本', workspace: 'D:/proj', updated_at: 90 }];
+  for (const [file, list] of [[backupDb, rows], [liveDb, rows.filter((row) => row.id === 'c-keep')]]) {
+    const db = new DatabaseSync(file);
+    db.exec('CREATE TABLE conversations (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, workspace TEXT, updated_at INTEGER);');
+    const insert = db.prepare('INSERT INTO conversations (id, user_id, title, workspace, updated_at) VALUES (?,?,?,?,?);');
+    for (const row of list) insert.run(row.id, row.user_id, row.title, row.workspace, row.updated_at);
+    db.close();
+  }
   const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: rows.map((row) => row.id) });
-  assert.equal(plan.error, '');
-  assert.deepEqual(plan.missing, ['c-gone']);
-  const applied = rowRestore.applyRowRestore({ plan, liveDbPath: liveDb });
-  assert.equal(applied.inserted, 1);
-  const { DatabaseSync } = require('node:sqlite');
+  assert.deepEqual([plan.error, plan.missing, rowRestore.applyRowRestore({ plan, liveDbPath: liveDb }).inserted], ['', ['c-gone'], 1]);
   const db = new DatabaseSync(liveDb, { readOnly: true });
-  const restored = db.prepare('SELECT id, title, workspace FROM conversations WHERE id = ?;').get('c-gone');
-  db.close();
-  assert.equal(String(restored.title), '被删副本');
-  assert.equal(String(restored.workspace), 'D:/proj');
+  const restored = db.prepare('SELECT title, workspace FROM conversations WHERE id = ?;').get('c-gone'); db.close();
+  assert.deepEqual([String(restored.title), String(restored.workspace)], ['被删副本', 'D:/proj']);
 });
 
-test('去重同时删掉的模型切换事件随会话行一起补回', (t) => {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
+test('模型切换事件随会话行补回，事件表缺失明确报错', (t) => {
+  const root = tempDir(t), backupDb = path.join(root, 'backup.db'), liveDb = path.join(root, 'live.db');
   createDb(backupDb, ALL_ROWS);
   createDb(liveDb, ALL_ROWS.filter((row) => row.id === 'keep-1'));
-  const { DatabaseSync } = require('node:sqlite');
   const seed = (file, events) => {
     const db = new DatabaseSync(file);
     db.exec('CREATE TABLE session_model_switch_events (id INTEGER PRIMARY KEY, session_id TEXT, user_id TEXT, model TEXT);');
@@ -169,86 +104,173 @@ test('去重同时删掉的模型切换事件随会话行一起补回', (t) => {
     for (const event of events) insert.run(event.id, event.session_id, event.user_id, event.model);
     db.close();
   };
-  seed(backupDb, [
-    { id: 1, session_id: 'keep-1', user_id: 'uid-a', model: 'm-keep' },
-    { id: 2, session_id: 'gone-1', user_id: 'uid-a', model: 'm-1' },
-    { id: 3, session_id: 'gone-2', user_id: 'uid-b', model: 'm-2' },
-  ]);
+  seed(backupDb, [{ id: 1, session_id: 'keep-1', user_id: 'uid-a', model: 'm-keep' }, { id: 2, session_id: 'gone-1', user_id: 'uid-a', model: 'm-1' }, { id: 3, session_id: 'gone-2', user_id: 'uid-b', model: 'm-2' }]);
   seed(liveDb, [{ id: 1, session_id: 'keep-1', user_id: 'uid-a', model: 'm-keep' }]);
-
-  const ids = ALL_ROWS.map((row) => row.id);
-  const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids });
-  assert.equal(plan.error, '');
-  assert.equal(plan.eventRows.length, 2, '只补主库缺失的模型切换事件');
+  const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_IDS });
   const applied = rowRestore.applyRowRestore({ plan, liveDbPath: liveDb });
-  assert.equal(applied.inserted, 3);
-  assert.equal(applied.eventsInserted, 2);
+  assert.deepEqual([plan.error, plan.eventRows.length, applied.inserted, applied.eventsInserted], ['', 2, 3, 2], '只补主库缺失的模型切换事件');
   const db = new DatabaseSync(liveDb, { readOnly: true });
-  const events = db.prepare('SELECT id, session_id, model FROM session_model_switch_events ORDER BY id;').all();
-  db.close();
-  assert.deepEqual(events.map((row) => [Number(row.id), String(row.session_id), String(row.model)]), [
-    [1, 'keep-1', 'm-keep'],
-    [2, 'gone-1', 'm-1'],
-    [3, 'gone-2', 'm-2'],
-  ]);
-  const again = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids });
-  assert.equal(again.eventRows.length, 0, '补回后再次计划不应重复补事件');
+  const events = db.prepare('SELECT id, session_id, model FROM session_model_switch_events ORDER BY id;').all(); db.close();
+  assert.deepEqual(events.map((row) => [Number(row.id), String(row.session_id), String(row.model)]), [[1, 'keep-1', 'm-keep'], [2, 'gone-1', 'm-1'], [3, 'gone-2', 'm-2']]);
+  assert.equal(rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_IDS }).eventRows.length, 0, '补回后不重复补事件');
+
+  const liveWithoutEvents = path.join(root, 'live-no-events.db');
+  createDb(liveWithoutEvents, ALL_ROWS.filter((row) => row.id === 'keep-1'));
+  const tableMissing = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveWithoutEvents, ids: ALL_IDS });
+  assert.deepEqual([tableMissing.eventError, tableMissing.error], ['event-table-missing', 'event-table-missing'], '调用方看到 error 必须保留恢复状态');
 });
 
-test('备份有事件表而主库缺表时明确报错，不静默宣称全部恢复', (t) => {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
-  createDb(backupDb, ALL_ROWS);
-  createDb(liveDb, ALL_ROWS.filter((row) => row.id === 'keep-1'));
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(backupDb);
-  db.exec('CREATE TABLE session_model_switch_events (id INTEGER PRIMARY KEY, session_id TEXT, model TEXT);');
-  db.prepare('INSERT INTO session_model_switch_events (id, session_id, model) VALUES (1, ?, ?);').run('gone-1', 'm');
-  db.close();
-  const plan = rowRestore.planRowRestore({
-    backupDbPath: backupDb,
-    liveDbPath: liveDb,
-    ids: ALL_ROWS.map((row) => row.id),
-  });
-  assert.equal(plan.eventError, 'event-table-missing');
-  assert.equal(plan.error, 'event-table-missing', '调用方看到 error 必须保留恢复状态');
-});
-
-test('补回时主库文件不存在直接返回 live-db-missing，不能创建空 SQLite 文件', (t) => {
+test('主库缺失不创建空文件，写入失败整批回滚', (t) => {
   const { backupDb, liveDb, root } = interruptedPair(t);
+  const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_IDS });
   const missingLive = path.join(root, 'not-created.db');
-  const plan = rowRestore.planRowRestore({ backupDbPath: backupDb, liveDbPath: liveDb, ids: ALL_ROWS.map((row) => row.id) });
-  const applied = rowRestore.applyRowRestore({ plan, liveDbPath: missingLive });
-  assert.equal(applied.inserted, 0);
-  assert.equal(applied.error, 'live-db-missing');
-  assert.equal(fs.existsSync(missingLive), false, '缺失主库不得被 DatabaseSync 创建成空文件');
+  const missingApplied = rowRestore.applyRowRestore({ plan, liveDbPath: missingLive });
+  assert.deepEqual([missingApplied.inserted, missingApplied.error, fs.existsSync(missingLive)], [0, 'live-db-missing', false], '缺失主库不得被创建成空文件');
+  assert.equal(rowRestore.applyRowRestore({ plan: { columns: ['id'], rows: [{ id: 'x' }] }, liveDbPath: '' }).error, 'live-db-missing');
 
-  const emptyPlan = { columns: ['id'], rows: [{ id: 'x' }] };
-  assert.equal(rowRestore.applyRowRestore({ plan: emptyPlan, liveDbPath: '' }).error, 'live-db-missing');
-});
-
-test('补回写入失败时整批回滚，返回明确错误且不留下半截行', (t) => {
-  const root = tempDir(t);
-  const backupDb = path.join(root, 'backup.db');
-  const liveDb = path.join(root, 'live.db');
-  createDb(backupDb, ALL_ROWS);
-  const { DatabaseSync } = require('node:sqlite');
-  const db = new DatabaseSync(liveDb);
-  // INSERT OR IGNORE 会吞掉 CHECK/NOT NULL 冲突，这里用触发器强制抛出硬错误，
-  // 验证事务中途失败时整批回滚。
+  const rollbackDir = tempDir(t);
+  const rollbackBackup = path.join(rollbackDir, 'backup.db'), rollbackLive = path.join(rollbackDir, 'live.db');
+  createDb(rollbackBackup, ALL_ROWS);
+  const db = new DatabaseSync(rollbackLive);
   db.exec('CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, cwd TEXT, space_id TEXT, updated_at INTEGER);');
   db.exec("CREATE TRIGGER block_bad BEFORE INSERT ON sessions WHEN NEW.id = 'gone-2' BEGIN SELECT RAISE(ABORT, 'boom'); END;");
   db.close();
-  const plan = rowRestore.planRowRestore({
-    backupDbPath: backupDb,
-    liveDbPath: liveDb,
-    ids: ['gone-1', 'gone-2', 'gone-3'],
+  const rollbackPlan = rowRestore.planRowRestore({ backupDbPath: rollbackBackup, liveDbPath: rollbackLive, ids: ['gone-1', 'gone-2', 'gone-3'] });
+  const applied = rowRestore.applyRowRestore({ plan: rollbackPlan, liveDbPath: rollbackLive });
+  assert.deepEqual([rollbackPlan.error, rollbackPlan.rows.length, applied.inserted, /boom/.test(applied.error), sessionIds(rollbackLive)], ['', 3, 0, true, []], '事务必须整体回滚');
+});
+
+// 共享池备份/恢复必须走同一个会话库路径来源：CodeDaddy 的 catalog 库是
+// <dataRoot>/codebuddy.db，不能和 IDE 会话索引库（codebuddy-sessions.vscdb）混用。
+function readSource(...segments) {
+  return fs.readFileSync(path.join(__dirname, '..', ...segments), 'utf8')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n');
+}
+
+const daemon = readSource('daemon.js');
+const daemonSource = daemon;
+const helper = daemon.match(/function sharedPoolSessionDbPath\(\) \{[\s\S]*?\n\}/);
+assert.ok(helper, 'daemon 必须提供唯一的共享池会话库路径 helper');
+
+function sessionDbPathFor(profile) {
+  const sandbox = {
+    path,
+    PROFILE: profile,
+    sharedPoolDbFileName: () => profile.capabilities.poolDbName,
+    // 会话库路径在 daemon 里经过运行期解析（数据目录被迁移时会自动切换），
+    // 这里只需验证 WorkBuddy 走会话库、CodeDaddy 走 catalog 库的分支关系。
+    resolveSessionDbPath: () => profile.sessionDb,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(helper[0] + '\nthis.pick = sharedPoolSessionDbPath;', sandbox);
+  return sandbox.pick();
+}
+
+test('CodeDaddy 备份/恢复指向 catalog 库，WorkBuddy 保持 sessionDb', () => {
+  const codebuddy = getProfile('codebuddy-cn');
+  assert.equal(codebuddy.capabilities.poolDbName, 'codebuddy.db');
+  assert.equal(
+    sessionDbPathFor(codebuddy),
+    path.join(codebuddy.dataRoot, 'codebuddy.db'),
+    'CodeDaddy 必须备份 ~/.codebuddy/codebuddy.db'
+  );
+  assert.notEqual(sessionDbPathFor(codebuddy), codebuddy.sessionDb, '不能覆盖 IDE 会话索引库');
+
+  const workbuddy = getProfile('workbuddy-cn');
+  assert.equal(workbuddy.capabilities.poolDbName, 'workbuddy.db');
+  assert.equal(sessionDbPathFor(workbuddy), workbuddy.sessionDb, 'WorkBuddy 行为必须保持不变');
+});
+
+test('启用备份与恢复都使用同一 helper，不再各自拼路径', () => {
+  assert.match(helper[0], /PROFILE\.capabilities\.poolDbName === 'codebuddy\.db'/,
+    '判定必须来自 capabilities.poolDbName，而不是 kind 或硬编码路径');
+  assert.match(helper[0], /path\.join\(PROFILE\.dataRoot, sharedPoolDbFileName\(\)\)/);
+
+  const calls = daemon.match(/(?:backupSharedPoolState|restoreSharedPoolState)\(\{[\s\S]*?\n\s*\}\);/g) || [];
+  assert.equal(calls.length, 3, '应覆盖两条启用备份与一条恢复调用');
+  for (const call of calls) {
+    assert.match(
+      call.replace(/\s+/g, ' '),
+      /sessionDbPath: sharedPoolSessionDbPath\(\)/,
+      '每次备份/恢复都必须使用唯一路径来源: ' + call.split('\n')[0]
+    );
+  }
+  assert.doesNotMatch(daemon, /sessionDbPath: PROFILE\.sessionDb/);
+  assert.doesNotMatch(daemon, /path\.join\(PROFILE\.dataRoot, 'codebuddy\.db'\)/,
+    '不能再有绕过 helper 的硬编码 catalog 路径');
+});
+
+// 共享池备份会话表名随产品线不同，归属恢复必须按实际表名查询。
+function sliceFunction(name) {
+  const start = daemonSource.indexOf(`function ${name}(`);
+  assert.ok(start > 0, `找不到 ${name}`);
+  const end = daemonSource.indexOf('\nfunction ', start + 10);
+  return daemonSource.slice(start, end === -1 ? daemonSource.length : end);
+}
+
+function runFunction(name) {
+  const sandbox = {};
+  vm.createContext(sandbox);
+  vm.runInContext(sliceFunction(name) + '\nthis.fn = ' + name + ';', sandbox);
+  return sandbox.fn;
+}
+
+function makeDb(t, tables) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-owner-table-'));
+  const db = new DatabaseSync(path.join(dir, 'pool.db'));
+  for (const table of tables) db.exec('CREATE TABLE ' + table + ' (id TEXT PRIMARY KEY, user_id TEXT)');
+  if (tables[0] !== 'catalog_metadata') {
+    db.exec("INSERT INTO " + tables[0] + " (id, user_id) VALUES ('s1', 'account-a')");
+  }
+  t.after(() => {
+    try { db.close(); } catch (_) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
   });
-  assert.equal(plan.error, '');
-  assert.equal(plan.rows.length, 3);
-  const applied = rowRestore.applyRowRestore({ plan, liveDbPath: liveDb });
-  assert.equal(applied.inserted, 0);
-  assert.match(applied.error, /boom/, '失败原因必须返回给调用方');
-  assert.deepEqual(sessionIds(liveDb), [], '事务必须整体回滚，不能留下已插入的行');
+  return db;
+}
+
+test('备份库按实际会话表名识别，与行级补回口径一致', (t) => {
+  const pickSessionTable = runFunction('pickSessionTable');
+  const cases = [
+    [['sessions'], 'sessions', true],
+    [['conversations'], 'conversations', true],
+    [['conversations', 'sessions'], 'sessions', false],
+    [['catalog_metadata'], '', false],
+  ];
+  for (const [tables, expected, hasRows] of cases) {
+    const db = makeDb(t, tables);
+    assert.equal(pickSessionTable(db), expected, tables.join(','));
+    assert.equal(rowRestore.pickSessionTable(db), expected, '行级补回同口径 ' + tables.join(','));
+    if (hasRows) {
+      const rows = db.prepare('SELECT id, user_id FROM ' + pickSessionTable(db) + ';').all();
+      assert.deepEqual(rows.map((row) => [row.id, row.user_id]), [['s1', 'account-a']]);
+    }
+  }
+});
+
+test('归属恢复必须按 pickSessionTable 解析的表名查询', () => {
+  const start = daemonSource.indexOf('async function bootstrapOwnerPeriodsFromBackup()');
+  assert.notEqual(start, -1);
+  const end = daemonSource.indexOf('\nasync function ', start + 10);
+  const block = daemonSource.slice(start, end === -1 ? daemonSource.length : end);
+  assert.match(block, /const table = pickSessionTable\(db\);/);
+  assert.match(block, /SELECT id, user_id FROM \$\{table\};/);
+  assert.doesNotMatch(block, /FROM sessions;\s*'\)\.all\(\)/);
+});
+
+test('daemon 与共享池的合法会话 id 判定一致', () => {
+  const sandbox = { module: { exports: {} }, path };
+  vm.createContext(sandbox);
+  vm.runInContext('const MAX_SESSION_ID_LENGTH = 200;\n' + sliceFunction('isValidSessionId') + '\nthis.fn = isValidSessionId;', sandbox);
+  const longValid = 'x'.repeat(200);
+  const tooLong = 'x'.repeat(201);
+  const cases = [
+    null, undefined, 123, '', '.', '..', ' ', 'abc', '会话-1', 'a b', 'x'.repeat(10), longValid, tooLong,
+    'a/b', 'a\\b', 'a\u0000b', 'a\u001fb', 'a\u007fb', ' x', 'x ', '.x', 'x.', 'a<b', 'a>b', 'a:b', 'a"b', 'a|b', 'a?b', 'a*b',
+    'con', 'CON', 'con.txt', 'prn', 'aux', 'nul', 'com1', 'com1.log', 'lpt9', 'C:foo', 'C:', '/abs', '\\abs', 'console', 'com10', 'lpt0',
+  ];
+  for (const value of cases) {
+    assert.equal(sharedPool.isFingerprintableSessionId(value), sandbox.fn(value), JSON.stringify(value));
+  }
 });

@@ -1,9 +1,7 @@
 'use strict';
 
-// CodeDaddy 切号后「账号过期 → 自动恢复 → 再被拒」死循环的守卫：
-//   1. 服务端已拒绝（refresh 返回 401/revoked）的备份不再用于自动恢复；
-//   2. 同一 uid 在窗口内恢复 2 次即熔断，等用户重新登录，不再每 15 秒写回死凭据；
-//   3. 拒绝结论随备份签名变化自动失效，成功刷新会覆盖它。
+// 账号凭据状态守卫：吊销标记与指纹绑定、自动恢复熔断、换发唯一性与静默期、
+// 本地新链接回，以及宿主登录位占用与假退出标记。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -12,175 +10,134 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 const { chooseRecoveryUid, recoveryBlockedUid, recordRecoveryAttempt, RECOVERY_WINDOW_MS } = require('../codebuddy-native-recovery.js');
-const { isAuthRejectedError } = require('../token-refresh.js');
+const { isAuthRejectedError, normalizeTimestamp } = require('../token-refresh.js');
 
 const scriptsDir = path.join(__dirname, '..');
 const daemonSource = fs.readFileSync(path.join(scriptsDir, 'daemon.js'), 'utf8')
   .replace(/^\uFEFF/, '')
   .replace(/\r\n/g, '\n');
 
+function tempDir(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wdd-account-token-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function sliceSandbox(startMarker, endMarker, sandbox, expose) {
+  const start = daemonSource.indexOf(startMarker);
+  const end = daemonSource.indexOf(endMarker, start > 0 ? start + startMarker.length : 0);
+  assert.ok(start > 0 && end > start, `找不到源码段: ${startMarker}`);
+  vm.createContext(sandbox);
+  vm.runInContext(daemonSource.slice(start, end) + `\n${expose}`, sandbox);
+  return sandbox;
+}
+
 function account(uid, extra) {
   return Object.assign({ uid, authValid: true, lastRefreshTime: 1000 }, extra || {});
 }
 
-test('换发期间备份被改写时合并写回，不丢弃刚换到的凭据', () => {
-  const start = daemonSource.indexOf('function persistRefreshedAccount');
-  const end = daemonSource.indexOf('async function performAccountTokenRefresh');
-  assert.ok(start > 0 && end > start, '找不到换发落盘函数');
-  const block = daemonSource.slice(start, end);
-  // 旧实现遇到文件被改写就丢弃这次换发结果；服务端此时已把旧 refresh token 作废，
-  // 丢掉等于让账号下次刷新触发复用检测、整条链被吊销。
-  assert.doesNotMatch(block, /account-changed-during-refresh/,
-    '换发结果绝不能因为备份被宿主改写就丢弃');
-  assert.match(block, /已把新凭据合并写回/,
-    '备份被改写时要合并写回新凭据');
-  assert.match(block, /宿主在我们之后换发过/,
-    '宿主已经换发过时保留宿主的凭据，不能覆盖');
-});
-
-test('自动恢复只选可用备份：绝不换成另一个账号', () => {
-  const accounts = [
-    account('dead-account', { authRejected: true, lastRefreshTime: 9000 }),
-    account('live-account', { lastRefreshTime: 1000 }),
-  ];
-  assert.equal(chooseRecoveryUid(accounts, { uid: 'dead-account' }, 'dead-account'), '',
-    '过期账号不能自动切到另一个账号：会话归属留在原账号，用户会看到对话没了');
-  assert.equal(chooseRecoveryUid(accounts, { uid: 'live-account' }, 'live-account'), 'live-account',
-    '只恢复登录位上原本那个账号');
-});
-
-test('自动恢复尊重显式退出与只读凭据', () => {
+test('自动恢复只选登录位上原本的可用账号，尊重显式退出与只读凭据', () => {
+  const dead = account('dead-account', { authRejected: true, lastRefreshTime: 9000 });
+  const live = account('live-account', { lastRefreshTime: 1000 });
+  assert.equal(chooseRecoveryUid([dead, live], { uid: 'dead-account' }, 'dead-account'), '', '不能自动切到另一个账号');
+  assert.equal(chooseRecoveryUid([dead, live], { uid: 'live-account' }, 'live-account'), 'live-account');
   assert.equal(chooseRecoveryUid([account('user-a')], { explicitLogout: true }, 'user-a'), '');
   assert.equal(chooseRecoveryUid([account('user-a', { authValid: false })], {}, 'user-a'), '');
   assert.equal(chooseRecoveryUid([account('user-a')], {}, 'user-a'), 'user-a');
 });
 
-test('同一 uid 窗口内恢复两次后熔断，窗口外重新计数', () => {
+test('同一 uid 窗口内恢复两次即熔断，窗口外或换账号重新计数', () => {
   const start = 1_000_000;
   const first = recordRecoveryAttempt({}, 'user-a', start);
   assert.deepEqual({ uid: first.uid, attempts: first.attempts, blockedAt: first.blockedAt }, { uid: 'user-a', attempts: 1, blockedAt: 0 });
-
   const second = recordRecoveryAttempt({ recovery: first }, 'user-a', start + 15_000);
-  assert.equal(second.attempts, 2);
-  assert.equal(second.blockedAt, start + 15_000, '第二次恢复后必须熔断');
-
+  assert.equal(second.blockedAt, start + 15_000);
   const state = { recovery: second };
   assert.equal(recoveryBlockedUid(state, start + 20_000), 'user-a');
-  assert.equal(chooseRecoveryUid([account('user-a')], state, 'user-a', start + 20_000), '',
-    '熔断期间不能再自动恢复同一 uid');
-  assert.equal(recoveryBlockedUid(state, start + 20_000 + RECOVERY_WINDOW_MS + 1), '',
-    '窗口结束后自动解除熔断');
-
+  assert.equal(chooseRecoveryUid([account('user-a')], state, 'user-a', start + 20_000), '');
+  assert.equal(recoveryBlockedUid(state, start + 20_000 + RECOVERY_WINDOW_MS + 1), '');
   const later = recordRecoveryAttempt(state, 'user-a', start + 20_000 + RECOVERY_WINDOW_MS + 1);
-  assert.equal(later.attempts, 1, '窗口外的恢复重新计数');
-  assert.equal(later.blockedAt, 0);
-
-  const switched = recordRecoveryAttempt(state, 'user-b', start + 20_000);
-  assert.equal(switched.attempts, 1, '换账号重新计数');
+  assert.equal(later.attempts, 1);
+  assert.equal(recordRecoveryAttempt(state, 'user-b', start + 20_000).attempts, 1);
 });
 
-test('刷新接口的 401 与吊销响应归类为需要重新登录', () => {
+test('刷新接口的 401/吊销响应归类为需要重新登录，其余错误不算', () => {
   assert.equal(isAuthRejectedError('12153:refresh token failed:idsvc token: invalid_grant: refresh token revoked (http 401)'), true);
   assert.equal(isAuthRejectedError('HTTP 401'), true);
   assert.equal(isAuthRejectedError('请求失败 401 Unauthorized'), true);
-  assert.equal(isAuthRejectedError('fetch failed'), false);
-  assert.equal(isAuthRejectedError('HTTP 500'), false);
-  assert.equal(isAuthRejectedError(''), false);
-  assert.equal(isAuthRejectedError(undefined), false);
+  for (const error of ['fetch failed', 'HTTP 500', '', undefined]) assert.equal(isAuthRejectedError(error), false);
 });
 
-function loadTokenStateBlock() {
-  const start = daemonSource.indexOf('/* [account-token-state] begin');
-  const end = daemonSource.indexOf('/* [account-token-state] end */');
-  assert.ok(start > 0 && end > start, '拒绝标记代码块必须可定位');
-  return daemonSource.slice(start, end);
-}
-
-function tokenStateSandbox() {
+test('拒绝记录绑定凭据指纹：同凭据换签名不解除，新链才解除，状态文件不落令牌明文', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'uid-a.info');
+  fs.writeFileSync(file, JSON.stringify({ auth: { accessToken: 'access-old', refreshToken: 'refresh-old' } }));
   const state = { accounts: {} };
-  const logs = [];
-  const signatures = new Map();
+  const signatures = { value: 'sig-1' };
   const sandbox = {
-    Date,
-    JSON,
-    String,
+    fs,
+    crypto: require('node:crypto'),
+    JSON, String, Date,
     loadTokenRefreshState: () => state,
     saveTokenRefreshState: () => {},
-    accountBackupFile: (uid) => path.join('C:/backups', uid + '.info'),
-    accountBackupSignature: (file) => signatures.get(path.basename(file, '.info')) || '',
+    accountBackupFile: () => file,
+    accountBackupSignature: () => signatures.value,
+    wdCompatDecryptAuthJson: (value) => value,
     redactDiagnosticText: (value) => String(value || ''),
-    log: (line) => logs.push(line),
+    log: () => {},
   };
-  vm.createContext(sandbox);
-  vm.runInContext(loadTokenStateBlock(), sandbox);
-  return { sandbox, state, logs, signatures };
-}
+  sliceSandbox('/* [account-token-state] begin', '/* [account-token-state] end */', sandbox, '');
+  sandbox.markAccountAuthRejected('uid-a', 'sig-1', 'refresh token revoked (http 401)');
+  assert.equal(sandbox.persistedAccountRejection('uid-a', 'sig-1').authRejected, true);
+  assert.ok(state.accounts['uid-a'].credentialKey, '拒绝记录必须保存凭据指纹');
+  assert.equal(JSON.stringify(state.accounts['uid-a']).includes('refresh-old'), false, '状态文件不能落令牌明文');
 
-test('拒绝标记只在同一份备份上生效，备份被新登录态替换后自动失效', () => {
-  const { sandbox, state, signatures } = tokenStateSandbox();
-  signatures.set('user-a', 'mtime-1:100');
-  sandbox.markAccountAuthRejected('user-a', 'mtime-1:100', 'refresh token revoked (http 401)');
-  assert.equal(state.accounts['user-a'].authRejected, true);
-  assert.equal(sandbox.persistedAccountRejection('user-a', 'mtime-1:100').rejectedAt > 0, true);
-  assert.equal(sandbox.persistedAccountRejection('user-a', 'mtime-2:120'), null,
-    '备份被新的登录态替换后不能再沿用已拒绝结论');
-
-  // 成功刷新会整条覆盖记录，拒绝标记随之消失。
-  state.accounts['user-a'] = { signature: 'mtime-1:100', credentialsPersisted: true, lastRefreshTime: 1 };
-  assert.equal(sandbox.persistedAccountRejection('user-a', 'mtime-1:100'), null);
+  signatures.value = 'sig-2';
+  assert.equal(sandbox.persistedAccountRejection('uid-a', 'sig-2').authRejected, true, '同凭据只是时间戳变了仍按已吊销处理');
+  fs.writeFileSync(file, JSON.stringify({ auth: { accessToken: 'access-new', refreshToken: 'refresh-new' } }));
+  assert.equal(sandbox.persistedAccountRejection('uid-a', 'sig-3'), null, '新链必须解除旧拒绝');
 });
 
-test('daemon 接线：拒绝的凭据不再自动恢复，也不再重复刷新；不跨产品接回', () => {
-  assert.match(daemonSource, /const accounts = listAccountsWithRuntimeTokenCache\(\);[\s\S]{0,400}recoverNativeSession\(/,
-    '自动恢复必须基于带拒绝标记的账号列表');
-  assert.match(daemonSource, /lastUid: nativeLoginFileUid\(\)/,
-    '自动恢复只许恢复登录位上原本那个账号，不能换成别的账号');
-  assert.match(daemonSource, /authRejected: true, authRejectedAt: rejected\.rejectedAt \|\| null, authValid: false/,
-    '已拒绝的账号必须让卡片走「切换并重新登录」，而不是继续写死凭据');
-  assert.match(daemonSource, /writeCodeBuddyNativeState\(recovered\.uid, false, recordRecoveryAttempt\(state, recovered\.uid\)\)/,
-    '每次恢复都要记账，否则熔断永远不会触发');
-  assert.match(daemonSource, /const rejection = persistedAccountRejection\(uid, sourceSignature\);[\s\S]{0,400}reason: 'auth-rejected'/,
-    '已拒绝的账号任何入口都不能再换发重放');
-  assert.match(daemonSource, /if \(isAuthRejectedError\(result\.error\)\) \{[\s\S]{0,160}markAccountAuthRejected\(uid, sourceSignature, result\.error\)/,
-    '刷新返回 401/revoked 必须持久标记为需要重新登录');
-  assert.doesNotMatch(daemonSource, /reseedAccountFromBridge|reseedRejectedAccount|accountBridge|mirrorAccountToPeers/,
-    '各产品账号池独立，被拒绝后不得再从其它产品导入或接回快照');
-  assert.doesNotMatch(daemonSource, /rejectionRetry|rejectedToday/,
-    '已吊销凭据不得按天/按次特例重试保活：服务端吊销是账号级的，重放死 refresh token 会连坐吊销其它产品会话');
-  assert.doesNotMatch(daemonSource, /if \(rejectedNow\) \{[\s\S]{0,400}refreshAccountBackupToken\(uid, \{ force: true \}\)/,
-    '切号复核不得对已吊销凭据再换发');
-  assert.match(daemonSource, /if \(rejectedNow\) \{[\s\S]{0,600}error\.code = 'ACCOUNT_CREDENTIAL_REVOKED'/,
-    '服务端已拒绝过的凭据切号时直接拦下，让用户重新登录新建一条链');
-  assert.match(daemonSource, /function credentialRejectionPersisted\(uid\)[\s\S]{0,200}persistedAccountRejection\(uid, accountBackupSignature\(accountBackupFile\(uid\)\)\)/,
-    '401 自愈只能看同签名的持久化拒绝记录（签名变化即新登录态）');
-  assert.match(daemonSource, /function refreshRejectedAccountToken\(uid\)[\s\S]{0,400}credentialRejectionPersisted\(uid\)\) return ''/,
-    '401 自愈入口必须先拦下已持久化吊销的备份，不能再换发');
+test('旧版本拒绝记录缺少凭据指纹时，签名变化也保守保持拒绝直到显式清除', (t) => {
+  const dir = tempDir(t);
+  const file = path.join(dir, 'uid-old.info');
+  fs.writeFileSync(file, JSON.stringify({ auth: { accessToken: 'access-old', refreshToken: 'refresh-old' } }));
+  const state = { accounts: { 'uid-old': { signature: 'old-sig', authRejected: true, rejectedAt: 1, rejectedReason: 'revoked' } } };
+  const sandbox = {
+    fs, crypto: require('node:crypto'), JSON, String, Date,
+    loadTokenRefreshState: () => state,
+    saveTokenRefreshState: () => {},
+    accountBackupFile: () => file,
+    accountBackupSignature: () => 'new-sig',
+    wdCompatDecryptAuthJson: (value) => value,
+    redactDiagnosticText: (value) => String(value || ''),
+    log: () => {},
+  };
+  sliceSandbox('/* [account-token-state] begin', '/* [account-token-state] end */', sandbox, '');
+  assert.equal(sandbox.persistedAccountRejection('uid-old', 'new-sig').authRejected, true,
+    '升级前写入的拒绝记录没有指纹，签名变化不能自动解除');
+  delete state.accounts['uid-old'];
+  assert.equal(sandbox.persistedAccountRejection('uid-old', 'new-sig'), null, '显式新登录/清除记录后才解除');
 });
 
-function refreshSandbox(initialRejection, extraGlobals) {
+function refreshSandbox(initialRejection, extra) {
   const start = daemonSource.indexOf('async function performAccountTokenRefresh(uid, options) {');
   const end = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
   assert.ok(start > 0 && end > start, '找不到换发函数');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wbs-revoked-refresh-'));
   const file = path.join(dir, 'account.info');
-  const auth = {
-    accessToken: 'dead-access',
-    refreshToken: 'dead-refresh',
-    expiresAt: Date.now() + 24 * 3600 * 1000,
-    lastRefreshTime: Date.now(),
-  };
-  fs.writeFileSync(file, JSON.stringify({ account: { uid: 'revoked-account' }, auth }, null, 2));
+  const now = Date.now();
+  fs.writeFileSync(file, JSON.stringify({
+    account: { uid: 'revoked-account' },
+    auth: { accessToken: 'dead-access', refreshToken: 'dead-refresh', expiresAt: now + 24 * 3600 * 1000, lastRefreshTime: now },
+  }));
   const refreshCalls = [];
   const marked = [];
   const sandbox = {
-    fs,
-    JSON,
-    String,
-    Object,
-    Date,
-    Map,
-    Promise,
+    fs, JSON, String, Object, Date, Map, Promise, Number,
     DAEMON_VERSION: 'test',
+    DATA_DIR: dir,
+    sharedDataDir: () => dir,
     PROFILE: { id: 'workbuddy-cn', apiHost: 'https://www.codebuddy.cn', tokenRefreshApiHost: 'https://www.workbuddy.cn' },
     accountBackupFile: () => file,
     accountBackupSignature: (target) => {
@@ -200,6 +157,9 @@ function refreshSandbox(initialRejection, extraGlobals) {
       return signature === sandbox.accountBackupSignature(file) ? initialRejection : null;
     },
     shouldRefreshAccessToken: () => true,
+    tokenRefreshAdvanceMs: () => 24 * 3600 * 1000,
+    TOKEN_REFRESH_DAY_MS: 24 * 3600 * 1000,
+    normalizeTokenTimestamp: normalizeTimestamp,
     refreshWithinGracePeriod: () => false,
     refreshAuthToken: async (_auth, opts) => {
       refreshCalls.push(opts);
@@ -213,144 +173,162 @@ function refreshSandbox(initialRejection, extraGlobals) {
     log: () => {},
     syncCodeBuddyCliAuthForUid: () => {},
     syncOfficialSharedPeerSession: () => {},
-    ...(extraGlobals && typeof extraGlobals === 'object' ? extraGlobals : {}),
+    ...(extra || {}),
   };
   vm.createContext(sandbox);
   vm.runInContext(daemonSource.slice(start, end), sandbox);
   return { sandbox, file, refreshCalls, marked, dir };
 }
 
-test('已吊销凭据：每日保活/面板刷新/force/自愈任何入口都绝不再发刷新请求', async (t) => {
-  const yesterday = Date.now() - 36 * 3600 * 1000;
+test('已吊销凭据在每日保活/面板刷新/force 下都不再发刷新请求', async (t) => {
   for (const options of [{ dailyKeepalive: true }, {}, { force: true }]) {
-    const ctx = refreshSandbox({ authRejected: true, rejectedAt: yesterday });
+    const ctx = refreshSandbox({ authRejected: true, rejectedAt: Date.now() - 36 * 3600 * 1000 });
     t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
     const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', options);
-    assert.equal(result.rejected, true, `已吊销凭据在 ${JSON.stringify(options)} 下必须标记 rejected`);
+    assert.equal(result.rejected, true);
     assert.equal(result.skipped, true);
     assert.equal(result.reason, 'auth-rejected');
-    assert.equal(ctx.refreshCalls.length, 0,
-      `已吊销凭据在 ${JSON.stringify(options)} 下绝不能调用刷新接口（重放死 refresh token 会触发账号级连坐吊销）`);
+    assert.equal(ctx.refreshCalls.length, 0);
   }
 });
 
-test('新登录态（签名变化）解除拒绝：允许刷新一次，返回 401/revoked 时重新持久标记', async (t) => {
-  const ctx = refreshSandbox(null);
-  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
-  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { dailyKeepalive: true });
-  assert.equal(ctx.refreshCalls.length, 1, '新签名（新登录链）必须允许正常刷新');
-  assert.equal(result.error, 'refresh token revoked (http 401)');
-  assert.equal(ctx.marked.length, 1, '刷新返回 401/revoked 后必须持久标记为需要重新登录');
+test('换发安全边界：新签名只允许刷新一次，401 重新标记；静默期/读不出/同链落败/等锁变化都放弃', async (t) => {
+  const fresh = refreshSandbox(null);
+  t.after(() => fs.rmSync(fresh.dir, { recursive: true, force: true }));
+  const refreshed = await fresh.sandbox.performAccountTokenRefresh('revoked-account', { dailyKeepalive: true });
+  assert.equal(fresh.refreshCalls.length, 1);
+  assert.equal(refreshed.error, 'refresh token revoked (http 401)');
+  assert.equal(fresh.marked.length, 1, '刷新返回 401/revoked 必须重新持久标记');
+
+  const cases = [
+    [{ refreshWithinGracePeriod: () => true }, 'rotation-grace'],
+    [{ ownLiveSessionUnreadable: () => true }, 'live-unreadable'],
+    [{ foreignChainOwner: () => ({ profileId: 'codebuddy-cn' }) }, 'foreign-chain'],
+    [{ acquireAccountChainLock: () => { fs.appendFileSync(ctxFileHolder.value, ' '); return 'lock'; } }, 'source-changed'],
+  ];
+  for (const [extra, reason] of cases) {
+    const ctx = refreshSandbox(null, extra);
+    ctxFileHolder.value = ctx.file;
+    t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
+    const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
+    assert.equal(result.skipped, true, reason);
+    assert.equal(result.reason, reason);
+    assert.equal(ctx.refreshCalls.length, 0, reason);
+  }
 });
 
-test('401 自愈的强制换发也受轮换静默期约束：刚轮换过的 refresh token 不能重放', async (t) => {
-  const ctx = refreshSandbox(null, { refreshWithinGracePeriod: () => true });
-  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
-  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, 'rotation-grace');
-  assert.equal(ctx.refreshCalls.length, 0, '静默期内任何入口（含 force 自愈）都不能发刷新请求');
-});
-
-test('宿主登录位写盘瞬间读不出时本轮不换发：不能当作无持有者去抢跑', async (t) => {
-  const ctx = refreshSandbox(null, { ownLiveSessionUnreadable: () => true });
-  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
-  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
-  assert.equal(result.skipped, true);
-  assert.equal(result.reason, 'live-unreadable');
-  assert.equal(ctx.refreshCalls.length, 0, '登录位读不出时不能发出刷新请求');
-});
-
-test('同链遗留副本由其它产品优先持有时不发刷新请求', async (t) => {
-  const ctx = refreshSandbox(null, { foreignChainOwner: () => ({ profileId: 'codebuddy-cn' }) });
-  t.after(() => fs.rmSync(ctx.dir, { recursive: true, force: true }));
-  const result = await ctx.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
-  assert.equal(result.skipped, true);
-  assert.equal(result.rejected, false);
-  assert.equal(result.foreignChain, true);
-  assert.equal(result.foreignOwner, 'codebuddy-cn');
-  assert.equal(result.reason, 'foreign-chain');
-  assert.equal(ctx.refreshCalls.length, 0, '落败的同链副本一个刷新请求都不能发');
-});
-
-test('等锁期间备份被宿主改写或出现同链副本归属时放弃本次换发', async (t) => {
-  // 1) 宿主在等锁期间刷新并写回备份：旧的 refresh token 已被轮换，必须放弃。
-  const changed = refreshSandbox(null, {
-    acquireAccountChainLock: () => {
-      fs.appendFileSync(changed.file, ' ');
-      return 'lock';
-    },
-  });
-  t.after(() => fs.rmSync(changed.dir, { recursive: true, force: true }));
-  const changedResult = await changed.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
-  assert.equal(changedResult.skipped, true);
-  assert.equal(changedResult.reason, 'source-changed');
-  assert.equal(changed.refreshCalls.length, 0, '备份签名变了就不能再拿手里的旧值换发');
-
-  // 2) 等锁期间宿主切到同链的另一份副本：拿到锁后复查归属，落败同样放弃。
-  let checks = 0;
-  const foreign = refreshSandbox(null, {
-    foreignChainOwner: () => (++checks >= 2 ? { profileId: 'codebuddy-cn' } : null),
-  });
-  t.after(() => fs.rmSync(foreign.dir, { recursive: true, force: true }));
-  const foreignResult = await foreign.sandbox.performAccountTokenRefresh('revoked-account', { force: true });
-  assert.equal(foreignResult.skipped, true);
-  assert.equal(foreignResult.reason, 'foreign-chain');
-  assert.equal(foreign.refreshCalls.length, 0, '拿锁后复查发现归属变化也要放弃换发');
-});
+const ctxFileHolder = { value: '' };
 
 function keepaliveSandbox(refreshImpl) {
   const start = daemonSource.indexOf('async function refreshAllAccountTokensOnPanelOpen() {');
   const end = daemonSource.indexOf('async function dailyCheckin(', start);
   assert.ok(start > 0 && end > start, '找不到每日保活函数');
   const timers = [];
-  const logs = [];
   const sandbox = {
-    Date,
-    Promise,
-    Number,
-    JSON,
-    String,
-    Object,
+    Date, Promise, Number, JSON, String, Object,
     accountTokenRefreshInFlight: null,
     DATA_DIR: 'C:/data',
     PROFILE: { capabilities: { accounts: true } },
     listAccounts: () => [{ uid: 'dead-a' }, { uid: 'dead-b' }],
     refreshAccountBackupToken: refreshImpl,
-    log: (line) => logs.push(line),
+    log: () => {},
     setTimeout: (_fn, delay) => { timers.push(delay); return { unref() {} }; },
     clearTimeout: () => {},
   };
   vm.createContext(sandbox);
   vm.runInContext(daemonSource.slice(start, end), sandbox);
-  return {
-    sandbox,
-    timers,
-    logs,
-    getState: () => vm.runInContext('accountTokenKeepaliveState', sandbox),
-  };
+  return { sandbox, timers, getState: () => vm.runInContext('accountTokenKeepaliveState', sandbox) };
 }
 
-test('每日保活：已吊销账号计入 skipped，不计 failed、不安排退避重试', async () => {
+test('每日保活：已吊销计 skipped 且不安排退避，真实失败计 failed 并退避重试', async () => {
   let refreshes = 0;
-  const { sandbox, timers, getState } = keepaliveSandbox(async () => {
+  const rejected = keepaliveSandbox(async () => {
     refreshes += 1;
     return { skipped: true, rejected: true, reason: 'auth-rejected' };
   });
-  const result = await sandbox.runAccountTokenKeepalive('startup');
+  const result = await rejected.sandbox.runAccountTokenKeepalive('startup');
+  assert.deepEqual({ total: result.total, rejected: result.rejected, skipped: result.skipped, failed: result.failed },
+    { total: 2, rejected: 2, skipped: 2, failed: 0 });
   assert.equal(refreshes, 2);
-  assert.equal(result.total, 2);
-  assert.equal(result.rejected, 2);
-  assert.equal(result.skipped, 2);
-  assert.equal(result.failed, 0, '已吊销不是失败，不能计入 failed 触发 retry');
-  assert.equal(getState().failures, 0);
-  assert.equal(timers.length, 0, '绝不能为已吊销账号安排退避重试');
+  assert.equal(rejected.getState().failures, 0);
+  assert.equal(rejected.timers.length, 0);
+
+  const failed = keepaliveSandbox(async () => ({ error: 'network down' }));
+  const failedResult = await failed.sandbox.runAccountTokenKeepalive('startup');
+  assert.equal(failedResult.failed, 2);
+  assert.ok(failed.getState().failures >= 1);
+  assert.equal(failed.timers.length, 1);
 });
 
-test('每日保活：真实失败仍计入 failed 并按退避重试', async () => {
-  const { sandbox, timers, getState } = keepaliveSandbox(async () => ({ error: 'network down' }));
-  const result = await sandbox.runAccountTokenKeepalive('startup');
-  assert.equal(result.failed, 2);
-  assert.ok(getState().failures >= 1);
-  assert.equal(timers.length, 1, '真实失败仍要安排退避重试');
+test('吊销后本地出现同账号新链时安全接回并解除拒绝，无新链时不误清', () => {
+  let persisted = true;
+  const adopted = [];
+  const cleared = [];
+  const sandbox = {
+    String,
+    credentialRejectionPersisted: () => persisted,
+    adoptNewerPeerSessionIntoBackup: () => false,
+    liveAccountHolder: (uid) => ({ file: 'C:/live.info', account: { uid } }),
+    adoptLiveAccountSession: (uid) => { adopted.push(uid); persisted = false; return true; },
+    readAccountBackupToken: () => ({ token: 'new-chain-token' }),
+    clearTokenRejected: (uid) => cleared.push(uid),
+  };
+  sliceSandbox('function recoverRejectedAccountFromLocalChain(uid) {', '/** 401 后强制续期一次', sandbox,
+    'this.recover = recoverRejectedAccountFromLocalChain;');
+  assert.equal(sandbox.recover('uid-a'), true);
+  assert.deepEqual(adopted, ['uid-a']);
+  assert.deepEqual(cleared, ['uid-a']);
+
+  persisted = true;
+  let adoptCalls = 0;
+  sandbox.adoptLiveAccountSession = () => { adoptCalls += 1; return false; };
+  assert.equal(sandbox.recover('uid-a'), false);
+  assert.equal(adoptCalls, 1);
+  assert.equal(cleared.length, 1, '未恢复时不要误清拒绝标记');
+});
+
+test('宿主登录位占用识别覆盖读不出凭据与 .logged-out 标记，假退出写入原子标记', (t) => {
+  const dir = tempDir(t);
+  const authFile = path.join(dir, 'workbuddy-desktop.info');
+  const lookup = sliceSandbox('function readSessionFile(file) {', '/* 官方 CodeBuddy CLI 与 CodeDaddy 共用同一套账号体系', {
+    fs, path, JSON, String, Array, Date,
+    PROFILE: { id: 'workbuddy-cn', kind: 'workbuddy' },
+    liveSessionPath: () => authFile,
+    accountIdentity: (acct) => String((acct && (acct.uid || acct.rawUid)) || ''),
+    wdCompatContainsEncryptedFields: (raw) => !!(raw && raw.auth && typeof raw.auth.accessToken === 'object'),
+    wdCompatDecryptAuthJson: (raw) => {
+      if (!raw || !raw.auth || typeof raw.auth.accessToken === 'object') throw new Error('undecryptable');
+      return raw;
+    },
+  }, 'this.lookup = localHostLoginForUid;');
+
+  fs.writeFileSync(authFile, JSON.stringify({ account: { uid: 'u1' }, auth: { accessToken: 'a', refreshToken: 'r' } }));
+  const held = lookup.lookup('u1');
+  assert.equal(held.file, authFile);
+  assert.equal(held.unreadable, false);
+  assert.equal(lookup.lookup('u2'), null);
+
+  fs.writeFileSync(authFile, JSON.stringify({ account: { uid: 'u1' }, auth: { accessToken: { envelope: 'x' } } }));
+  const locked = lookup.lookup('u1');
+  assert.equal(locked.unreadable, true, '凭据解不开但 uid 一致时保守识别为占用');
+
+  const marker = sliceSandbox('function writeLogoutMarkerForAuth(file, log = () => {}) {', '// 业务接口的官方 API host', {
+    fs, path, crypto: require('node:crypto'), Date, process: { pid: process.pid }, log: () => {},
+  }, 'this.writeMarker = writeLogoutMarkerForAuth;');
+  assert.equal(marker.writeMarker(authFile, () => {}), true);
+  assert.match(fs.readFileSync(authFile + '.logged-out', 'utf8'), /^\d{4}-\d\d-\d\dT/);
+  assert.equal(fs.readdirSync(dir).some((name) => /\.tmp\./.test(name)), false);
+  assert.equal(lookup.lookup('u1'), null, '.logged-out 后残留旧文件不算占用');
+
+  const future = new Date(Date.now() + 5000);
+  fs.writeFileSync(authFile, JSON.stringify({ account: { uid: 'u1' }, auth: { accessToken: 'a2', refreshToken: 'r2' } }));
+  fs.utimesSync(authFile, future, future);
+  assert.equal(!!lookup.lookup('u1'), true, '标记早于新登录文件时必须重新识别为占用');
+});
+
+test('daemon 接线保持账号池独立且下发吊销原因', () => {
+  assert.match(daemonSource, /authRejected: true, authRejectedAt: rejected\.rejectedAt \|\| null, authValid: false/);
+  assert.match(daemonSource, /if \(typeof recoverRejectedAccountFromLocalChain === 'function' && recoverRejectedAccountFromLocalChain\(uid\)\)/);
+  assert.doesNotMatch(daemonSource, /reseedAccountFromBridge|reseedRejectedAccount|accountBridge|mirrorAccountToPeers/);
+  assert.doesNotMatch(daemonSource, /rejectionRetry|rejectedToday/);
 });

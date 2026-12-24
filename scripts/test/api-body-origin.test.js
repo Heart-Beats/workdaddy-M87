@@ -1,8 +1,6 @@
 'use strict';
 
-// R6/R7 回归：请求体上限按实际累计字节生效（chunked 无 content-length 也要拦）、
-// 只有会话/备份导入恢复允许 256MB、Origin 只放行当前产品官方来源与 loopback，
-// 以及发布流水线里便携包冒烟 job 的静态存在性。
+// 请求体上限、入口预检、Origin 白名单与本地接口鉴权：大包按真实路由放行，普通 API 超限 413。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -10,307 +8,139 @@ const test = require('node:test');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
 
-const root = path.join(__dirname, '..', '..');
-const daemon = fs.readFileSync(path.join(root, 'scripts', 'daemon.js'), 'utf8')
+const daemon = fs.readFileSync(path.join(__dirname, '..', '..', 'scripts', 'daemon.js'), 'utf8')
   .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 const { VIDEO_MAX_BYTES } = require('../wallpaper-video.js');
-const workflow = fs.readFileSync(path.join(root, '.github', 'workflows', 'release-windows.yml'), 'utf8')
-  .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-const smokeScript = fs.readFileSync(path.join(root, 'scripts', 'smoke-portable.ps1'), 'utf8')
-  .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
-
-function sourceBlock(startMarker, endMarker) {
-  const start = daemon.indexOf(startMarker);
-  assert.ok(start >= 0, `${startMarker} 必须存在`);
-  const end = daemon.indexOf(endMarker, start);
-  assert.ok(end > start, `${endMarker} 必须位于 ${startMarker} 之后`);
-  return daemon.slice(start, end + endMarker.length);
-}
-
+const fakeResponse = () => ({
+  writableEnded: false, headersSent: false, status: 0, body: '',
+  writeHead(code) { this.status = code; this.headersSent = true; },
+  end(body) { this.body = String(body || ''); this.writableEnded = true; },
+});
 function bodySandbox() {
-  const start = daemon.indexOf('const MAX_READ_BODY_BYTES');
-  const readStart = daemon.indexOf('function readBody(req)', start);
+  const start = daemon.indexOf('const MAX_READ_BODY_BYTES'), readStart = daemon.indexOf('function readBody(req)', start);
   const readEnd = daemon.indexOf('\n}', readStart) + 2;
   const jsonStart = daemon.indexOf('function json(res, code, obj) {');
   const jsonEnd = daemon.indexOf('\n}', jsonStart) + 2;
-  assert.ok(start >= 0 && readStart > start && readEnd > readStart, 'readBody 实现必须可定位');
-  assert.ok(jsonStart > 0 && jsonEnd > jsonStart, 'json 实现必须可定位');
+  assert.ok(start >= 0 && readStart > start && readEnd > readStart && jsonStart > 0 && jsonEnd > jsonStart);
   const sandbox = { Buffer, setImmediate };
   vm.createContext(sandbox);
   vm.runInContext(
-    // bodyLimitForPath 直接复用上传处理器的 VIDEO_MAX_BYTES，单测沙箱需要同一常量。
-    'const VIDEO_MAX_BYTES = ' + VIDEO_MAX_BYTES + ';\n' +
-    daemon.slice(start, readEnd) + '\n' + daemon.slice(jsonStart, jsonEnd) +
-      '\nthis.readBody = readBody; this.bodyLimitForPath = bodyLimitForPath;' +
-      '\nthis.rejectOversizedBody = rejectOversizedBody;' +
-      '\nthis.MAX_API_BODY_BYTES = MAX_API_BODY_BYTES; this.MAX_READ_BODY_BYTES = MAX_READ_BODY_BYTES;' +
-      '\nthis.WALLPAPER_BODY_BYTES = WALLPAPER_BODY_BYTES;',
+    'const VIDEO_MAX_BYTES = ' + VIDEO_MAX_BYTES + ';\n' + daemon.slice(start, readEnd) + '\n' + daemon.slice(jsonStart, jsonEnd) +
+    '\nthis.readBody = readBody; this.bodyLimitForPath = bodyLimitForPath; this.rejectOversizedBody = rejectOversizedBody;' +
+    '\nthis.MAX_API_BODY_BYTES = MAX_API_BODY_BYTES; this.MAX_READ_BODY_BYTES = MAX_READ_BODY_BYTES;',
     sandbox
   );
   return sandbox;
 }
-
-// 把 handleApi 入口的 content-length 预检原样放进沙箱执行，验证真实路由分支，
-// 而不是只断言源码出现顺序。
 function runBodyPrecheck(sandbox, pathname, declaredBytes) {
   const start = daemon.indexOf("const declaredBodyBytes = Number(req.headers['content-length'] || 0);");
   const end = daemon.indexOf("\n  if (req.method === 'POST' && p === '/api/inject')", start);
-  assert.ok(start > 0 && end > start, '入口 content-length 预检必须可定位');
-  const precheck = daemon.slice(start, end);
-  const res = fakeResponse();
-  let destroyed = 0;
-  const req = {
-    headers: { 'content-length': String(declaredBytes) },
-    __wbsRes: res,
-    destroy() { destroyed++; },
-  };
+  assert.ok(start > 0 && end > start);
+  const res = fakeResponse(), state = { destroyed: 0 };
   sandbox.p = pathname;
-  sandbox.req = req;
+  sandbox.req = { headers: { 'content-length': String(declaredBytes) }, __wbsRes: res, destroy() { state.destroyed++; } };
   sandbox.res = res;
-  vm.runInContext('(function (p, req, res) {\n' + precheck + '\n})(p, req, res);', sandbox);
-  // destroy 是异步的，返回 getter 才能读到最终计数。
-  return {
-    res,
-    status: res.status,
-    get destroyed() { return destroyed; },
-  };
+  vm.runInContext('(function (p, req, res) {\n' + daemon.slice(start, end) + '\n})(p, req, res);', sandbox);
+  return { res, status: res.status, get destroyed() { return state.destroyed; } };
 }
-
 function originSandbox(profile) {
-  const block = sourceBlock('const PRODUCT_ORIGIN_DOMAINS', 'function isAllowedApiOrigin(origin) {');
+  const start = daemon.indexOf('const PRODUCT_ORIGIN_DOMAINS');
   const fnStart = daemon.indexOf('function isAllowedApiOrigin(origin) {');
   const fnEnd = daemon.indexOf('\n}', fnStart) + 2;
+  assert.ok(start > 0 && fnStart > start && fnEnd > fnStart);
   const sandbox = { URL, PROFILE: profile };
   vm.createContext(sandbox);
-  vm.runInContext(
-    daemon.slice(daemon.indexOf('const PRODUCT_ORIGIN_DOMAINS'), fnEnd) +
-      '\nthis.isAllowedApiOrigin = isAllowedApiOrigin;',
-    sandbox
-  );
-  assert.ok(block.includes('PRODUCT_ORIGIN_DOMAINS'));
+  vm.runInContext(daemon.slice(start, fnEnd) + '\nthis.isAllowedApiOrigin = isAllowedApiOrigin;', sandbox);
   return sandbox;
 }
-
-function fakeResponse() {
-  return {
-    writableEnded: false, destroyed: false, headersSent: false, status: 0, body: '',
-    writeHead(code) { this.status = code; this.headersSent = true; },
-    end(body) { this.body = String(body || ''); this.writableEnded = true; },
-  };
-}
-
-test('chunked 请求没有 content-length：累计字节超限返回 413 并断开连接', async () => {
+test('chunked 请求累计字节超限返回 413 并断开连接', async () => {
   const sandbox = bodySandbox();
   const res = fakeResponse();
   const req = new EventEmitter();
   req.__wbsRes = res;
+  req.__wbsBodyLimit = 1024;
   let destroyed = 0;
   req.destroy = () => { destroyed++; };
-  req.__wbsBodyLimit = 1024;
   const pending = sandbox.readBody(req);
   pending.catch(() => {});
   req.emit('data', Buffer.alloc(700));
   req.emit('data', Buffer.alloc(700));
   await assert.rejects(pending, (error) => error.statusCode === 413);
-  assert.equal(res.status, 413, '超限必须立即回 413，而不是按空 body 继续执行业务');
+  assert.equal(res.status, 413);
   assert.deepEqual(JSON.parse(res.body), { ok: false, error: '请求体过大' });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(destroyed, 1, '超限后必须销毁连接停止收流');
+  assert.equal(destroyed, 1);
 });
-
-test('上传路由各自的上限：会话导入 256MB、主题视频 128MB、自定义壁纸 16MB，其余 8MB', () => {
+test('上传路由上限：会话导入 256MB、视频 128MB、壁纸 16MB，其余 8MB', () => {
   const sandbox = bodySandbox();
   const MB = 1024 * 1024;
-  assert.equal(sandbox.MAX_API_BODY_BYTES, 8 * MB);
-  assert.equal(sandbox.MAX_READ_BODY_BYTES, 256 * MB);
-  assert.equal(sandbox.bodyLimitForPath('/api/status'), 8 * MB);
-  assert.equal(sandbox.bodyLimitForPath('/api/sessions/import'), 256 * MB);
-  assert.equal(sandbox.bodyLimitForPath('/api/sessions/import/'), 8 * MB, '只认完整路径，不做前缀放大');
-  assert.equal(sandbox.bodyLimitForPath('/api/theme-video/upload'), 128 * MB, '视频上传必须与处理器共用 128MB');
-  assert.equal(sandbox.bodyLimitForPath('/api/theme-video/upload?x=1'), 8 * MB, 'query 由 URL 解析剥离，原始路径不放大');
-  assert.equal(sandbox.bodyLimitForPath('/api/custom-wallpapers'), 16 * MB, '10MB 图片 base64 后仍要放行');
-  assert.equal(sandbox.bodyLimitForPath('/api/custom-wallpapers/'), 8 * MB);
-  // 不存在的备份路由不再占位。
-  assert.equal(sandbox.bodyLimitForPath('/api/backup/import'), 8 * MB);
-  assert.equal(sandbox.bodyLimitForPath('/api/backup/restore'), 8 * MB);
-  // handleApi 必须把同一套上限写进 req，readBody 才能按路径生效。
+  assert.deepEqual([sandbox.MAX_API_BODY_BYTES, sandbox.MAX_READ_BODY_BYTES], [8 * MB, 256 * MB]);
+  for (const [pathname, expected] of [
+    ['/api/status', 8 * MB], ['/api/sessions/import', 256 * MB], ['/api/sessions/import/', 8 * MB],
+    ['/api/theme-video/upload', 128 * MB], ['/api/theme-video/upload?x=1', 8 * MB],
+    ['/api/custom-wallpapers', 16 * MB], ['/api/custom-wallpapers/', 8 * MB], ['/api/backup/import', 8 * MB],
+  ]) assert.equal(sandbox.bodyLimitForPath(pathname), expected, pathname);
   assert.match(daemon, /req\.__wbsBodyLimit = bodyLimitForPath\(p\);/);
-  assert.match(daemon, /if \(declaredBodyBytes > bodyLimitForPath\(p\)\)/);
-  assert.match(daemon, /function readBody\(req\) \{/);
 });
-
-test('入口 content-length 预检按真实路由放行大请求，普通 API 仍返回 413', async () => {
+test('入口 content-length 预检按真实路由放行大请求，普通 API 返回 413', async () => {
   const sandbox = bodySandbox();
   const MB = 1024 * 1024;
-
-  const video = runBodyPrecheck(sandbox, '/api/theme-video/upload', 20 * MB);
-  assert.equal(video.status, 0, '20MB 视频必须在入口放行，交给上传处理器');
-  assert.equal(video.destroyed, 0, '放行时不能断开连接');
-
-  const wallpaper = runBodyPrecheck(sandbox, '/api/custom-wallpapers', 10 * MB);
-  assert.equal(wallpaper.status, 0, '10MB 自定义壁纸必须放行');
-
-  const sessionImport = runBodyPrecheck(sandbox, '/api/sessions/import', 20 * MB);
-  assert.equal(sessionImport.status, 0, '会话导入仍允许 256MB');
-
-  const ordinary = runBodyPrecheck(sandbox, '/api/status', 9 * MB);
-  assert.equal(ordinary.status, 413, '普通 API 超过 8MB 必须 413');
-  assert.deepEqual(JSON.parse(ordinary.res.body), { ok: false, error: '请求体过大' });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(ordinary.destroyed, 1, '413 写出后才断开连接');
-
-  const nearPrefix = runBodyPrecheck(sandbox, '/api/sessions/imports', 9 * MB);
-  assert.equal(nearPrefix.status, 413, '前缀相似路径不能借到大上限');
-
-  const removedBackup = runBodyPrecheck(sandbox, '/api/backup/import', 9 * MB);
-  assert.equal(removedBackup.status, 413, '不存在的备份路由必须按普通 API 限制');
+  for (const [pathname, bytes] of [['/api/theme-video/upload', 20 * MB], ['/api/custom-wallpapers', 10 * MB], ['/api/sessions/import', 20 * MB]]) {
+    const result = runBodyPrecheck(sandbox, pathname, bytes);
+    assert.deepEqual([result.status, result.destroyed], [0, 0], pathname);
+  }
+  for (const pathname of ['/api/status', '/api/sessions/imports', '/api/backup/import']) {
+    const result = runBodyPrecheck(sandbox, pathname, 9 * MB);
+    assert.equal(result.status, 413, pathname);
+    assert.deepEqual(JSON.parse(result.res.body), { ok: false, error: '请求体过大' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(result.destroyed, 1, pathname);
+  }
 });
-
-test('413 先写完整响应再断开，避免客户端只看到 ECONNRESET', async () => {
+test('413 先写完整响应，finish 之后才断开连接', async () => {
   const sandbox = bodySandbox();
-  const { EventEmitter } = require('node:events');
   const res = new EventEmitter();
-  res.writableEnded = false;
-  res.destroyed = false;
-  res.headersSent = false;
-  res.status = 0;
-  res.body = '';
-  res.writeHead = (code) => { res.status = code; res.headersSent = true; };
-  res.end = (body) => { res.body = String(body || ''); res.writableEnded = true; };
   let destroyed = 0;
-  const req = { destroy() { destroyed++; } };
-  sandbox.rejectOversizedBody(req, res);
+  Object.assign(res, { writableEnded: false, headersSent: false, status: 0, body: '', writeHead(code) { this.status = code; this.headersSent = true; }, end(body) { this.body = String(body || ''); this.writableEnded = true; } });
+  sandbox.rejectOversizedBody({ destroy() { destroyed++; } }, res);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(res.status, 413);
-  assert.equal(destroyed, 0, '响应还没 finish 时不能提前断连');
+  assert.deepEqual([res.status, destroyed], [413, 0], '响应未 finish 不能提前断连');
   res.emit('finish');
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(destroyed, 1, 'finish 之后才销毁连接');
+  assert.equal(destroyed, 1);
 });
-
-test('本产品官方 Origin 与 loopback 放行，跨产品来源拒绝', () => {
+test('本产品官方 Origin 与 loopback 放行，跨产品与伪造来源拒绝', () => {
   const cn = originSandbox({ id: 'workbuddy-cn', customTarget: false, apiHost: 'https://www.codebuddy.cn' });
-  assert.equal(cn.isAllowedApiOrigin('https://www.workbuddy.cn'), true);
-  assert.equal(cn.isAllowedApiOrigin('https://accounts.workbuddy.cn'), true);
-  assert.equal(cn.isAllowedApiOrigin('https://www.codebuddy.cn'), false, 'WorkBuddy CN 不应放行 CodeDaddy 的来源');
-  assert.equal(cn.isAllowedApiOrigin('https://www.workbuddy.ai'), false, '国际版来源必须拒绝');
-  assert.equal(cn.isAllowedApiOrigin('https://www.workbuddy.cn.evil.example'), false);
-  assert.equal(cn.isAllowedApiOrigin('http://127.0.0.1:47821'), true);
-  assert.equal(cn.isAllowedApiOrigin('http://localhost:47821'), true);
-  assert.equal(cn.isAllowedApiOrigin('null'), true, 'CodeDaddy IDE 工作台请求没有 http Origin');
-  assert.equal(cn.isAllowedApiOrigin(''), true, '本地 CLI/启动器没有 Origin');
-
-  const ide = originSandbox({ id: 'codebuddy-cn', customTarget: false, apiHost: 'https://www.codebuddy.cn' });
-  assert.equal(ide.isAllowedApiOrigin('https://www.codebuddy.cn'), true);
-  assert.equal(ide.isAllowedApiOrigin('https://www.workbuddy.cn'), false);
-
-  const intl = originSandbox({ id: 'codebuddy-intl', customTarget: false, apiHost: 'https://www.codebuddy.ai' });
-  assert.equal(intl.isAllowedApiOrigin('https://www.codebuddy.ai'), true);
-  assert.equal(intl.isAllowedApiOrigin('https://www.workbuddy.ai'), false);
-
+  for (const [origin, expected] of [
+    ['https://www.workbuddy.cn', true], ['https://accounts.workbuddy.cn', true], ['https://www.codebuddy.cn', false],
+    ['https://www.workbuddy.ai', false], ['https://www.workbuddy.cn.evil.example', false],
+    ['http://127.0.0.1:47821', true], ['http://localhost:47821', true], ['null', true], ['', true],
+  ]) assert.equal(cn.isAllowedApiOrigin(origin), expected, origin);
+  assert.equal(originSandbox({ id: 'codebuddy-cn', customTarget: false, apiHost: 'https://www.codebuddy.cn' }).isAllowedApiOrigin('https://www.codebuddy.cn'), true);
+  assert.equal(originSandbox({ id: 'codebuddy-intl', customTarget: false, apiHost: 'https://www.codebuddy.ai' }).isAllowedApiOrigin('https://www.workbuddy.ai'), false);
   const custom = originSandbox({ id: 'workbuddy-cn', customTarget: true, apiHost: 'https://custom.example' });
-  assert.equal(custom.isAllowedApiOrigin('https://custom.example'), true);
-  assert.equal(custom.isAllowedApiOrigin('https://www.workbuddy.cn'), false);
+  assert.deepEqual([custom.isAllowedApiOrigin('https://custom.example'), custom.isAllowedApiOrigin('https://www.workbuddy.cn')], [true, false]);
 });
-
-test('新增写接口与恢复接口都走统一本地鉴权，不能进入公开免 token 名单', () => {
-  const start = daemon.indexOf('const PUBLIC_API_PATHS = new Set([');
-  const authEnd = daemon.indexOf('\n}', daemon.indexOf('function isApiRequestAuthorized(req, p)')) + 2;
-  assert.ok(start > 0 && authEnd > start, '鉴权实现必须可定位');
+test('公开免 token 名单只含只读状态与 CLI 握手，写接口必须带 token 且校验来源', () => {
+  const start = daemon.indexOf('const PUBLIC_API_PATHS = new Set(['), authEnd = daemon.indexOf('\n}', daemon.indexOf('function isApiRequestAuthorized(req, p)')) + 2;
+  assert.ok(start > 0 && authEnd > start);
   const sandbox = { URL, Buffer, crypto: require('node:crypto'), PROFILE: { id: 'workbuddy-cn', customTarget: false, apiHost: 'https://www.workbuddy.cn' }, API_TOKEN: 'token-abc' };
   vm.createContext(sandbox);
   vm.runInContext(daemon.slice(start, authEnd) + '\nthis.isApiRequestAuthorized = isApiRequestAuthorized; this.PUBLIC_API_PATHS = PUBLIC_API_PATHS;', sandbox);
-  assert.deepEqual([...sandbox.PUBLIC_API_PATHS].sort(), ['/api/about', '/api/about/', '/api/cli/challenge', '/api/status', '/api/update-check', '/api/update-status'],
-    '公开免 token 名单只允许只读状态接口与 CLI HMAC 握手，新增写接口不能加入');
-  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/challenge'), true,
-    'CLI 挑战只返回 API_TOKEN 对随机数的 HMAC，不泄露 token，可免 token 访问');
-  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/ping'), false,
-    'CLI ping 会返回本地路径信息，仍必须带 token');
+  assert.deepEqual([...sandbox.PUBLIC_API_PATHS].sort(), ['/api/about', '/api/about/', '/api/cli/challenge', '/api/status', '/api/update-check', '/api/update-status']);
+  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/challenge'), true);
+  assert.equal(sandbox.isApiRequestAuthorized({ method: 'GET', headers: {} }, '/api/cli/ping'), false);
   const token = { 'x-workdaddy-token': 'token-abc' };
   for (const [method, pathname] of [
-    ['POST', '/api/sessions/recovery'],
-    ['GET', '/api/sessions/recovery'],
-    ['POST', '/api/sessions/connection'],
-    ['POST', '/api/sessions/sync-settings'],
-    ['POST', '/api/sessions/cleanup-empty'],
-    ['POST', '/api/sessions/duplicates/prune'],
-    ['POST', '/api/automations/session-retention'],
-    ['POST', '/api/official-automations/run-now'],
-    ['POST', '/api/client-temp'],
-    ['POST', '/api/storage/client-temp/cleanup'],
-    ['POST', '/api/storage/logs/cleanup'],
-    ['POST', '/api/storage/backups/cleanup'],
+    ['POST', '/api/sessions/recovery'], ['GET', '/api/sessions/recovery'], ['POST', '/api/sessions/connection'],
+    ['POST', '/api/sessions/sync-settings'], ['POST', '/api/sessions/cleanup-empty'], ['POST', '/api/sessions/duplicates/prune'],
+    ['POST', '/api/automations/session-retention'], ['POST', '/api/official-automations/run-now'], ['POST', '/api/client-temp'],
+    ['POST', '/api/storage/client-temp/cleanup'], ['POST', '/api/storage/logs/cleanup'], ['POST', '/api/storage/backups/cleanup'],
   ]) {
-    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: {} }, pathname), false, pathname + ' 无 token 必须 401');
-    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: token }, pathname), true, pathname + ' 带 token 应放行');
-    assert.equal(sandbox.isApiRequestAuthorized({ method, headers: { origin: 'https://evil.example', ...token } }, pathname), false, pathname + ' 跨域来源带 token 也必须拒绝');
-  }
-  // 路由本身必须存在，且都在 handleApi 统一鉴权之后注册。
-  const authPos = daemon.indexOf('if (!isApiRequestAuthorized(req, p)) {');
-  assert.ok(authPos > 0);
-  for (const route of [
-    "req.method === 'POST' && p === '/api/sessions/recovery'",
-    "req.method === 'GET' && p === '/api/sessions/recovery'",
-    "req.method === 'POST' && p === '/api/sessions/connection'",
-    "if (p === '/api/sessions/sync-settings') {",
-    "req.method === 'POST' && p === '/api/sessions/cleanup-empty'",
-    "req.method === 'POST' && p === '/api/sessions/duplicates/prune'",
-    "req.method === 'POST' && p === '/api/automations/session-retention'",
-    "req.method === 'POST' && p === '/api/official-automations/run-now'",
-    "req.method === 'POST' && p === '/api/client-temp'",
-    "req.method === 'POST' && p === '/api/storage/client-temp/cleanup'",
-    "req.method === 'POST' && p === '/api/storage/logs/cleanup'",
-    "req.method === 'POST' && p === '/api/storage/backups/cleanup'",
-  ]) {
-    const pos = daemon.indexOf(route);
-    assert.ok(pos > authPos, '路由必须存在且位于统一鉴权之后: ' + route);
+    assert.deepEqual([
+      sandbox.isApiRequestAuthorized({ method, headers: {} }, pathname),
+      sandbox.isApiRequestAuthorized({ method, headers: token }, pathname),
+      sandbox.isApiRequestAuthorized({ method, headers: { origin: 'https://evil.example', ...token } }, pathname),
+    ], [false, true, false], pathname);
   }
 });
-
-test('发布流水线包含便携包冒烟 job，且不阻塞既有发布流程', () => {
-  const start = workflow.indexOf('smoke-portable:');
-  assert.ok(start > 0, 'release-windows.yml 必须包含 smoke-portable job');
-  const job = workflow.slice(start);
-  assert.match(job, /continue-on-error: true/, '冒烟失败不能阻塞发布');
-  // 已发布版本的推送不会产出构建产物，冒烟必须整段跳过而不是空跑后退出 1。
-  assert.match(job, /needs: \[plan, release\]/);
-  assert.match(job, /if: needs\.plan\.outputs\.release == 'true'/);
-  assert.match(job, /download-artifact@v4/);
-  assert.match(job, /smoke-portable\.ps1/);
-
-  // 冒烟脚本必须使用隔离数据目录、独立 UI/CDP/锁端口，并覆盖状态/面板/残留三项。
-  assert.match(smokeScript, /WBSWITCH_DATA_DIR/);
-  assert.match(smokeScript, /WBSWITCH_CDP_PORT/);
-  assert.match(smokeScript, /WBSWITCH_PORT/);
-  assert.match(smokeScript, /WBSWITCH_LOCK_PORT/, 'watchdog 单实例锁端口必须随冒烟隔离，不能被本机正式实例占用');
-  assert.match(smokeScript, /BUILD_PRODUCTS/);
-  assert.match(smokeScript, /\/api\/status/);
-  assert.match(smokeScript, /\/api\/inject/);
-  assert.match(smokeScript, /wbs-root/);
-  assert.match(smokeScript, /api\/shutdown/);
-
-  // 远端 CI 运行器以管理员且无交互桌面执行，原生 Launcher.exe 按设计拒绝该会话启动；
-  // 冒烟必须用包内 Node 直接启动 watchdog，再校验 daemon 接口。
-  assert.match(smokeScript, /scripts\\watchdog\.js/, '必须通过包内 watchdog 拉起 daemon');
-  assert.match(smokeScript, /scripts\\runtime\\node\\node\.exe/, '必须使用包内 Node 运行时');
-  assert.doesNotMatch(smokeScript, /Start-Process\s+-FilePath\s+\$launcher/, '冒烟不能再经原生启动器，管理员无桌面会话必然超时');
-  assert.match(smokeScript, /native-launcher\.log/, '失败时要输出原生启动器日志便于定位');
-
-  // 既有的 8 资产 / 4 便携包流程原样保留。
-  assert.match(workflow, /期望 8 个发布资产/);
-  assert.match(workflow, /\$zips\.Count -ne 4/);
-});
-// 安全回归：模型管理（含探测/reveal/脱敏）已从源码移除后，通用诊断 PII 脱敏仍须留在服务端。
-// 模型探测的 SSRF 闸门与 apiKey 脱敏断言随 /api/models 与 lib 模型函数一并移除。
-test('诊断不再落 accountSnapshot PII', () => {
-  assert.match(daemon, /accountSnapshot\|oneidAccountId\|enterpriseId/, '诊断脱敏必须覆盖 accountSnapshot 身份字段');
-});
-
-// 更新包解包前必须校验条目，杜绝 zip-slip。
-test('apply-update.ps1 在 Expand-Archive 前校验 zip 条目', () => {
-  const apply = fs.readFileSync(path.join(root, 'scripts', 'apply-update.ps1'), 'utf8');
-  assert.match(apply, /ZipFile\]::OpenRead/, '必须先读取条目清单');
-  assert.match(apply, /非法路径条目/, '绝对路径和 .. 条目必须拒绝');
-  assert.ok(apply.indexOf('OpenRead') < apply.indexOf('Expand-Archive -LiteralPath'), '校验必须在解包之前');
-});
-

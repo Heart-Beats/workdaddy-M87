@@ -1,7 +1,6 @@
 'use strict';
 
-// Issue #114：官方页面渲染进程的重复控制台输出曾占 daemon.log 九成以上，
-// 真实诊断不到两天就被轮转冲掉。这里锁住渲染日志分文件、去堆栈、重复合并与独立轮转。
+// 渲染日志独立分文件、去堆栈、重复合并、独立轮转与脱敏。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -9,10 +8,9 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const SCRIPTS_DIR = path.join(__dirname, '..');
-const daemonSource = fs.readFileSync(path.join(SCRIPTS_DIR, 'daemon.js'), 'utf8');
+const daemonSource = fs.readFileSync(path.join(__dirname, '..', 'daemon.js'), 'utf8');
 
-function daemonLogBlock() {
+function logSinkBlock() {
   const start = daemonSource.indexOf('// [log-sink] begin');
   const end = daemonSource.indexOf('// [log-sink] end');
   assert.ok(start >= 0 && end > start, 'daemon.js 必须保留日志写入块标记');
@@ -35,37 +33,20 @@ function createSandbox(t, options = {}) {
     DATA_DIR: dataDir,
     PROFILE: { name: 'WorkDaddy', id: 'workbuddy-cn' },
     logFile: (dir) => path.join(dir, 'daemon.log'),
-    redactDiagnosticText: options.redactDiagnosticText ||
-      ((value, max = 2500) => String(value == null ? '' : value).slice(0, max)),
-    setTimeout: (fn, ms) => {
-      const timer = { fn, ms, unref() {} };
-      timers.push(timer);
-      return timer;
-    },
-    clearTimeout: (timer) => {
-      const index = timers.indexOf(timer);
-      if (index >= 0) timers.splice(index, 1);
-    },
-    process: {
-      env: options.env || {},
-      on: (event, handler) => { if (event === 'exit') exitHandlers.push(handler); },
-    },
+    redactDiagnosticText: options.redactDiagnosticText || ((value, max = 2500) => String(value == null ? '' : value).slice(0, max)),
+    setTimeout: (fn, ms) => { const timer = { fn, ms, unref() {} }; timers.push(timer); return timer; },
+    clearTimeout: (timer) => { const index = timers.indexOf(timer); if (index >= 0) timers.splice(index, 1); },
+    process: { env: options.env || {}, on: (event, handler) => { if (event === 'exit') exitHandlers.push(handler); } },
   };
   vm.createContext(sandbox);
-  vm.runInContext(
-    daemonLogBlock() + '\nthis.__api = { log, logRendererEvent, flushLogBufferSync, rendererLogFile };',
-    sandbox
-  );
+  vm.runInContext(logSinkBlock() + '\nthis.__api = { log, logRendererEvent, flushLogBufferSync, rendererLogFile };', sandbox);
   return { api: sandbox.__api, dataDir, timers, exitHandlers };
 }
 
-test('渲染日志写入独立文件，主日志不混入渲染噪声且默认去掉堆栈', (t) => {
+test('渲染日志独立成文件且默认去掉堆栈', (t) => {
   const box = createSandbox(t);
   box.api.log('[api] 请求异常');
-  box.api.logRendererEvent(
-    'error',
-    '[layout] view "agent-mail" already registered\n    at registerView (app.js:1:1)\n    at main (app.js:2:2)'
-  );
+  box.api.logRendererEvent('error', '[layout] view "agent-mail" already registered\n    at registerView (app.js:1:1)');
   box.api.flushLogBufferSync();
   const mainLog = fs.readFileSync(path.join(box.dataDir, 'daemon.log'), 'utf8');
   const rendererLog = fs.readFileSync(path.join(box.dataDir, 'daemon-renderer.log'), 'utf8');
@@ -75,32 +56,29 @@ test('渲染日志写入独立文件，主日志不混入渲染噪声且默认�
   assert.doesNotMatch(rendererLog, /at registerView/);
   assert.doesNotMatch(rendererLog, /\[api\] 请求异常/);
   assert.equal(box.api.rendererLogFile(box.dataDir), path.join(box.dataDir, 'daemon-renderer.log'));
-  assert.equal(box.exitHandlers.length, 1, '退出时必须注册同步落盘');
+  assert.equal(box.exitHandlers.length, 1);
 });
 
-test('相同渲染错误在冷却窗口内只记一条摘要，窗口结束写累计次数', (t) => {
+test('相同渲染错误在冷却窗口内合并，调试模式保留完整堆栈', (t) => {
   const box = createSandbox(t);
   for (let i = 0; i < 5; i += 1) box.api.logRendererEvent('error', '[layout] could not register view');
   box.api.flushLogBufferSync();
   let text = fs.readFileSync(path.join(box.dataDir, 'daemon-renderer.log'), 'utf8');
-  assert.equal((text.match(/\[renderer:error\] \[layout\] could not register view/g) || []).length, 1,
-    '冷却窗口内相同内容只写第一条');
+  assert.equal((text.match(/\[renderer:error\] \[layout\] could not register view/g) || []).length, 1);
   const dedupeTimers = box.timers.filter((timer) => timer.ms === 60 * 1000);
   assert.equal(dedupeTimers.length, 1);
   dedupeTimers[0].fn();
   box.api.flushLogBufferSync();
   text = fs.readFileSync(path.join(box.dataDir, 'daemon-renderer.log'), 'utf8');
   assert.match(text, /冷却期内重复 5 次/);
-});
 
-test('打开 WORKDADDY_RENDERER_DEBUG 时保留完整堆栈且不合并', (t) => {
-  const box = createSandbox(t, { env: { WORKDADDY_RENDERER_DEBUG: '1' } });
-  box.api.logRendererEvent('error', 'TypeError: boom\n    at foo (app.js:1:1)');
-  box.api.logRendererEvent('error', 'TypeError: boom\n    at foo (app.js:1:1)');
-  box.api.flushLogBufferSync();
-  const text = fs.readFileSync(path.join(box.dataDir, 'daemon-renderer.log'), 'utf8');
-  assert.match(text, /at foo \(app\.js:1:1\)/);
-  assert.equal((text.match(/\[renderer:error\] TypeError: boom/g) || []).length, 2);
+  const debug = createSandbox(t, { env: { WORKDADDY_RENDERER_DEBUG: '1' } });
+  debug.api.logRendererEvent('error', 'TypeError: boom\n    at foo (app.js:1:1)');
+  debug.api.logRendererEvent('error', 'TypeError: boom\n    at foo (app.js:1:1)');
+  debug.api.flushLogBufferSync();
+  const debugText = fs.readFileSync(path.join(debug.dataDir, 'daemon-renderer.log'), 'utf8');
+  assert.match(debugText, /at foo \(app\.js:1:1\)/);
+  assert.equal((debugText.match(/\[renderer:error\] TypeError: boom/g) || []).length, 2);
 });
 
 test('渲染日志独立轮转，不移动主日志', (t) => {
@@ -112,27 +90,22 @@ test('渲染日志独立轮转，不移动主日志', (t) => {
   const fsProxy = {
     ...fs,
     statSync(target, options) {
-      if (String(target) === rendererLogPath) {
-        return { size: 10 * 1024 * 1024 + 1 };
-      }
+      if (String(target) === rendererLogPath) return { size: 10 * 1024 * 1024 + 1 };
       return fs.statSync(target, options);
     },
   };
   const box = createSandbox(t, { dataDir, fs: fsProxy });
   for (let i = 0; i < 100; i += 1) box.api.logRendererEvent('error', 'unique-error-' + i);
   box.api.flushLogBufferSync();
-  assert.equal(fs.existsSync(rendererLogPath + '.1'), true, '旧渲染日志被轮转为 .1');
   assert.equal(fs.readFileSync(rendererLogPath + '.1', 'utf8'), 'old renderer line\n');
   assert.match(fs.readFileSync(rendererLogPath, 'utf8'), /unique-error-99/);
-  assert.equal(fs.existsSync(mainLogPath + '.1'), false, '主日志不参与渲染日志轮转');
+  assert.equal(fs.existsSync(mainLogPath + '.1'), false);
   assert.equal(fs.readFileSync(mainLogPath, 'utf8'), 'main existing\n');
 });
 
-test('渲染日志写入前先脱敏，且不同内容超出合并表上限后仍继续落盘', (t) => {
+test('渲染日志写入前脱敏，合并表达到上限后仍继续落盘', (t) => {
   const box = createSandbox(t, {
-    redactDiagnosticText: (value, max = 4000) => String(value == null ? '' : value)
-      .replace(/token=[^&\s]+/g, 'token=[redacted]')
-      .slice(0, max),
+    redactDiagnosticText: (value, max = 4000) => String(value == null ? '' : value).replace(/token=[^&\s]+/g, 'token=[redacted]').slice(0, max),
   });
   box.api.logRendererEvent('error', 'request failed token=supersecret');
   for (let i = 0; i < 300; i += 1) box.api.logRendererEvent('warning', 'unique-noise-' + i);
@@ -140,11 +113,9 @@ test('渲染日志写入前先脱敏，且不同内容超出合并表上限后�
   const text = fs.readFileSync(path.join(box.dataDir, 'daemon-renderer.log'), 'utf8');
   assert.match(text, /token=\[redacted\]/);
   assert.doesNotMatch(text, /supersecret/);
-  assert.match(text, /unique-noise-299/, '合并表达到上限后新消息仍要写入');
+  assert.match(text, /unique-noise-299/);
 });
 
 test('CDP 渲染事件改走独立渲染日志通道', () => {
-  assert.match(daemonSource, /logRendererEvent\(type, args\.join\(' '\)\)/);
-  assert.match(daemonSource, /logRendererEvent\('exception', desc \|\| d\.text \|\| ''\)/);
-  assert.match(daemonSource, /rendererLogFile: rendererLogFile\(DATA_DIR\)/);
+  for (const re of [/logRendererEvent\(type, args\.join\(' '\)\)/, /logRendererEvent\('exception', desc \|\| d\.text \|\| ''\)/, /rendererLogFile: rendererLogFile\(DATA_DIR\)/]) assert.match(daemonSource, re);
 });
