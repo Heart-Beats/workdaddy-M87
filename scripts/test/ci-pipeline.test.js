@@ -152,10 +152,11 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
 
   const inventory = require('../check-test-inventory.js');
   const result = inventory.checkTestInventory();
-  assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试或临时脚本');
+  assert.deepEqual(result.errors, [], '当前仓库不应存在孤岛测试、问题编号测试或超长测试文件');
+  assert.equal(inventory.MAX_TEST_LINES, 400, '单文件测试行数上限固定为 400');
   // 基线数量必须写死：只断言 >0 时，删掉一整个测试文件仍然全绿，
   // 覆盖会静默退化。新增/删除测试文件时同步改这个数字。
-  assert.equal(result.count, 152, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
+  assert.equal(result.count, 140, '测试文件数量偏离基线：删测试会让覆盖悄悄退化，需同步更新基线与本条断言');
 
   // .gitignore 必须保留白名单与临时脚本前缀，否则规则随一次提交失效。
   const ignore = read('.gitignore');
@@ -163,15 +164,39 @@ test('测试清单门禁：只有会被 glob 执行的 *.test.js 才入库', () 
     assert.ok(ignore.split('\n').some((line) => line.trim() === rule), `.gitignore 缺少 ${rule}`);
   }
 
-  // 真正放一个违规文件，guard 必须报错；用 finally 保证不留在仓库里。
+  // 真正放违规文件，guard 必须报错；用 finally 保证不留在仓库里。
   const stray = path.join(root, 'scripts', 'tmp-inventory-selftest.test.js');
+  const issueNamed = path.join(root, 'scripts', 'test', 'issue-999-selftest.test.js');
+  const oversized = path.join(root, 'scripts', 'test', 'tmp-oversize-selftest.test.js');
+  const crlfOversized = path.join(root, 'scripts', 'test', 'tmp-crlf-selftest.test.js');
+  const nested = path.join(root, 'scripts', 'tmp', 'nested-selftest.test.js');
+  const fixtureNested = path.join(root, 'scripts', 'test', 'fixtures', 'tmp', 'nested-selftest.test.js');
+  const hidden = path.join(root, 'scripts', 'test', '.hidden-selftest.test.js');
   try {
     fs.writeFileSync(stray, "'use strict';\n");
+    fs.writeFileSync(issueNamed, "'use strict';\n");
+    fs.writeFileSync(oversized, "'use strict';\n" + '// pad\n'.repeat(inventory.MAX_TEST_LINES));
+    fs.writeFileSync(crlfOversized, "'use strict;\r".repeat(inventory.MAX_TEST_LINES + 1));
+    for (const file of [nested, fixtureNested, hidden]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "'use strict';\n");
+    }
     const bad = inventory.checkTestInventory();
-    assert.equal(bad.ok, false, 'scripts/ 下的孤立 *.test.js 必须被拦下');
-    assert.ok(bad.errors.some((e) => e.includes('tmp-inventory-selftest.test.js')));
+    assert.equal(bad.ok, false, '违规测试文件必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('tmp-inventory-selftest.test.js')), '孤立 *.test.js 必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('issue-999-selftest.test.js') && e.includes('问题编号')),
+      '按问题编号命名的测试必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('tmp-oversize-selftest.test.js') && e.includes('超过单文件')),
+      '超过 400 行的测试必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('tmp-crlf-selftest.test.js') && e.includes('超过单文件')),
+      '裸 \\r 超长文件必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('nested-selftest.test.js')), '子目录 tmp 中的测试必须被拦下');
+    assert.ok(bad.errors.some((e) => e.includes('.hidden-selftest.test.js')), '隐藏测试文件必须被拦下');
   } finally {
-    fs.rmSync(stray, { force: true });
+    for (const file of [stray, issueNamed, oversized, crlfOversized, nested, fixtureNested, hidden]) fs.rmSync(file, { force: true });
+    for (const dir of [path.dirname(nested), path.dirname(fixtureNested)]) {
+      try { fs.rmdirSync(dir); } catch (_) {}
+    }
   }
 });
 

@@ -31,7 +31,7 @@ update/
 # CLI 插件清单位于点目录，必须随仓携带（构建与安装器都依赖它）
 !scripts/codebuddy-cli-plugin/.codebuddy-plugin/
 !scripts/codebuddy-cli-plugin/.codebuddy-plugin/plugin.json
-# 测试文件：只有会被流水线真正执行的 *.test.js 才入库（见 项目须知.md 第 5 节）。
+# 测试文件：只有会被流水线真正执行的 *.test.js 才入库（规则见 项目须知.md）。
 # CI 的 verify job 与 .githooks/pre-push 都只按 scripts/test/*.test.js 收集测试，
 # 所以这个目录之外、以及子目录里的测试文件一律不入库。
 scripts/test/*

@@ -374,10 +374,12 @@ function wdCompatWindowsExeCandidates(options = {}) {
   for (const root of [
     pathApi.join(localAppData, 'Programs', 'WorkBuddy'),
     pathApi.join(localAppData, 'Programs', 'WorkBuddyAI'),
+    pathApi.join(localAppData, 'Programs', 'WorkBuddy AI'),
   ]) candidates.push(...wdCompatVersionedAppCandidates(root, appNames));
   candidates.push(
     pathApi.join(localAppData, 'Programs', 'WorkBuddy', 'WorkBuddy.exe'),
     pathApi.join(localAppData, 'Programs', 'WorkBuddyAI', 'WorkBuddyAI.exe'),
+    pathApi.join(localAppData, 'Programs', 'WorkBuddy AI', 'WorkBuddyAI.exe'),
   );
   return [...new Set(candidates.filter(Boolean))];
 }
@@ -669,6 +671,29 @@ function authDir(file = resolveAuthFileNow()) {
   return file ? path.dirname(path.resolve(file)) : null;
 }
 
+/** 官方宿主写入的 <登录文件>.logged-out 是否仍然生效（未被更新的一轮登录覆盖）。
+ *  标记比登录文件新（或文件已不存在）才代表当前处于主动退出；用户随后重新登录写入了
+ *  更新的登录文件时，残留标记不再屏蔽宿主正在使用的新会话。 */
+function isLogoutMarkerActive(file) {
+  if (!file) return false;
+  try {
+    const marker = `${file}.logged-out`;
+    if (!fs.existsSync(marker)) return false;
+    if (!fs.existsSync(file)) return true;
+    return fs.statSync(marker).mtimeMs >= fs.statSync(file).mtimeMs;
+  } catch (_) {
+    return false;
+  }
+}
+
+/** 当前登录位的扫描目录：已迁移到 5.13 <数据根>/auth/ 后，旧目录只剩历史存档，
+ *  不能再把旧目录里的残留 .info 当作「当前已登录」。 */
+function currentAuthScanDirs() {
+  const canonicalFile = resolveAuthFileNow();
+  const migrated = !!(canonicalFile && AUTH_FILE && !samePath(canonicalFile, AUTH_FILE));
+  return migrated ? [authDir(canonicalFile)] : authSearchDirs();
+}
+
 function safeAuthFileName(name) {
   const value = String(name || '');
   return value.length > 0 && value.length <= 255 && path.basename(value) === value &&
@@ -933,6 +958,9 @@ function authRecordFromJson(file, json, { strict = DYNAMIC_AUTH_DISCOVERY, canon
 
 function parseAuthFile(file, options = {}) {
   if (!file || !fs.existsSync(file)) return null;
+  // 官方已主动退出（.logged-out 生效）：残留登录文件不代表当前已登录，任何入口都不得
+  // 再把它解析成当前账号/可用备份来源，否则假退出后旧账号会被当幽灵账号继续备份/迁移。
+  if (isLogoutMarkerActive(file)) return null;
   try {
     const json = JSON.parse(fs.readFileSync(file, 'utf8'));
     // [wd-compat] 5.6+ 字段信封读取端解密；options.keyProvider 只在诊断/测试里注入。
@@ -978,16 +1006,20 @@ function normalizeAccountImportJson(candidate) {
 function listAuthRecords() {
   if (!AUTH_FILE) return [];
   if (!DYNAMIC_AUTH_DISCOVERY) {
-    const record = parseAuthFile(resolveAuthFileNow(), { strict: false });
+    const file = resolveAuthFileNow();
+    // 官方已主动退出的登录位不能继续解析成「当前已登录」。
+    const record = file && !isLogoutMarkerActive(file) ? parseAuthFile(file, { strict: false }) : null;
     return record ? [record] : [];
   }
   const records = [];
   const seen = new Set();
-  for (const dir of authSearchDirs()) {
+  for (const dir of currentAuthScanDirs()) {
     let names;
     try { names = fs.readdirSync(dir); } catch (_) { continue; }
     for (const name of names.filter(safeAuthFileName)) {
       const file = path.join(dir, name);
+      // 有效退出标记说明宿主当前未登录：残留旧文件不是当前会话。
+      if (isLogoutMarkerActive(file)) continue;
       const key = path.resolve(file);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1036,7 +1068,9 @@ function resolveAuthRecords(records, canonicalFile = resolveAuthFileNow()) {
 function resolveCurrentAuth() {
   const canonicalFile = resolveAuthFileNow();
   if (!DYNAMIC_AUTH_DISCOVERY) {
-    const record = parseAuthFile(canonicalFile, { strict: false });
+    const record = canonicalFile && !isLogoutMarkerActive(canonicalFile)
+      ? parseAuthFile(canonicalFile, { strict: false })
+      : null;
     // 显式路径 / CodeDaddy 不做 strict 校验，但「账号在、凭据用不了」仍然要如实上报，
     // 否则诊断里会出现 degraded:false + tokenUsable:false 的组合。
     const degraded = !!(record && record.tokenUsable === false);
@@ -1091,11 +1125,23 @@ function currentAuthFile() {
 function resolveLogoutAuth() {
   const resolution = resolveCurrentAuth();
   if (resolution.file || resolution.ambiguous || !DYNAMIC_AUTH_DISCOVERY) return resolution;
-  // 假退出已删掉登录文件，扫码取消后可以再次打开登录页。仅在认证目录
-  // 可读且没有任何 info 文件时使用官方固定路径；未知/损坏文件仍拒绝猜测。
+  // 假退出已删掉登录文件，扫码取消后可以再次打开登录页。仅在没有未标记退出的 info 文件时
+  // 使用官方固定路径；未知/损坏文件仍拒绝猜测。
   try {
-    if (!fs.readdirSync(authDir()).some(safeAuthFileName)) {
-      return { file: AUTH_FILE, record: null, ambiguous: false };
+    const hasActiveFile = currentAuthScanDirs().some((dir) => {
+      try {
+        return fs.readdirSync(dir).some((name) => {
+          if (!safeAuthFileName(name)) return false;
+          return !isLogoutMarkerActive(path.join(dir, name));
+        });
+      } catch (_) {
+        return false;
+      }
+    });
+    if (!hasActiveFile) {
+      // 未登录回归的落点必须是当前最新登录位（5.13 迁移后的 <数据根>/auth/），
+      // 用启动常量会把假退出的删除/退出标记写到旧目录，宿主重新打开后仍读到旧文件。
+      return { file: resolveAuthFileNow() || AUTH_FILE, record: null, ambiguous: false };
     }
   } catch (_) { /* 不把权限或路径错误当成未登录 */ }
   return resolution;
@@ -3235,15 +3281,17 @@ function resolveAuthTarget(dataDir, uid, authJson) {
   // 读取的当前登录文件。它存在时，所有显式切换一律写这里——个性化历史存档（带时间戳
   // 的 info）只是官方多账号机制的存档，写了官方也不读。切换后 updateMeta 会同步修正
   // 「账号 -> 登录文件」绑定，历史上被备份扫描漂移到旧文件的记录在此自愈。
-  if (canonicalFile && parseAuthFile(canonicalFile)) return canonicalFile;
+  if (canonicalFile && !isLogoutMarkerActive(canonicalFile) && parseAuthFile(canonicalFile)) return canonicalFile;
   const targetName = safeAuthFileName(record.authFileName) ? record.authFileName : '';
   if (targetName) {
     // 5.13 迁移后固定文件名不变，新位置就是 <数据根>/auth/；历史存档仍在旧目录。
     const target = path.join(path.dirname(canonicalFile), targetName);
     const allowed = authSearchDirs();
     if (!allowed.some((dir) => sameDirectory(path.dirname(path.resolve(target)), dir))) throw new Error('登录文件目标路径无效');
-    const existing = fs.existsSync(target) ? parseAuthFile(target) : null;
-    if (fs.existsSync(target) && !existing) throw new Error('登录文件目标不是当前客户端的有效认证文件 拒绝覆盖');
+    // 官方已退出（.logged-out 生效）的残留登录文件不是有效当前会话，显式切号可直接覆盖
+    // 并清除退出标记；其余存在但解析失败的文件仍拒绝覆盖。
+    const existing = fs.existsSync(target) && !isLogoutMarkerActive(target) ? parseAuthFile(target) : null;
+    if (fs.existsSync(target) && !existing && !isLogoutMarkerActive(target)) throw new Error('登录文件目标不是当前客户端的有效认证文件 拒绝覆盖');
     if (existing && !sameChannel(existing)) throw new Error('登录文件目标属于其他认证通道 拒绝覆盖');
     return target;
   }
@@ -3296,6 +3344,40 @@ function setAccountNote(dataDir, value) {
   meta.accounts[value.uid] = Object.assign({}, meta.accounts[value.uid], { note: value.note });
   writeMeta(dataDir, meta);
   return { uid: value.uid, note: value.note };
+}
+
+/** 校验并裁剪前端提交的通用偏好，只接受白名单字段，避免任意本地键写入导出文件。 */
+function normalizeSyncPreferences(input) {
+  const out = {};
+  if (!input || typeof input !== 'object') return out;
+  if (input.language === 'zh' || input.language === 'en') out.language = input.language;
+  for (const key of ['accountMask', 'accountNoteHover', 'growthPlanHover', 'creditDetailHover']) {
+    if (typeof input[key] === 'boolean') out[key] = input[key];
+  }
+  return out;
+}
+
+/** 备注合并：把设置导出里的账号备注合并到本机已有账号，不碰任何登录凭据，
+ *  也不改动排序等其它设置；本机没有的账号只计入 skipped。 */
+function applyAccountNotes(dataDir, notes) {
+  const list = Array.isArray(notes) ? notes : [];
+  const existing = new Set(listAccounts(dataDir).map((account) => String(account.uid)));
+  const meta = readMeta(dataDir);
+  const applied = [];
+  const seen = new Set();
+  let skipped = 0;
+  const reserved = new Set(['__proto__', 'prototype', 'constructor']);
+  for (const item of list) {
+    const uid = String(item && item.uid || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(uid) || reserved.has(uid)) continue;
+    if (!existing.has(uid)) { skipped += 1; continue; }
+    const prev = meta.accounts[uid] || {};
+    const note = typeof item.note === 'string' ? item.note.slice(0, 2000) : (typeof prev.note === 'string' ? prev.note : '');
+    meta.accounts[uid] = Object.assign({}, prev, { uid, note });
+    if (!seen.has(uid)) { seen.add(uid); applied.push(uid); }
+  }
+  if (applied.length) writeMeta(dataDir, meta);
+  return { applied, skipped };
 }
 
 /** 列出所有已备份账号（直接读备份文件提取展示字段，按最近刷新时间倒序） */
@@ -3553,6 +3635,63 @@ function deleteAccount(dataDir, uid, log = () => {}) {
   return { deleted: deletedFile, uid, authFilesRemoved: authResult.removed };
 }
 
+function switchAuthTime(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return 0;
+  return Math.round(number < 1e11 ? number * 1000 : number);
+}
+function switchAuthTokenText(auth, camel, snake) {
+  const source = auth && typeof auth === 'object' ? auth : {};
+  if (typeof source[camel] === 'string') return source[camel];
+  if (typeof source[snake] === 'string') return source[snake];
+  return '';
+}
+function switchCredentialSame(a, b) {
+  const ra = switchAuthTokenText(a, 'refreshToken', 'refresh_token');
+  const rb = switchAuthTokenText(b, 'refreshToken', 'refresh_token');
+  if (ra || rb) return ra === rb;
+  return switchAuthTokenText(a, 'accessToken', 'access_token') === switchAuthTokenText(b, 'accessToken', 'access_token');
+}
+function switchAuthNewer(a, b) {
+  const aRefresh = switchAuthTime(a && (a.lastRefreshTime || a.last_refresh_time));
+  const bRefresh = switchAuthTime(b && (b.lastRefreshTime || b.last_refresh_time));
+  if (aRefresh !== bRefresh) return aRefresh > bRefresh;
+  const aExp = switchAuthTime(a && (a.expiresAt || a.expires_at));
+  const bExp = switchAuthTime(b && (b.expiresAt || b.expires_at));
+  return aExp > bExp;
+}
+function switchCredentialFingerprint(auth) {
+  const refresh = switchAuthTokenText(auth, 'refreshToken', 'refresh_token');
+  const access = switchAuthTokenText(auth, 'accessToken', 'access_token');
+  const seed = refresh || access;
+  if (!seed) return '';
+  return crypto.createHash('sha256').update(seed).digest('hex').slice(0, 24);
+}
+/** 直接调 lib.switchTo 的遗留脚本（scripts/switch.js）也必须遵守持久拒绝记录：
+ *  已吊销的备份不能被写回宿主，否则宿主的恢复/刷新会重放死 refresh token。 */
+function switchRejectionRecord(dataDir, uid, backupFile, json) {
+  try {
+    const state = JSON.parse(fs.readFileSync(path.join(dataDir, 'token-refresh-state.json'), 'utf8'));
+    const record = state && state.accounts && state.accounts[String(uid || '')];
+    if (!record || record.authRejected !== true) return null;
+    let signature = '';
+    try {
+      const stat = fs.statSync(backupFile);
+      signature = `${stat.mtimeMs}:${stat.size}`;
+    } catch (_) {}
+    if (record.signature && record.signature === signature) return record;
+    if (record.credentialKey) {
+      const key = switchCredentialFingerprint(json && json.auth);
+      // 读不出指纹时保守保持拒绝，不能把可能已吊销的备份写回宿主。
+      if (!key || key === record.credentialKey) return record;
+      return null;
+    }
+    // 旧版本拒绝记录没有凭据指纹：签名变化无法证明已换新链，保守保持拒绝；
+    // 新登录/接回新链时 daemon 会清掉这条记录（clearTokenRejected/rememberTokenRefreshSuccess）。
+    return record;
+  } catch (_) { return null; }
+}
+
 /** 切换登录账号：把备份文件复制回登录信息文件（先校验 uid 匹配） */
 function switchTo(dataDir, uid, log = () => {}) {
   if (!ACTIVE_PROFILE.capabilities.accounts) throw new Error(`${ACTIVE_PROFILE.name} 暂不支持账号切换`);
@@ -3571,11 +3710,36 @@ function switchTo(dataDir, uid, log = () => {}) {
   if (!acct || accountIdentity(acct) !== uid) {
     throw new Error('备份文件校验失败 uid 不匹配 已中止切换');
   }
+  const rejectedRecord = switchRejectionRecord(dataDir, uid, src, json);
+  if (rejectedRecord) {
+    const error = new Error('该账号凭据已被服务端吊销 请重新登录该账号');
+    error.code = 'ACCOUNT_CREDENTIAL_REVOKED';
+    throw error;
+  }
   // 有意不在这里校验 token 能否解密：本地取不到 at-rest 密钥 ≠ 宿主读不懂这份备份。
   // 加上「token 必须可解」前置检查，会让取钥失败期间连账号切换都做不了。
   // 真正需要明文 token 的操作（发起会话、签到、刷新、导出）各自在取用处报错。
   const target = resolveAuthTarget(dataDir, uid, json);
   if (!target) throw new Error('未找到该账号已记录的登录文件名 拒绝猜测写入目标');
+  // 同账号的登录位若已经在用一份更新/不同的凭据（宿主刚刷新换发、或 CLI 持有新链），
+  // 旧备份覆盖回去会让刚轮换的 refresh token 当场作废并触发复用检测吊销整链。
+  try {
+    if (fs.existsSync(target)) {
+      const live = wdCompatDecryptAuthJson(JSON.parse(fs.readFileSync(target, 'utf8')));
+      const liveAcct = live && (live.account || (Array.isArray(live.accounts) && live.accounts[0]));
+      if (liveAcct && accountIdentity(liveAcct) === uid) {
+        const liveAuth = live.auth && typeof live.auth === 'object' ? live.auth : {};
+        const backupAuth = json.auth && typeof json.auth === 'object' ? json.auth : {};
+        if (!switchCredentialSame(liveAuth, backupAuth) && switchAuthNewer(liveAuth, backupAuth)) {
+          const error = new Error('当前登录位已在使用该账号的更新凭据 已取消用旧备份覆盖');
+          error.code = 'ACCOUNT_CREDENTIAL_CONFLICT';
+          throw error;
+        }
+      }
+    }
+  } catch (error) {
+    if (error && error.code === 'ACCOUNT_CREDENTIAL_CONFLICT') throw error;
+  }
   const tmp = target + '.wbswitch.tmp';
   try {
     fs.writeFileSync(tmp, raw, { mode: 0o600 });
@@ -3648,6 +3812,8 @@ module.exports = {
   getAccountOrder,
   setAccountOrder,
   setAccountNote,
+  normalizeSyncPreferences,
+  applyAccountNotes,
   AUTH_FILE,
   authDir,
   safeAuthFileName,

@@ -8,7 +8,9 @@
 //   2. 子目录里的 `*.test.js` 会被 glob 静默跳过，等于假覆盖，禁止；
 //   3. `scripts/test/` 之外出现 `*.test.js` 永远不会被执行，禁止；
 //   4. `.gitignore` 必须继续挡掉非测试文件与临时脚本前缀，否则一次性
-//      诊断脚本会被顺手提交进来。
+//      诊断脚本会被顺手提交进来；
+//   5. 禁止按问题编号命名（issue-117-*.test.js 等），测试按模块或行为命名；
+//   6. 单个测试文件不得超过 MAX_TEST_LINES 行，防止测试文件无限膨胀。
 //
 // 用法：
 //   node scripts/check-test-inventory.js [--json]
@@ -21,7 +23,9 @@ const path = require('path');
 const ROOT = path.resolve(__dirname, '..');
 const TEST_DIR = 'scripts/test';
 const FIXTURES = `${TEST_DIR}/fixtures`;
-const PRUNE = new Set(['.git', 'node_modules', 'release', 'dist', 'scripts/runtime', 'scratch', 'tmp']);
+// 仅跳过不参与入库检查的目录；不再按名字跳过 tmp，否则 scripts/tmp/*.test.js
+// 与 scripts/test/fixtures/tmp/*.test.js 会被静默放行（CI glob 抓不到子目录测试）。
+const PRUNE = new Set(['.git', 'node_modules', 'release', 'dist', 'scratch']);
 const REQUIRED_IGNORE = [
   'scripts/test/*',
   '!scripts/test/*.test.js',
@@ -29,12 +33,23 @@ const REQUIRED_IGNORE = [
   '!scripts/test/fixtures/**',
 ];
 const REQUIRED_TEMP_PREFIXES = ['scripts/tmp-*', 'scripts/diag-*', 'scripts/measure-*'];
+const MAX_TEST_LINES = 400;
+const FORBIDDEN_TEST_NAME_PATTERN = /(^|[-_.])(issue|bug|fix|pr|gh)[-_]?\d+/i;
+
+function countLines(text) {
+  // Node 把裸 \r 也当行终止符，只归一 \r\n 会让 401 行裸 \r 文件绕过 400 行上限。
+  const lines = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines.length;
+}
 
 function listFiles(dir = '', out = []) {
   const abs = path.join(ROOT, dir);
   if (!fs.existsSync(abs)) return out;
   for (const entry of fs.readdirSync(abs, { withFileTypes: true })) {
-    if (entry.name.startsWith('.') && entry.name !== '.gitignore') continue;
+    // 仓库顶层的点目录（.workbuddy/.cache/.trae 等）是本地数据，不参与扫描；
+    // scripts/ 下的点文件必须纳入检测，否则 .hidden.test.js 可绕过门禁。
+    if (!dir && entry.name.startsWith('.')) continue;
     if (PRUNE.has(entry.name)) continue;
     const rel = dir ? `${dir}/${entry.name}` : entry.name;
     if (entry.isDirectory()) {
@@ -67,7 +82,7 @@ function checkTestInventory() {
     if (inner === null) {
       errors.push(
         `${rel}: 不在 scripts/test/ 顶层，CI 与 pre-push 的 glob 抓不到，永远不会被执行；` +
-        `请移到 scripts/test/ 顶层或删除`
+        `必要的行为测试请移到 scripts/test/ 顶层，过程性临时测试请放 release/.cache/tmp/ 或 tmp/ 并删除`
       );
       continue;
     }
@@ -77,6 +92,21 @@ function checkTestInventory() {
       );
       continue;
     }
+    if (path.basename(rel).startsWith('.')) {
+      errors.push(`${rel}: scripts/test/ 顶层禁止隐藏测试文件，点文件会绕过清单与 glob`);
+      continue;
+    }
+    if (FORBIDDEN_TEST_NAME_PATTERN.test(path.basename(rel))) {
+      errors.push(
+        `${rel}: 禁止按问题编号命名测试文件；请并入对应模块或行为测试，或改用行为名`
+      );
+    }
+    const lines = countLines(fs.readFileSync(path.join(ROOT, rel), 'utf8'));
+    if (lines > MAX_TEST_LINES) {
+      errors.push(
+        `${rel}: ${lines} 行，超过单文件 ${MAX_TEST_LINES} 行上限；请删除低价值断言或压缩为行为测试`
+      );
+    }
     testsInDir.push(rel);
   }
 
@@ -84,8 +114,11 @@ function checkTestInventory() {
   const testAbs = path.join(ROOT, TEST_DIR);
   if (fs.existsSync(testAbs)) {
     for (const entry of fs.readdirSync(testAbs, { withFileTypes: true })) {
-      if (entry.name.startsWith('.')) continue;
       const rel = `${TEST_DIR}/${entry.name}`;
+      if (entry.name.startsWith('.')) {
+        errors.push(`${rel}: scripts/test/ 下不允许隐藏文件或目录，会被 glob 或清单漏掉`);
+        continue;
+      }
       if (entry.isDirectory()) {
         if (rel !== FIXTURES) {
           errors.push(`${rel}: scripts/test/ 下不允许出现子目录（除 fixtures/），否则测试会被 glob 漏掉`);
@@ -171,4 +204,12 @@ function main(argv = process.argv.slice(2)) {
 
 if (require.main === module) process.exitCode = main();
 
-module.exports = { checkTestInventory, TEST_DIR, FIXTURES, REQUIRED_IGNORE, REQUIRED_TEMP_PREFIXES };
+module.exports = {
+  checkTestInventory,
+  TEST_DIR,
+  FIXTURES,
+  REQUIRED_IGNORE,
+  REQUIRED_TEMP_PREFIXES,
+  MAX_TEST_LINES,
+  FORBIDDEN_TEST_NAME_PATTERN,
+};

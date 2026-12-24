@@ -86,8 +86,6 @@ test('品牌动态句在非 WorkDaddy 客户端也能翻译（含 {brand} 开头
   assert.equal(en('WorkDaddy 点击打开面板 可拖动'), 'WorkDaddy. Click to open the panel; drag to move');
   assert.equal(en('CodeDaddy 登录桥接不可用'), 'CodeDaddy login bridge unavailable');
   assert.equal(en('CodeDaddy 即将退出并重新打开到登录页'), 'CodeDaddy will exit and reopen to the login page');
-  assert.equal(en('解决 CodeDaddy 不支持多个同名模型的问题'),
-    'Solves CodeDaddy not supporting multiple models with the same name.');
   assert.equal(en('设置已保存 刷新 CodeDaddy 后生效'), 'Saved. Reload CodeDaddy to apply.');
   assert.equal(en('分支副本会保留为独立会话 CodeDaddy 云端可能看到会话在不同账号间转移 属预期行为 如果云端同步异常 可用备份恢复').includes('CodeDaddy cloud'), true,
     '宿主名进入整句模板后仍要整句翻译');

@@ -6,7 +6,7 @@
 
 - **仓库**：[M87shaonv/workdaddy-M87](https://github.com/M87shaonv/workdaddy-M87)
 - **镜像**：[M87monster/workdaddy-M87](https://gitee.com/M87monster/workdaddy-M87)
-- 当前版本：`5.2.0.17`，`DAEMON_BUILD_ID = release-5.2.0.17-official-space-groups`
+- 当前版本：`5.2.0.18`，`DAEMON_BUILD_ID = release-5.2.0.18-official-space-groups`
 - **产品标识**：WorkDaddy 为 `workbuddy-cn`，WorkDaddy AI 为 `workbuddy-ai`，CodeDaddy CN 为 `codebuddy-cn`，CodeDaddy 为 `codebuddy-intl`
 - **适配客户端**：WorkBuddy、WorkBuddy AI、WorkBuddy Code CN（IDE 1.122.1 / genie 5.1.0）、WorkBuddy Code
 - **支持平台**：Windows 10/11、macOS 11+、Linux amd64 / arm64
@@ -22,7 +22,6 @@
 | **增强功能** | 免打扰五开关、会话续写、灵感暂存、消息索引、快捷短语、自定义图标与悬浮机器人 |
 | **主题与界面** | WorkDaddy 支持主题接管、壁纸、六套主题样式与低负载模式，CodeDaddy 跟随宿主主题；Windows 客户端支持关闭后台节流，WorkBuddy AI 支持软件渲染开关；支持中英文切换 |
 | **会话指标与 daddy 小窗** | 展示本轮 Token、积分、速度与耗时，展开可看会话汇总与模型明细；液面计展示上下文占用，并支持滑条调节与模型选择 |
-| **模型管理** | 支持手动导入模型配置、从 CC Switch 读取导入与批量管理，导入模型可在模型选择处使用 |
 | **睡眠与存储** | 支持允许睡眠、持续禁止睡眠、会话结束后自动睡眠；存储占用统计临时文件、日志、备份与客户端数据，清理前先预览确认 |
 | **自动更新** | GitHub 与 Gitee 双源检查更新，按发布清单选择对应产品的安装包并校验 SHA-256；任意版本号递增（含补丁号）都会触发更新，启动时自动检查，也可在关于页手动检查 |
 
@@ -110,15 +109,17 @@ daddy 小窗（深色 / 浅色）：
 
 - **本机通信**：面板通过本机回环地址与客户端通信，不修改官方安装包
 - **本地存储**：账号、会话、配置与备份仅保存在本机数据目录，不上传云端
-- **加密备份**：账号备份为加密文件；界面不显示账户积分，限额后的额度为估算值
+- **加密备份**：账号导出文件包含登录凭据，请妥善保存；界面不显示账户积分，限额后的额度为估算值
 - **使用风险**：免打扰、自动签到、自动切换账号等能力会代替用户执行部分操作，请自行评估使用风险并遵守相关服务条款
 
 ## 常见问题
 
 - **Windows 提示已保护你的电脑或安全软件报毒**：安装包未签名，确认来自发布页并核对 `SHA256SUMS.txt` 后继续运行，或自行构建
 - **macOS 提示应用已损坏**：按安装说明执行 `xattr` 命令
-- **账号显示身份过期或出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，在账号页切换到其它有效账号，或点击登录新账号重新授权；同一账号请在每个产品分别登录一次，不要跨产品复制登录文件
-- **换电脑如何迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或导出并导入加密账号备份
+- **账号显示身份过期或出现 401 Authentication required 错误 3004**：当前账号凭据过期或被吊销，请重新登录该账号；同一账号在每个产品分别登录一次，两台设备不要共用同一份导出，否则可能整条登录链被吊销
+- **导出账号怎么选**：迁移导出包含登录凭据，换电脑或重装用，导入后请在旧设备删除或停用这些账号；导出设置不含登录凭据，可同步账号备注、自动续期、语言与悬浮偏好、账号脱敏和背景外观到多台设备
+- **换电脑如何迁移**：退出客户端与 WorkDaddy 后复制对应产品数据目录，或旧设备迁移导出、新设备导入并停用旧设备账号
+- **两台电脑如何同时使用同一批账号**：每台设备各自官方登录，不要共用迁移导出；自动签到与自动化任务只在一台设备开启，积分与云端会话跟随账号共享
 - **四个产品可以同时安装吗**：可以，数据目录相互独立；国内版与国际版登录互不通用，各产品账号池独立，同一官方账号需在每个产品分别登录一次
 - **WorkBuddy AI 国际版能自动领每日积分吗**：可以。国际版已上线每日签到领积分
 - **会与其它注入插件冲突吗**：agy-capsule 面向 Antigravity，可以同时安装；不建议与 wb-capsule 同装，它会接管 `.cr-model-selector` 导致自动选模型失效
@@ -133,7 +134,7 @@ daddy 小窗（深色 / 浅色）：
 
 ## 许可与声明
 
-项目沿用 **GNU Affero General Public License v3.0 or later** 许可，原始许可与版权声明见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)，AGPL 全文见 [LICENSE.AGPL-3.0.txt](LICENSE.AGPL-3.0.txt)。界面指标参考 agy-capsule、wb-capsule 等开源项目，详情见 [NOTICE](NOTICE)。
+项目沿用 **GNU Affero General Public License v3.0 or later** 许可，AGPL 全文见 [LICENSE](LICENSE) 与 [LICENSE.AGPL-3.0.txt](LICENSE.AGPL-3.0.txt)，原上游许可声明与第三方归属见 [NOTICE](NOTICE)。界面指标参考 agy-capsule、wb-capsule 等开源项目，详情见 [NOTICE](NOTICE)。
 
 本项目为非商业开源项目，安装包与源码免费提供，不销售安装包或商业授权。与官方无隶属关系，相关商标与资源归其权利人所有，请自行评估使用风险并遵守服务条款。
 
@@ -163,7 +164,7 @@ node --test --test-timeout=120000 scripts/test/*.test.js
 
 ```powershell
 powershell -File scripts/build-windows-native.ps1
-powershell -File scripts/build-win-release.ps1 -Version 5.2.0.17
+powershell -File scripts/build-win-release.ps1 -Version 5.2.0.18
 ```
 
 **单产品与其它平台构建**：

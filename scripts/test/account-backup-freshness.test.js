@@ -1,7 +1,7 @@
 'use strict';
 
-// Issue #96 回归：保活刷新写入的新凭据不能被旧的原生登录文件覆盖；
-// 原生会话短暂读空时也不能删除登录文件（否则后续备份全部失败）。
+// 备份新鲜度：保活刷新写入的新凭据不能被旧原生登录文件覆盖；
+// 原生会话短暂读空或宿主退出时删除/报错会丢登录态，必须静默保留。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -18,6 +18,8 @@ function readSource(...segments) {
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n');
 }
+
+const daemonSource = readSource('daemon.js');
 
 function extract(source, startMarker, endMarker) {
   const start = source.indexOf(startMarker);
@@ -101,9 +103,45 @@ process.stdout.write(JSON.stringify({ kept, updated, protectedRefresh }));
   assert.equal(output.protectedRefresh.intact, true, '丢失 refreshToken 的旧登录文件不能覆盖可用备份');
 });
 
+test('有效 .logged-out 标记屏蔽残留登录文件：不解析成当前账号，移除标记后恢复', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workdaddy-logout-marker-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const script = `
+const fs = require('node:fs');
+const path = require('node:path');
+const lib = require(${JSON.stringify(libPath)});
+const authFile = process.env.WBSWITCH_AUTH_FILE;
+fs.mkdirSync(path.dirname(authFile), { recursive: true });
+fs.writeFileSync(authFile, JSON.stringify({ account: { uid: 'ghost', nickname: 'g', lastLogin: true }, auth: { accessToken: 'a', refreshToken: 'r', domain: 'https://www.workbuddy.cn' } }));
+const marker = authFile + '.logged-out';
+fs.writeFileSync(marker, 'logged-out');
+const future = new Date(Date.now() + 5000);
+fs.utimesSync(marker, future, future);
+const r1 = lib.resolveCurrentAuth();
+const l1 = lib.listAuthRecords();
+fs.unlinkSync(marker);
+const r2 = lib.resolveCurrentAuth();
+const l2 = lib.listAuthRecords();
+process.stdout.write(JSON.stringify({ r1: { record: !!r1.record }, l1: l1.length, r2: { record: !!r2.record, uid: r2.record && r2.record.uid }, l2: l2.length }));
+`;
+  const authFile = path.join(root, 'auth', 'workbuddy-desktop.info');
+  const dataDir = path.join(root, 'data');
+  const run = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, WBSWITCH_AUTH_FILE: authFile, WBSWITCH_DATA_DIR: dataDir, WBSWITCH_PROFILE: 'workbuddy-cn' },
+    encoding: 'utf8',
+  });
+  assert.equal(run.status, 0, run.stderr || run.stdout);
+  const out = JSON.parse(run.stdout);
+  assert.equal(out.r1.record, false, '退出标记生效时不能解析出当前账号');
+  assert.equal(out.l1, 0, '残留旧文件不能作为登录记录');
+  assert.equal(out.r2.record, true);
+  assert.equal(out.r2.uid, 'ghost');
+  assert.equal(out.l2, 1);
+});
+
 test('原生会话暂不可读时保留登录文件，只有显式退出才删除', async (t) => {
   const block = extract(
-    readSource('daemon.js'),
+    daemonSource,
     'function syncCodeBuddyAuth() {',
     '// renderer 里的账号由官方 SDK 提供'
   );
@@ -148,4 +186,37 @@ test('原生会话暂不可读时保留登录文件，只有显式退出才删�
   const removed = await runSync('{"account":{"uid":"user-a"},"auth":{"accessToken":"t"}}', { explicitLogout: true });
   assert.equal(removed.result, null);
   assert.equal(fs.existsSync(removed.authFile), false, '显式退出必须清空登录文件');
+});
+
+test('宿主退出或写盘瞬间没有登录文件时静默等待，不反复刷失败日志', async () => {
+  const block = extract(daemonSource, 'function scheduleBackup(reason) {', '// 兜底：登录文件本身变化');
+  const logs = [];
+  const sandbox = {
+    BACKUP_DEBOUNCE: 0,
+    backupTimer: null,
+    DATA_DIR: 'C:/data',
+    PROFILE: { capabilities: {} },
+    setTimeout: (fn) => { Promise.resolve().then(fn); return 1; },
+    clearTimeout: () => {},
+    invalidateCurrentAccountCache: () => {},
+    syncActiveAuthFile: () => {},
+    codeBuddyNative: null,
+    repairFlatCredentialFile: () => false,
+    backupCurrent: () => { throw new Error('未找到有效的登录信息文件'); },
+    currentAccount: () => null,
+    log: (line) => logs.push(String(line)),
+    sharedSessionPoolEnabled: () => false,
+    migrateSharedPoolOwnership: async () => {},
+    syncSessionPins: async () => {},
+    noteAccountSwitchWatermark: () => {},
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(block + '\nthis.scheduleBackup = scheduleBackup;', sandbox);
+  sandbox.scheduleBackup('auth-directory-change');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  sandbox.scheduleBackup('file-change');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(logs.length, 1, '连续没有登录文件时只提示一次');
+  assert.match(logs[0], /登录文件暂不可用/);
+  assert.equal(logs.some((line) => /触发备份失败/.test(line)), false, '宿主未登录不是备份失败');
 });

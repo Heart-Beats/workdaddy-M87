@@ -197,7 +197,10 @@ const OFFICIAL_PROFILE_DEFAULTS = {
     binaryNames: ['WorkBuddy.exe', 'WorkBuddy-app.exe'],
     dataDirName: '.workbuddy',
     authName: 'workbuddy-desktop.info',
-    apiHost: 'https://www.codebuddy.cn',
+    // 官方 WorkBuddy 5.13 生产端点为 www.workbuddy.cn（与 auth.domain / 宿主刷新域一致），
+    // www.codebuddy.cn 只是旧版 CodeBuddy 域名：拿 workbuddy.cn 签发的 token 打 codebuddy.cn
+    // 会被网关判 401，进而触发误判吊销与强制换发风暴（issue #117）。
+    apiHost: 'https://www.workbuddy.cn',
     targetHints: ['workbuddy'],
     cdpPort: 9222,
   },
@@ -255,8 +258,42 @@ function compareInstallVersions(a, b) {
   return 0;
 }
 
+function resolveInstallVersionFromPath(binary) {
+  const segments = clean(binary).split(/[\\/]+/).filter(Boolean);
+  for (let index = segments.length - 2; index >= 0; index -= 1) {
+    if (segments[index].toLowerCase() !== 'versions') continue;
+    const fromPath = parseInstallVersion(segments[index + 1]);
+    if (fromPath) return fromPath;
+  }
+  return '';
+}
+
+// 读取单个版本目录的安装信息：目录名、清单里的版本号与生成时间、目录修改时间。
+function describeInstallVersionDir(versionsDir, dir, fsImpl, pathApi) {
+  let manifestVersion = '';
+  let generatedAt = 0;
+  try {
+    const manifest = JSON.parse(fsImpl.readFileSync(
+      pathApi.join(versionsDir, dir, 'resources', 'install-manifest.json'), 'utf8'
+    ));
+    manifestVersion = parseInstallVersion(manifest && (manifest.appVersion || manifest.version));
+    const parsed = Date.parse(manifest && manifest.generatedAt);
+    if (Number.isFinite(parsed)) generatedAt = parsed;
+  } catch (_) { /* 清单不可读时退回版本目录名 */ }
+  let modifiedAt = 0;
+  try {
+    if (typeof fsImpl.statSync === 'function') {
+      modifiedAt = Number(fsImpl.statSync(pathApi.join(versionsDir, dir)).mtimeMs) || 0;
+    }
+  } catch (_) {}
+  return { dir, version: dir, manifestVersion: manifestVersion || dir, generatedAt, modifiedAt };
+}
+
 // 官方安装更新后版本落在 versions/<版本>/ 实体目录与 resources/install-manifest.json，
 // 安装根启动桩的文件版本不会跟着变。记录里的版本必须取实际安装版本，不能沿启动桩。
+// 多个版本目录并存（更新回滚、手动降级、上次更新残留）时不能简单取版本号最大：
+// 优先认调用方给出的实际运行版本，其次取安装清单 generatedAt 最新的目录，
+// 再其次取目录修改时间最新的目录，都没有时间信息才退回版本号最大。
 function resolveOfficialInstallVersion(binary, options = {}) {
   const platform = options.platform || process.platform;
   const pathApi = platformPath(platform);
@@ -264,34 +301,50 @@ function resolveOfficialInstallVersion(binary, options = {}) {
   const text = clean(binary);
   if (!text) return '';
   // 可执行文件本身就在 versions/<版本>/ 下时，路径段就是实际版本。
-  const segments = text.split(/[\\/]+/).filter(Boolean);
-  for (let index = segments.length - 2; index >= 0; index -= 1) {
-    if (segments[index].toLowerCase() !== 'versions') continue;
-    const fromPath = parseInstallVersion(segments[index + 1]);
-    if (fromPath) return fromPath;
-  }
+  const fromPath = resolveInstallVersionFromPath(text);
+  if (fromPath) return fromPath;
   const versionsDir = pathApi.join(pathApi.dirname(text), 'versions');
   let entries = [];
   try { entries = fsImpl.readdirSync(versionsDir, { withFileTypes: true }); } catch (_) { return ''; }
-  const versions = (Array.isArray(entries) ? entries : [])
-    .filter((entry) => {
-      if (typeof entry === 'string') return true;
-      if (!entry || typeof entry.name !== 'string') return false;
-      return typeof entry.isDirectory === 'function' ? entry.isDirectory() : true;
-    })
-    .map((entry) => parseInstallVersion(typeof entry === 'string' ? entry : entry.name))
-    .filter(Boolean)
-    .sort(compareInstallVersions);
-  if (!versions.length) return '';
-  const latestDir = versions[versions.length - 1];
-  try {
-    const manifest = JSON.parse(fsImpl.readFileSync(
-      pathApi.join(versionsDir, latestDir, 'resources', 'install-manifest.json'), 'utf8'
-    ));
-    const manifestVersion = parseInstallVersion(manifest && (manifest.appVersion || manifest.version));
-    if (manifestVersion) return manifestVersion;
-  } catch (_) { /* 清单不可读时退回版本目录名 */ }
-  return latestDir;
+  const seen = new Set();
+  const candidates = [];
+  for (const entry of (Array.isArray(entries) ? entries : [])) {
+    if (typeof entry !== 'string') {
+      if (!entry || typeof entry.name !== 'string') continue;
+      if (typeof entry.isDirectory === 'function' && !entry.isDirectory()) continue;
+    }
+    const dir = typeof entry === 'string' ? entry : entry.name;
+    const version = parseInstallVersion(dir);
+    if (!version || seen.has(version)) continue;
+    seen.add(version);
+    candidates.push(describeInstallVersionDir(versionsDir, dir, fsImpl, pathApi));
+  }
+  if (!candidates.length) return '';
+  const pickVersion = (candidate) => candidate.manifestVersion || candidate.dir;
+  // 1) 调用方已知运行中的版本或可执行文件路径时，优先认实际运行的那份。
+  const runningVersion = parseInstallVersion(options.runningVersion) ||
+    resolveInstallVersionFromPath(options.runningBinary);
+  if (runningVersion) {
+    const running = candidates.find((candidate) => compareInstallVersions(candidate.version, runningVersion) === 0);
+    if (running) return pickVersion(running);
+  }
+  // 2) 安装清单里的 generatedAt 最新，代表最近一次实际安装。
+  const dated = candidates.filter((candidate) => candidate.generatedAt > 0);
+  if (dated.length) {
+    const newest = dated.slice().sort((left, right) =>
+      (right.generatedAt - left.generatedAt) || compareInstallVersions(right.version, left.version))[0];
+    return pickVersion(newest);
+  }
+  // 3) 没有安装清单时间时取目录修改时间最新；修改时间相同按版本号大者优先。
+  const modified = candidates.filter((candidate) => candidate.modifiedAt > 0);
+  if (modified.length) {
+    const newest = modified.slice().sort((left, right) =>
+      (right.modifiedAt - left.modifiedAt) || compareInstallVersions(right.version, left.version))[0];
+    return pickVersion(newest);
+  }
+  // 4) 没有任何时间信息时才退回版本号最大。
+  const latest = candidates.slice().sort((left, right) => compareInstallVersions(left.version, right.version));
+  return pickVersion(latest[latest.length - 1]);
 }
 
 // 官方进程名同时覆盖安装根启动桩与 versions/<版本>/ 下的 Electron 实体进程，
@@ -329,7 +382,12 @@ function refreshOfficialTargetFields(target, options = {}) {
   const next = { ...target };
   let changed = false;
   if (!options.skipVersion) {
-    const actualVersion = resolveOfficialInstallVersion(binary, { platform, fs: options.fs });
+    const actualVersion = resolveOfficialInstallVersion(binary, {
+      platform,
+      fs: options.fs,
+      runningBinary: options.runningBinary,
+      runningVersion: options.runningVersion,
+    });
     if (actualVersion && actualVersion !== clean(target.version)) {
       next.version = actualVersion;
       changed = true;
@@ -344,6 +402,13 @@ function refreshOfficialTargetFields(target, options = {}) {
   if (expectedNames.length && currentKey !== expectedKey) {
     next.processNames = expectedNames;
     delete next.processName;
+    changed = true;
+  }
+  // 旧版本把 WorkBuddy CN 的官方 API host 写成了 codebuddy.cn：运行时已按 profile 使用
+  // workbuddy.cn，持久化记录也同步迁移，避免诊断/安装器继续展示旧域名。
+  const expectedApiHost = officialProfileDefaults(profileId).apiHost;
+  if (expectedApiHost && clean(target.apiHost) !== expectedApiHost) {
+    next.apiHost = expectedApiHost;
     changed = true;
   }
   return changed ? next : null;
@@ -627,7 +692,7 @@ function buildOfficialTargetFromBinary(options = {}) {
 
 function readWorkBuddyTarget({
   dataDir, profileId, env = process.env, platform = process.platform,
-  home, localAppData, xdgDataHome,
+  home, localAppData, xdgDataHome, runningBinary, runningVersion,
 } = {}) {
   const envBinary = clean(env.WBSWITCH_WORKBUDDY_BIN);
   const envVersion = clean(env.WBSWITCH_WORKBUDDY_VERSION);
@@ -649,7 +714,7 @@ function readWorkBuddyTarget({
     // 官方目标记录与自更新后的实际安装对齐；环境变量覆盖不是持久配置，不据此改写文件。
     // 一致时返回 null，不重复写盘。
     const envOverride = !!(envBinary || envVersion);
-    const refreshed = envOverride ? null : refreshOfficialTargetFields(healedTarget, { platform });
+    const refreshed = envOverride ? null : refreshOfficialTargetFields(healedTarget, { platform, runningBinary, runningVersion });
     const persisted = refreshed ? { ...healedTarget, ...refreshed } : healedTarget;
     // 环境变量只覆盖本次读取结果；写回磁盘的 persisted 始终只来自文件本身。
     const merged = { ...persisted };

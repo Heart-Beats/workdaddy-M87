@@ -4,10 +4,19 @@
 function assertAccountRequestUrl(url, apiHost) {
   const base = new URL(apiHost);
   const allowed = new Set([base.origin]);
-  if (base.hostname === 'www.codebuddy.cn') {
+  // 国内版新旧登录域（workbuddy.cn / codebuddy.cn）与海外版（workbuddy.ai / codebuddy.ai）
+  // 互为同产品官方域名：token 签发域可能是其中任意一个，不能只按单一 apiHost 放行。
+  if (/(^|\.)(workbuddy|codebuddy)\.cn$/.test(base.hostname)) {
     allowed.add('https://www.workbuddy.cn');
     allowed.add('https://workbuddy.cn');
+    allowed.add('https://www.codebuddy.cn');
     allowed.add('https://codebuddy.cn');
+  }
+  if (/(^|\.)(workbuddy|codebuddy)\.ai$/.test(base.hostname)) {
+    allowed.add('https://www.workbuddy.ai');
+    allowed.add('https://workbuddy.ai');
+    allowed.add('https://www.codebuddy.ai');
+    allowed.add('https://codebuddy.ai');
   }
   if (url.protocol !== 'https:' || url.username || url.password || !allowed.has(url.origin)) {
     throw new Error('账号请求仅允许当前客户端的官方 HTTPS 接口');

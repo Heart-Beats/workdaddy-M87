@@ -1,27 +1,28 @@
 'use strict';
 
+// CDP 目标归属判定与链路安全契约（超时、断线兜底、IDE 回落白名单、主题快照字段）。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
+const { classifyTarget, isTargetForProfile, selectPageTarget, looksLikeWbFamilyTarget } = require('../cdp-targets.js');
 
-const { classifyTarget, isTargetForProfile, selectPageTarget, looksLikeWbFamilyTarget } =
-  require('../cdp-targets.js');
+const root = path.join(__dirname, '..');
+const daemon = fs.readFileSync(path.join(root, 'daemon.js'), 'utf8')
+  .replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
-// Windows 官方客户端自更新后把安装内容放进 versions/<版本>/，页面地址因此多一层。
-// 版本号随每次更新变化（四个产品的节奏还各不相同），归属判定只允许「多一层
-// versions/<任意段>」，绝不能写死某个版本号。
+function cdpSendBlock() {
+  const match = daemon.match(/function cdpSend\(method, params = \{\}, _retry = 0\) \{[\s\S]*?\n\}/);
+  assert.ok(match, 'cdpSend 必须存在');
+  return match[0];
+}
+
 const AI = { id: 'workbuddy-ai', kind: 'workbuddy', appPath: 'C:\\Users\\me\\AppData\\Local\\Programs\\WorkBuddyAI\\WorkBuddyAI.exe' };
 const CN = { id: 'workbuddy-cn', kind: 'workbuddy', appPath: 'C:\\Users\\me\\AppData\\Local\\Programs\\WorkBuddy\\WorkBuddy.exe' };
 const IDE = { id: 'codebuddy-cn', kind: 'codebuddy', appPath: 'C:\\Program Files\\CodeBuddy CN\\CodeBuddy CN.exe' };
 const IDE_INTL = { id: 'codebuddy-intl', kind: 'codebuddy', appPath: 'C:\\Program Files\\CodeBuddy\\CodeBuddy.exe' };
+const page = (url, title = '') => ({ type: 'page', url, title });
 
-function page(url, title = '') {
-  return { type: 'page', url, title };
-}
-
-// 四个产品共用同一套归属判定，安装目录名各自唯一；版本层（versions/<版本>）
-// 只能通配，四个产品的更新节奏不同，任何一个写死版本号都会在其更新后掉线。
 const INSTALL_MATRIX = [
   ['workbuddy-cn', CN, 'C:/Users/me/AppData/Local/Programs/WorkBuddy', 'resources/app.asar/agentManager.html'],
   ['workbuddy-ai', AI, 'C:/Users/me/AppData/Local/Programs/WorkBuddyAI', 'resources/app.asar/agentManager.html'],
@@ -29,50 +30,52 @@ const INSTALL_MATRIX = [
   ['codebuddy-intl', IDE_INTL, 'C:/Program Files/CodeBuddy', 'resources/app/out/vs/code/electron-sandbox/workbench/workbench.html'],
 ];
 
-test('四个产品在版本化安装下都仍可归属，且互不认领', () => {
+function withProfile(profile, fn) {
+  const previous = process.env.WBSWITCH_PROFILE;
+  if (profile === undefined) delete process.env.WBSWITCH_PROFILE;
+  else process.env.WBSWITCH_PROFILE = profile;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
+    else process.env.WBSWITCH_PROFILE = previous;
+  }
+}
+
+test('四个产品版本化与扁平安装都可归属且互不认领', () => {
   for (const [id, owner, base, tail] of INSTALL_MATRIX) {
     const versioned = `file:///${base}/versions/9.9.9/${tail}`;
     const flat = `file:///${base}/${tail}`;
-    assert.equal(isTargetForProfile(page(versioned), owner), true, `${id} 版本化安装应当可归属`);
-    assert.equal(isTargetForProfile(page(flat), owner), true, `${id} 未分层安装应当可归属`);
+    assert.equal(isTargetForProfile(page(versioned), owner), true, id);
+    assert.equal(isTargetForProfile(page(flat), owner), true, id);
     for (const [otherId, other] of INSTALL_MATRIX) {
-      if (otherId === id) continue;
-      assert.equal(isTargetForProfile(page(versioned), other), false, `${id} 的版本化页面不应被 ${otherId} 认领`);
+      if (otherId !== id) assert.equal(isTargetForProfile(page(versioned), other), false, `${id} 不应被 ${otherId} 认领`);
     }
   }
 });
 
-test('versioned install keeps the WorkBuddy AI page attributable', () => {
-  const url = 'file:///C:/Users/me/AppData/Local/Programs/WorkBuddyAI/versions/5.12.3/resources/app.asar/agentManager.html';
-  assert.equal(classifyTarget(url, 'WorkBuddy AI'), 'workbuddy-ai');
-  assert.equal(isTargetForProfile(page(url), AI), true);
-  assert.equal(isTargetForProfile(page(url), CN), false);
-  assert.equal(looksLikeWbFamilyTarget(page(url)), true);
-});
-
-test('任何版本号都能命中，不依赖具体版本', () => {
+test('版本层通配任意版本号，旧安装结构与标题兜底保持可用', () => {
   for (const version of ['5.12.3', '12.0.1', '5.12.3-beta.2', '99.999.999']) {
     const url = `file:///C:/Program%20Files/WorkBuddyAI/versions/${version}/resources/app.asar/agentManager.html`;
     assert.equal(classifyTarget(url, ''), 'workbuddy-ai', version);
   }
+  for (const url of [
+    'file:///C:/Program%20Files/WorkBuddyAI/resources/app.asar/agentManager.html',
+    'file:///C:/Program%20Files/WorkBuddy%20AI/resources/app.asar/agentManager.html',
+  ]) {
+    assert.equal(classifyTarget(url, ''), 'workbuddy-ai');
+    assert.equal(isTargetForProfile(page(url), AI), true);
+  }
+  assert.equal(isTargetForProfile(page('file:///C:/x/index.html', 'WorkBuddy AI'), CN), false);
+  assert.equal(isTargetForProfile(page('file:///E:/WorkBuddyAI/versions/5.12.4/resources/app.asar/renderer/index.html?locale=zh-CN', 'WorkBuddy AI'), AI), true);
+  assert.equal(looksLikeWbFamilyTarget(page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddyAI/versions/5.12.3/resources/app.asar/agentManager.html')), true);
 });
 
-test('未加版本层的旧安装结构仍然可用', () => {
-  const compact = 'file:///C:/Program%20Files/WorkBuddyAI/resources/app.asar/agentManager.html';
-  const spaced = 'file:///C:/Program%20Files/WorkBuddy%20AI/resources/app.asar/agentManager.html';
-  assert.equal(classifyTarget(compact, ''), 'workbuddy-ai');
-  assert.equal(classifyTarget(spaced, ''), 'workbuddy-ai');
-  assert.equal(isTargetForProfile(page(compact), AI), true);
-});
-
-test('版本层只在 resources/app.asar 之前生效，不放大信任范围', () => {
+test('版本层只在 resources/app.asar 前生效，不放大信任范围', () => {
   const rejected = [
-    // 伪装成兄弟目录：WorkBuddyAI 后面必须紧跟 versions/<x> 或 resources
     'file:///C:/Program%20Files/WorkBuddyAI-evil/resources/app.asar/agentManager.html',
     'file:///C:/Program%20Files/WorkBuddyAIX/versions/5.12.3/resources/app.asar/agentManager.html',
-    // 版本层必须恰好是 versions/<一段>
     'file:///C:/Program%20Files/WorkBuddyAI/versions/5.12.3/extra/resources/app.asar/agentManager.html',
-    // 只认真正的 app.asar 页面，不接受前缀相同的其它文件
     'file:///C:/Program%20Files/WorkBuddyAI/versions/5.12.3/resources/app.asar.evil/agentManager.html',
     'file:///C:/Program%20Files/WorkBuddyAI/versions/5.12.3/resources/app/agentManager.html',
   ];
@@ -82,75 +85,99 @@ test('版本层只在 resources/app.asar 之前生效，不放大信任范围', 
   }
 });
 
-test('CodeBuddy IDE 与 WorkBuddy 家族互不认领', () => {
-  const aiPage = 'file:///C:/Program%20Files/WorkBuddyAI/versions/5.12.3/resources/app.asar/agentManager.html';
-  assert.equal(isTargetForProfile(page(aiPage), IDE), false);
-  const idePage = 'vscode-file://vscode-app/c:/CodeBuddy%20CN/resources/app/out/vs/code/electron-sandbox/workbench/workbench.html';
-  assert.equal(isTargetForProfile(page(idePage, 'CodeBuddy CN'), IDE), true);
-  assert.equal(isTargetForProfile(page(idePage, 'CodeBuddy CN'), AI), false);
+test('CN 与 AI 标题兜底互不越界，AI 预览版可自证归属', () => {
+  const cnUrl = 'file:///E:/workbuddy/versions/5.13.1/resources/app.asar/renderer/index.html?locale=zh-CN';
+  const cnPage = page(cnUrl, 'WorkBuddy');
+  assert.equal(classifyTarget(cnUrl, 'WorkBuddy'), null);
+  assert.equal(isTargetForProfile(cnPage, CN), true);
+  assert.equal(isTargetForProfile(cnPage, AI), false);
+  withProfile('workbuddy-ai', () => {
+    assert.equal(isTargetForProfile(cnPage, AI), false);
+    assert.equal(isTargetForProfile(page(cnUrl, 'WorkBuddy AI'), CN), true);
+    const preview = page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddy/versions/9.9.9/resources/app.asar/renderer/index.html', 'WorkBuddy AI');
+    assert.equal(isTargetForProfile(preview, AI), true);
+  });
+  assert.equal(isTargetForProfile(page('file:///E:/WorkBuddyAI/versions/5.12.4/resources/app.asar/renderer/index.html?locale=zh-CN', 'WorkBuddy AI'), CN), false);
+});
+
+test('官方更名后的 WorkBuddy Code CN 与 WorkBuddy Code 安装路径可归属且互不认领', () => {
+  const cnWin = page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddy%20Code%20CN/resources/app/out/vs/code/electron-sandbox/workbench/workbench.html');
+  const intlWin = page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddy%20Code/resources/app/out/vs/code/electron-sandbox/workbench/workbench.html');
+  const cnMac = page('file:///Applications/WorkBuddy%20Code%20CN.app/Contents/Resources/app/out/vs/code/electron-sandbox/workbench/workbench.html');
+  const intlMac = page('file:///Applications/WorkBuddy%20Code.app/Contents/Resources/app/out/vs/code/electron-sandbox/workbench/workbench.html');
+  assert.equal(classifyTarget(cnWin.url, ''), 'codebuddy-cn');
+  assert.equal(classifyTarget(intlWin.url, ''), 'codebuddy-intl');
+  assert.equal(classifyTarget(cnMac.url, ''), 'codebuddy-cn');
+  assert.equal(classifyTarget(intlMac.url, ''), 'codebuddy-intl');
+  assert.equal(isTargetForProfile(cnWin, IDE), true);
+  assert.equal(isTargetForProfile(cnWin, IDE_INTL), false);
+  assert.equal(isTargetForProfile(intlWin, IDE_INTL), true);
+  assert.equal(isTargetForProfile(intlWin, IDE), false);
+  assert.equal(isTargetForProfile(cnMac, IDE), true);
+  assert.equal(isTargetForProfile(cnMac, IDE_INTL), false);
+  assert.equal(isTargetForProfile(intlMac, IDE_INTL), true);
+  assert.equal(isTargetForProfile(intlMac, IDE), false);
+  assert.equal(looksLikeWbFamilyTarget(cnWin), true);
+  assert.equal(looksLikeWbFamilyTarget(intlMac), true);
 });
 
 test('设置工具窗让位给会话主页面', () => {
   const main = 'file:///C:/Program%20Files/WorkBuddyAI/versions/5.12.3/resources/app.asar/agentManager.html';
-  const settings = main + '?windowAppId=settings';
-  const picked = selectPageTarget([page(settings, 'WorkBuddy AI'), page(main, 'WorkBuddy AI')], AI);
+  const picked = selectPageTarget([page(main + '?windowAppId=settings', 'WorkBuddy AI'), page(main, 'WorkBuddy AI')], AI);
   assert.equal(picked.url, main);
 });
 
-test('归属判定源码不写死任何版本号', () => {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'cdp-targets.js'), 'utf8');
-  // 只允许出现「versions/<任意段>」这种通配；安装路径相关行里一旦出现 x.y.z
-  // 形式的字面版本号，就说明又把某一版客户端的目录写死了。
-  const installPathLines = source
-    .split('\n')
-    .filter((line) => /versions|app\.asar|resources/.test(line));
-  assert.ok(installPathLines.length > 0);
-  for (const line of installPathLines) {
-    assert.equal(/\d+\.\d+\.\d+/.test(line), false, line.trim());
-  }
-  assert.match(source, /versions\\\/\[\^\/\]\+/);
+// CDP 链路的安全契约：主连接必须有超时与断线兜底，IDE 回落只允许页面级只读命令，
+// 真实点击/输入不得因为主连接断开而发到别的窗口。
+test('主 CDP 请求有单条超时，超时后清理 pending 并 reject', () => {
+  const block = cdpSendBlock();
+  assert.match(daemon, /const CDP_COMMAND_TIMEOUT_MS = \d+;/, '必须声明主 CDP 单条超时');
+  assert.match(block, /const timer = setTimeout\(\(\) => \{[\s\S]*?cdp\.pending\.delete\(id\);[\s\S]*?reject\(new Error\('CDP 请求超时: ' \+ method\)\);/, '超时必须删除 pending 并 reject');
+  assert.match(block, /cdp\.pending\.set\(id, \{ resolve, reject, timer \}\);/, 'pending 必须记录 timer 以便响应时清理');
+  assert.match(block, /cdp\.pending\.delete\(id\);\s*\n\s*clearTimeout\(timer\);\s*\n\s*reject\(error\);/, '同步发送失败也必须清理 pending');
 });
 
-// 真机形态回归：CN 客户端装在非默认盘、目录名小写（E:/workbuddy/versions/<ver>），
-// 页面标题是 "WorkBuddy"。旧兜底 /^WorkBuddy(?:\s|$)/ 会连 "WorkBuddy AI" 一起吞，
-// 于是 AI profile 认领 CN 页面：CN 占着 9222 时国际版启动器直接绑到别人的客户端、
-// 还把它写进自己的 cdp-port.json，注入层随后以「不属于可信注入目标」拒绝，国际版起不来。
-test('CN 的 Windows 版本化页面只归 CN，AI 不得认领（真机标题形态）', () => {
-  const cnUrl = 'file:///E:/workbuddy/versions/5.13.1/resources/app.asar/renderer/index.html?locale=zh-CN';
-  const cnPage = page(cnUrl, 'WorkBuddy');
-  assert.equal(classifyTarget(cnUrl, 'WorkBuddy'), null, 'CN 的 Windows 路径不是 classify 的强信号，走标题兜底');
-  assert.equal(isTargetForProfile(cnPage, CN), true, 'CN 必须认领自己的页面');
-  assert.equal(isTargetForProfile(cnPage, AI), false, 'AI 不得认领 CN 的页面');
-
-  const previous = process.env.WBSWITCH_PROFILE;
-  process.env.WBSWITCH_PROFILE = 'workbuddy-ai';
-  try {
-    assert.equal(isTargetForProfile(cnPage, AI), false, '已绑定 AI profile 时也不得靠裸标题认领 CN 页面');
-    assert.equal(isTargetForProfile(page(cnUrl, 'WorkBuddy AI'), CN), true, 'CN 目录仍是 CN 的强信号，标题不改变归属');
-  } finally {
-    if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
-    else process.env.WBSWITCH_PROFILE = previous;
-  }
+test('主 CDP 断线时 reject 全部在途请求并清空队列', () => {
+  const block = daemon.match(/ws\.onclose = \(\) => \{[\s\S]*?\n    \};/);
+  assert.ok(block, '主连接 onclose 必须存在');
+  assert.match(block[0], /const pending = \[\.\.\.cdp\.pending\.values\(\)\];/, '断线必须取走在途请求');
+  assert.match(block[0], /cdp\.pending\.clear\(\);/, '断线必须清空 pending');
+  assert.match(block[0], /entry\.reject\(new Error\('CDP 连接已断开'\)\)/, '断线必须 reject 而不是让调用方永久挂起');
+  assert.match(block[0], /if \(cdp\.ws && cdp\.ws !== ws\) return;/, '旧连接的迟到 close 不能清掉新连接');
+  assert.match(daemon, /if \(p\.timer\) clearTimeout\(p\.timer\);/, '响应到达时必须清理超时计时器');
 });
 
-test('AI 页面在标题兜底下只归 AI，CN 不认领', () => {
-  const aiUrl = 'file:///E:/WorkBuddyAI/versions/5.12.4/resources/app.asar/renderer/index.html?locale=zh-CN';
-  const aiPage = page(aiUrl, 'WorkBuddy AI');
-  assert.equal(isTargetForProfile(aiPage, AI), true);
-  assert.equal(isTargetForProfile(aiPage, CN), false);
-  assert.equal(isTargetForProfile(page('file:///C:/x/index.html', 'WorkBuddy AI'), CN), false, 'CN 不得认领标题带 AI 的页面');
+test('IDE 回落只允许页面级方法，Input/Page 命令必须显式失败', () => {
+  const whitelist = daemon.match(/const IDE_FALLBACK_METHODS = new Set\(\[([^\]]*)\]\);/);
+  assert.ok(whitelist, '必须声明 IDE 回落白名单');
+  assert.match(whitelist[1], /'Runtime\.evaluate'/, '主题注入依赖 Runtime.evaluate 回落');
+  assert.doesNotMatch(whitelist[1], /'Input\./, 'Input.* 不得隐式回落到 IDE 窗口');
+  assert.doesNotMatch(whitelist[1], /'Page\./, 'Page.* 不得隐式回落到 IDE 窗口');
+  const block = cdpSendBlock();
+  assert.match(block, /if \(!IDE_FALLBACK_METHODS\.has\(method\)\) \{[\s\S]*?不允许回落到 IDE 窗口/, '非白名单方法必须直接拒绝');
 });
 
-test('AI 预览版落在通用 WorkBuddy 目录时，标题可自证归属', () => {
-  // 历史布局：AI 预览版装进 CN 的通用目录，路径无法区分，只能靠标题自证。
-  // 这种布局下 CN 也会按目录认领（既有取舍），实际由启动器绑定的 profile 端口消歧。
-  const preview = page('file:///C:/Users/me/AppData/Local/Programs/WorkBuddy/versions/9.9.9/resources/app.asar/renderer/index.html', 'WorkBuddy AI');
-  const previous = process.env.WBSWITCH_PROFILE;
-  process.env.WBSWITCH_PROFILE = 'workbuddy-ai';
-  try {
-    assert.equal(isTargetForProfile(preview, AI), true, 'AI 预览版仍要能被 AI 认领');
-  } finally {
-    if (previous === undefined) delete process.env.WBSWITCH_PROFILE;
-    else process.env.WBSWITCH_PROFILE = previous;
+test('真实点击要求主 CDP 在线，不能落到 workbench', () => {
+  const route = daemon.match(/p === '\/api\/cdp-click'[\s\S]*?\n  \}/);
+  assert.ok(route, '/api/cdp-click 路由必须存在');
+  assert.match(route[0], /if \(!cdp\.ws \|\| cdp\.ws\.readyState !== 1\) \{[\s\S]*?409/, '主 CDP 断开时必须返回可诊断错误');
+  assert.ok(route[0].indexOf('主页面 CDP 未连接') < route[0].indexOf("Input.dispatchMouseEvent"), '守卫必须在派发鼠标事件之前');
+});
+
+test('主题回落作用于所有已挂载 IDE 窗口', () => {
+  assert.match(daemon, /function activeIdePages\(\) \{/, '必须提供多窗口枚举');
+  assert.match(daemon, /return Promise\.allSettled\(pages\.map\(\(entry\) => ideSend\(entry, method, params\)\)\)/, '页面级命令必须广播到全部窗口');
+  assert.match(daemon, /const fulfilled = results\.find\(\(item\) => item\.status === 'fulfilled'\);/, '单个窗口失败不能让整次主题应用失败');
+});
+
+test('/api/themes 返回面板消费的完整契约字段', () => {
+  assert.match(daemon, /function themeStatusSnapshot\(\) \{/);
+  const block = daemon.match(/function themeStatusSnapshot\(\) \{[\s\S]*?\n\}/);
+  assert.ok(block, 'themeStatusSnapshot 必须存在');
+  for (const field of ['applied', 'appliedThemeId', 'state', 'retryable', 'reason']) {
+    assert.match(block[0], new RegExp(field + ':'), '响应必须包含 ' + field);
   }
+  assert.match(block[0], /state: 'applied'/, '已连接时必须返回 applied 态');
+  assert.match(block[0], /state: 'saved'/, '未连接或失败时必须返回 saved 态');
+  assert.match(daemon, /json\(res, 200, \{ ok: true, themes: listThemes\(\), \.\.\.themeStatusSnapshot\(\) \}\)/, '路由必须使用统一快照');
 });

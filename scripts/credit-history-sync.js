@@ -116,8 +116,12 @@ function createCreditHistorySync(options) {
           if (gaps.length && !accessToken) throw new Error('账号凭据不可用');
           for (let i = 0; i < gaps.length; i++) {
             const gap = gaps[i];
+            // apiHost 允许传函数：同一账号池里新旧链的 token 签发域可能不同，按本次 token 选 host。
+            const apiHost = typeof options.apiHost === 'function'
+              ? options.apiHost(account.uid, accessToken)
+              : options.apiHost;
             const result = await (options.fetchUsage || fetchUsageSinceAnchor)({
-              accessToken, apiHost: options.apiHost, ...gap,
+              accessToken, apiHost, ...gap,
               onProgress: ({ page, pages, records }) => {
                 active.page = page; active.pages = pages; active.records = records;
                 active.percent = Math.min(99, Math.floor((active.completed + (i + (pages ? page / pages : 0)) / gaps.length) / active.total * 100));

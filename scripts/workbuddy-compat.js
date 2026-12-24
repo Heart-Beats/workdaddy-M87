@@ -92,6 +92,15 @@
     if (!shells.length && !doc.querySelector('.teams-container,.conversation-page-chrome')) {
       shells = Array.from(doc.querySelectorAll('.chat-container'));
     }
+    // CodeDaddy Agents 聊天页（agentManager.html）没有 .conversation-shell，
+    // 会话区是官方 CSS Modules 的 _chatMessageContainer_*，同样作为消息索引的几何锚点。
+    if (!shells.length) {
+      var ideChat = preferred && preferred.closest
+        ? preferred.closest('[class*="_chatMessageContainer_"]')
+        : doc.querySelector('[class*="_chatMessageContainer_"]');
+      var ideRect = visibleRect(ideChat);
+      if (ideRect) return { element:ideChat, rect:ideRect, kind:'ide-chat' };
+    }
     var previews = Array.from(doc.querySelectorAll('.detail-panel-container'));
     var fallback = shells.length ? { element:shells[0], rect:null } : null;
     for (var i = 0; i < shells.length; i++) {
@@ -118,17 +127,119 @@
       // nested viewport/content/document classes are implementation details and
       // may disappear even while the message list remains mounted.
       var messageList = doc.querySelector('div.cr-message-list');
-      if (!messageList) return null;
-      var viewportElement = messageList.parentElement || messageList;
+      if (messageList) {
+        var viewportElement = messageList.parentElement || messageList;
+        return {
+          scrollElement: messageList,
+          viewportElement: viewportElement,
+          contentElement: messageList,
+          conversationElement: messageList,
+        };
+      }
+      // CodeDaddy Agents 页使用独立的虚拟滚动容器，消息内容在 _chatMessageContainer_* 内。
+      var ideScroller = doc.querySelector('[class*="_chatMessageContainer_"] [class*="_scroller_"]');
+      if (!ideScroller) return null;
+      var ideViewport = ideScroller.closest('[class*="_chatMessageContainer_"]') || ideScroller;
       return {
-        scrollElement: messageList,
-        viewportElement: viewportElement,
-        contentElement: messageList,
-        conversationElement: messageList,
+        scrollElement: ideScroller,
+        viewportElement: ideViewport,
+        contentElement: ideScroller,
+        conversationElement: ideViewport,
       };
     } catch (_) {
       return null;
     }
+  }
+
+  // 判断 user 消息里是否真的有用户发出的内容；完全空白的 user 消息都是宿主自动合成的。
+  function hasNavigationUserContent(message) {
+    var content = message.content;
+    if (typeof content === 'string') {
+      if (content.trim()) return true;
+    } else if (Array.isArray(content)) {
+      if (content.length) return true;
+    } else if (content && typeof content === 'object') {
+      if (typeof content.text === 'string' && content.text.trim()) return true;
+      if (Array.isArray(content.content) ? content.content.length : content.content) return true;
+    }
+    var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+    if (Array.isArray(extra.attachments) && extra.attachments.length) return true;
+    var fields = [message.text, message.prompt, extra.text, extra.prompt, extra.content];
+    for (var i = 0; i < fields.length; i++) {
+      var value = fields[i];
+      if (typeof value === 'string' && value.trim()) return true;
+      if (Array.isArray(value) && value.length) return true;
+    }
+    return false;
+  }
+
+  // CodeDaddy Agents 页的 messages.content 是 JSONL 原始块的序列化字符串，
+  // 解析后才能按块取出可读文本，避免索引里显示 "[{\"type\":\"text\",...}]"。
+  function parseNavigationContent(value) {
+    if (typeof value === 'string' && value.charAt(0) === '[') {
+      try {
+        var parsed = JSON.parse(value);
+        if (Array.isArray(parsed)) return parsed;
+      } catch (_) {}
+    }
+    return value;
+  }
+
+  function navigationUserText(message) {
+    var parts = [];
+    function collectText(node, depth) {
+      if (node == null || depth > 4) return;
+      if (typeof node === 'string') { if (node.trim()) parts.push(node); return; }
+      if (Array.isArray(node)) {
+        for (var i = 0; i < node.length; i++) collectText(node[i], depth + 1);
+        return;
+      }
+      if (typeof node !== 'object') return;
+      var type = String(node.type || '').toLowerCase();
+      if (type && !/^(text|markdown|plain|paragraph|output_text|input_text)$/.test(type)) return;
+      if (typeof node.text === 'string') { if (node.text.trim()) parts.push(node.text); return; }
+      if (typeof node.content === 'string') { if (node.content.trim()) parts.push(node.content); return; }
+      if (node.content !== undefined) collectText(node.content, depth + 1);
+    }
+    collectText(parseNavigationContent(message.content), 0);
+    if (!parts.length) {
+      var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+      [message.text, message.prompt, extra.text, extra.prompt].forEach(function (value) {
+        if (typeof value === 'string' && value.trim()) parts.push(value);
+      });
+    }
+    return parts.join('\n').replace(/\s+/g, ' ').trim();
+  }
+
+  // 插件自动发出的「如果未完成 继续执行 已完成则停止」也是 user 角色，但不是用户自己发的提问。
+  function isAutoContinueNavigationUser(message) {
+    var text = navigationUserText(message);
+    if (!text) return false;
+    var compact = text.replace(/[，,。.;；:：!！?？"'“”‘’]/g, '').replace(/\s+/g, ' ').trim();
+    return /^如果未完成.*继续执行/.test(compact);
+  }
+
+  // 宿主/插件自动生成的合成 user 消息（团队报告续跑、重新生成占位、空占位、压缩摘要与续写、
+  // 自动继续指令等）都不是用户发出的提问，不进定位条，避免出现没有对应提问的幽灵刻度。
+  function isSynthesizedNavigationUserMessage(message) {
+    if (!message || typeof message !== 'object') return true;
+    var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
+    if (extra.opensAfterTeamReport || extra.regenerationSourceRequestId) return true;
+    if (!hasNavigationUserContent(message)) return true;
+    if (isAutoContinueNavigationUser(message)) return true;
+    if (extra.isCompactDivider === true || message.isCompactDivider === true) return true;
+    var timeline = extra.timelineEvent && typeof extra.timelineEvent === 'object' ? extra.timelineEvent : null;
+    if (timeline && String(timeline.kind || '') === 'context-compaction') return true;
+    var nodes = [message, message.extra, message.providerData, message._meta, message.metadata];
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (!node || typeof node !== 'object') continue;
+      if (node.isCompactInternal === true || node.isCompactContinue === true ||
+          node.isSummary === true || node.isCompactSummary === true ||
+          node.isCompacted === true || node.isMeta === true || node.skipRun === true ||
+          node.subCompactInternal === true) return true;
+    }
+    return false;
   }
 
   function collectMessageNavigationTurnsFromMessages(messages) {
@@ -140,6 +251,7 @@
       var message = list[i];
       if (!message || typeof message !== 'object') continue;
       if (message.messageType === 'user') {
+        if (isSynthesizedNavigationUserMessage(message)) continue;
         // 过滤发送中的临时消息：只有 requestId（req-* 前缀）而无真实服务端 id 的 user 消息，
         // 在 DOM/消息流里没有可定位的帧（5.4.4 发送中 pending 消息不落虚拟列表），跳过不建 turn。
         var extra = message.extra && typeof message.extra === 'object' ? message.extra : {};
@@ -311,6 +423,142 @@
     return null;
   }
 
+  // 宿主渲染列表时会把 messages 投影成界面真正显示的帧（剔除被截断分支、合成占位、重试旧回复等）。
+  // 沿消息列表的 fiber 向上找这个投影数组，定位条只认界面里真实存在的内容，避免末尾多出幽灵条。
+  function projectedMessagesFromFiber(element) {
+    var fiber = reactFiber(element);
+    var seen = 0;
+    while (fiber && seen++ < 160) {
+      var props = fiber.memoizedProps;
+      if (props && Array.isArray(props.messages) && (props.messages.length === 0 ||
+          (props.messages[0] && typeof props.messages[0] === 'object' &&
+           typeof props.messages[0].messageType === 'string'))) {
+        return props.messages;
+      }
+      fiber = fiber.return;
+    }
+    return null;
+  }
+
+  // 宿主长会话按游标分页加载历史；onLoadMoreHistory 挂在标题栏搜索按钮的 props 上，
+  // 与消息列表不在同一条祖先 fiber 链。绑定适配器时从 React 根做一次有上限的遍历定位，
+  // 之后只读该 fiber 的当前 props，避免每次消息更新都重扫整棵树。
+  function findMessageNavigationHistoryFiber(rootFiber, maxNodes) {
+    var stack = [rootFiber];
+    var seen = typeof WeakSet !== 'undefined' ? new WeakSet() : null;
+    var visited = 0;
+    while (stack.length && visited++ < (maxNodes || 6000)) {
+      var fiber = stack.pop();
+      if (!fiber || (seen && seen.has(fiber))) continue;
+      if (seen) seen.add(fiber);
+      var props = fiber.memoizedProps;
+      if (props && typeof props === 'object' && typeof props.onLoadMoreHistory === 'function') return fiber;
+      if (fiber.child) stack.push(fiber.child);
+      if (fiber.sibling) stack.push(fiber.sibling);
+    }
+    return null;
+  }
+
+  function historyControlsFromFiber(fiber) {
+    if (!fiber) return null;
+    var props = fiber.memoizedProps;
+    if (!props || typeof props !== 'object' || typeof props.onLoadMoreHistory !== 'function') return null;
+    return {
+      hasMore: props.hasMoreHistory === true,
+      isLoading: props.loadingMoreHistory === true || props.isLoadingMoreHistory === true,
+      loadMore: function () { props.onLoadMoreHistory(); },
+    };
+  }
+
+  // CodeDaddy Agents 页没有 controller.messageStore：轮次索引来自官方 React props
+  // （messages + questionNav + onScrollToMessage）。包装成同形状适配器，
+  // 让 inject.js 的自绘消息索引无需产品分叉即可接管。
+  function findIdeChatProps(element) {
+    var fiber = reactFiber(element);
+    var seen = 0;
+    while (fiber && seen++ < 1200) {
+      var props = fiber.memoizedProps;
+      if (props && Array.isArray(props.messages) &&
+          ((props.questionNav && Array.isArray(props.questionNav.items)) ||
+           typeof props.onScrollToMessage === 'function')) {
+        return props;
+      }
+      fiber = fiber.return;
+    }
+    return null;
+  }
+
+  function findIdeMessageNavigationAdapter(surface) {
+    var latestProps = findIdeChatProps(surface.viewportElement) ||
+      findIdeChatProps(surface.scrollElement);
+    if (!latestProps) return null;
+    var lastMessages = latestProps.messages;
+    var lastNavItems = latestProps.questionNav && latestProps.questionNav.items;
+    var store = {
+      getState: function () {
+        return { messages: latestProps.messages, version: latestProps.messages.length };
+      },
+      subscribe: function () { return function () {}; },
+    };
+    function jumpToMessage(id, opts, turn) {
+      var nav = latestProps.questionNav;
+      var items = nav && Array.isArray(nav.items) ? nav.items : [];
+      var plain = String(id || '').replace(/^user-/, '');
+      // 同名/重复 messageId 时按轮次出现序号取对应项，避免总跳到第一条同名。
+      var wanted = 0;
+      if (turn) {
+        var messages = Array.isArray(latestProps.messages) ? latestProps.messages : [];
+        for (var mi = 0; mi < messages.length && mi < (turn.messageIndex == null ? messages.length : turn.messageIndex); mi++) {
+          var m = messages[mi];
+          if (!m || m.messageType !== 'user') continue;
+          var extra = m.extra && typeof m.extra === 'object' ? m.extra : {};
+          var mid = m.id ? String(m.id) : (extra.messageId ? String(extra.messageId) : (m.requestId ? String(m.requestId) : ''));
+          if (mid === String(turn.messageId || '')) wanted++;
+        }
+      }
+      var seen = 0;
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        if (item && (String(item.messageId) === String(id) || String(item.id) === plain)) {
+          if (seen++ !== wanted) continue;
+          // 官方 onJumpTo 接收整条 questionNav item（而非裸 id）。
+          if (typeof nav.onJumpTo === 'function') { nav.onJumpTo(item); return true; }
+          break;
+        }
+      }
+      if (typeof latestProps.onScrollToMessage === 'function') {
+        latestProps.onScrollToMessage(id, { behavior: 'auto', block: 'start' });
+        return true;
+      }
+      return false;
+    }
+    return {
+      controller: { conversationId: latestProps.sessionId },
+      messageStore: store,
+      navigationHandle: { scrollToMessage: jumpToMessage },
+      getProjectedMessages: function () { return latestProps.messages; },
+      getHistoryControls: function () {
+        var earlier = latestProps.earlierHistory || {};
+        return {
+          hasMore: earlier.status === 'more' || earlier.hasMore === true,
+          isLoading: earlier.status === 'loading',
+          loadMore: typeof earlier.loadMore === 'function' ? earlier.loadMore : function () {},
+        };
+      },
+      // DOM 变化由 inject.js 触发 sync()，此处刷新最新 props 并报告是否出现新消息/新轮次。
+      poll: function () {
+        var next = findIdeChatProps(surface.viewportElement) || findIdeChatProps(surface.scrollElement);
+        if (!next) return false;
+        latestProps = next;
+        var changed = next.messages !== lastMessages ||
+          (next.questionNav && next.questionNav.items) !== lastNavItems;
+        lastMessages = next.messages;
+        lastNavItems = next.questionNav && next.questionNav.items;
+        return changed;
+      },
+    };
+  }
+
   function findMessageNavigationAdapter(doc, surface) {
     if (!doc || typeof doc.querySelector !== 'function') return null;
     var currentSurface = surface || findMessageNavigationSurface(doc);
@@ -339,11 +587,17 @@
         navigationHandleFromFiber(currentSurface.contentElement);
       // 宿主没有暴露 scrollToMessage 句柄时仍返回适配器：轮次列表来自 controller，
       // 点击跳转由 DOM 消息节点兜底定位，不能因为没有句柄就整条导航消失。
-      if (!controller) return null;
+      if (!controller) return findIdeMessageNavigationAdapter(currentSurface);
+      var projectedSource = currentSurface.scrollElement || currentSurface.conversationElement;
+      var rootFiber = reactFiber(projectedSource);
+      if (rootFiber) while (rootFiber.return) rootFiber = rootFiber.return;
+      var historyFiber = rootFiber ? findMessageNavigationHistoryFiber(rootFiber, 6000) : null;
       return {
         controller: controller,
         messageStore: controller.messageStore,
         navigationHandle: navigationHandle,
+        getProjectedMessages: function () { return projectedMessagesFromFiber(projectedSource); },
+        getHistoryControls: function () { return historyControlsFromFiber(historyFiber); },
       };
     } catch (_) {
       return null;
@@ -777,7 +1031,9 @@
     findConversationActivationApi: findConversationActivationApi,
     findConversationListRecords: findConversationListRecords,
     findMessageNavigationAdapter: findMessageNavigationAdapter,
+    findMessageNavigationHistoryFiber: findMessageNavigationHistoryFiber,
     findMessageNavigationSurface: findMessageNavigationSurface,
+    parseNavigationContent: parseNavigationContent,
     findSessionForkSelection: findSessionForkSelection,
     findConversationControllers: findConversationControllers,
     findModelSelectorState: findModelSelectorState,

@@ -27,6 +27,9 @@ const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddyai-app.exe',
   'codebuddy.exe',
   'codebuddy cn.exe',
+  // 官方 5.1.0 更名 WorkBuddy Code 后全新安装使用的新主程序名。
+  'workbuddy code cn.exe',
+  'workbuddy code.exe',
 ]);
 
 function detectWindowsPrivilege(run = spawnSync) {
